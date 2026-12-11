@@ -6,7 +6,7 @@ A local web workbench for SoC design and verification: browse a Git-backed `work
 - **Frontend:** React + Vite (`frontend/`): file explorer, viewers, tools pane with live logs, agent chat.
 - **AI agent:** tool-use loop (Claude, Gemini or OpenAI) with a fixed tool allowlist, workspace-confined paths, content checks on writes, and network-isolated simulations.
 
-See [`docs/hw-workbench-architecture.html`](docs/hw-workbench-architecture.html) for the architecture, agent design, security review and roadmap.
+**[Architecture document](https://liorkoren77.github.io/hw-workbench/docs/hw-workbench-architecture.html)**: architecture, agent design, LLMs for RTL, security review and roadmap (source: [`docs/hw-workbench-architecture.html`](docs/hw-workbench-architecture.html)).
 
 ## Run
 
