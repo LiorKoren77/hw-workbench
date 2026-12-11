@@ -1,0 +1,77 @@
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Annotated, Any, Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from app.agent.loop import run_agent_turn
+from app.dependencies import ALLOWED_ORIGINS, run_service, workspace_service
+from app.registry import registry
+
+# backend/app — the agent loop loads prompt.md and skills/ relative to this.
+APP_DIR = Path(__file__).resolve().parents[1]
+
+_SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+MAX_MESSAGES = 200
+MAX_MESSAGE_CHARS = 100_000
+
+
+def require_trusted_caller(request: Request) -> None:
+    """Block drive-by requests: a web page the user visits must not be able to drive the agent.
+
+    Requiring a JSON content type forces browsers to send a CORS preflight, which other
+    origins fail; the Origin check also stops requests that skip the preflight.
+    """
+    if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
+        raise HTTPException(415, "Content-Type must be application/json")
+    origin = request.headers.get("origin")
+    if origin is not None and origin not in ALLOWED_ORIGINS:
+        raise HTTPException(403, f"Origin not allowed: {origin}")
+
+
+router = APIRouter(prefix="/api/agent", tags=["agent"], dependencies=[Depends(require_trusted_caller)])
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: Annotated[str, Field(max_length=MAX_MESSAGE_CHARS)]
+
+
+class ChatRequest(BaseModel):
+    messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=MAX_MESSAGES)]
+    provider: Literal["gemini", "anthropic", "openai"] | None = None
+    model: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/-]{1,100}$")] | None = None
+
+
+def _sse(event: dict[str, Any]) -> str:
+    return f"data: {json.dumps(event)}\n\n"
+
+
+async def _agent_events(req: ChatRequest) -> AsyncIterator[str]:
+    """Run one agent turn and encode each event as a server-sent event line."""
+    try:
+        async for event in run_agent_turn(
+            [m.model_dump() for m in req.messages],
+            registry=registry,
+            run_service=run_service,
+            workspace_service=workspace_service,
+            app_dir=APP_DIR,
+            provider=req.provider,
+            model=req.model,
+        ):
+            yield _sse(event)
+    except Exception as exc:  # noqa: BLE001 - the HTTP response has already started; report the error in the stream
+        yield _sse({"type": "error", "error": str(exc)})
+
+
+@router.post("/chat")
+async def agent_chat(req: ChatRequest) -> StreamingResponse:
+    return StreamingResponse(
+        _agent_events(req),
+        media_type="text/event-stream",
+        headers=_SSE_HEADERS,
+    )

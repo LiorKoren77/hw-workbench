@@ -1,0 +1,24 @@
+{
+  "axi4_lite": {
+    "description": "AMBA AXI4-Lite 32-bit bus",
+    "signals": [
+      { "name": "awvalid", "width": 1,  "dir": "m2s" },
+      { "name": "awready", "width": 1,  "dir": "s2m" },
+      { "name": "awaddr",  "width": 32, "dir": "m2s" },
+      { "name": "wvalid",  "width": 1,  "dir": "m2s" },
+      { "name": "wready",  "width": 1,  "dir": "s2m" },
+      { "name": "wdata",   "width": 32, "dir": "m2s" },
+      { "name": "wstrb",   "width": 4,  "dir": "m2s" },
+      { "name": "bvalid",  "width": 1,  "dir": "s2m" },
+      { "name": "bready",  "width": 1,  "dir": "m2s" },
+      { "name": "bresp",   "width": 2,  "dir": "s2m" },
+      { "name": "arvalid", "width": 1,  "dir": "m2s" },
+      { "name": "arready", "width": 1,  "dir": "s2m" },
+      { "name": "araddr",  "width": 32, "dir": "m2s" },
+      { "name": "rvalid",  "width": 1,  "dir": "s2m" },
+      { "name": "rready",  "width": 1,  "dir": "m2s" },
+      { "name": "rdata",   "width": 32, "dir": "s2m" },
+      { "name": "rresp",   "width": 2,  "dir": "s2m" }
+    ]
+  }
+}

@@ -1,0 +1,144 @@
+import asyncio
+import os
+from collections import Counter
+from collections.abc import AsyncGenerator
+from pathlib import Path
+from typing import Any
+
+from app.agent.providers import ToolCall, create_llm_session
+from app.agent.skills import skills_index
+from app.agent.tools import allowed_tool_names, build_tool_specs, dispatch_tool
+from app.registry import ToolRegistry
+from app.services.run_service import RunService
+from app.services.workspace_service import WorkspaceService
+
+DEFAULT_MAX_STEPS = 40
+
+
+def _resolve_max_steps(max_steps: int | None) -> int:
+    """Explicit argument, else AGENT_MAX_STEPS, else DEFAULT_MAX_STEPS."""
+    if max_steps is not None:
+        return max_steps
+    raw = os.getenv("AGENT_MAX_STEPS", "")
+    try:
+        value = int(raw)
+    except ValueError:
+        return DEFAULT_MAX_STEPS
+    return value if value > 0 else DEFAULT_MAX_STEPS
+
+
+def _step_limit_message(max_steps: int, tools_used: Counter[str]) -> str:
+    """Explain why the turn stopped and what had been done, so the user can decide how to continue."""
+    done = ", ".join(f"{name} x{count}" for name, count in tools_used.most_common()) or "none"
+    return (
+        f"Stopped after reaching the {max_steps}-step safety limit before finishing.\n"
+        f"Tool calls made: {done}.\n"
+        "Files already edited stay changed. Tool results from this turn are not kept, so ask me to "
+        "continue with a short note of where to resume (or raise AGENT_MAX_STEPS)."
+    )
+
+
+def _run_started_callback(queue: asyncio.Queue[dict[str, Any]], step: int):
+    """Build a callback that reports a started run to the event queue for this step."""
+
+    async def _on_run_started(run_id: str, tool_id: str) -> None:
+        await queue.put({
+            "type": "run_started",
+            "step": step,
+            "tool": tool_id,
+            "run_id": run_id,
+        })
+
+    return _on_run_started
+
+
+def load_system_prompt(app_dir: Path) -> str:
+    prompt_path = app_dir / "agent" / "prompt.md"
+    prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else (
+        "You are an RTL Hardware Design & Verification Agent. "
+        "Inspect workspace files first, then run soc_generator, verilator_lint, and verilator_sim."
+    )
+    # Only skill names + descriptions go in the prompt; the model fetches a skill with load_skill.
+    index = skills_index(app_dir / "skills")
+    return f"{prompt}\n\n{index}" if index else prompt
+
+
+async def _stream_tool_call(
+    tc: ToolCall,
+    step: int,
+    *,
+    allowed: frozenset[str],
+    run_service: RunService,
+    workspace_service: WorkspaceService,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Run one tool call, yielding run_started as soon as an EDA run begins, then tool_end."""
+    run_events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    task = asyncio.create_task(
+        dispatch_tool(
+            tc.name,
+            tc.args,
+            allowed=allowed,
+            run_service=run_service,
+            workspace_service=workspace_service,
+            on_run_started=_run_started_callback(run_events, step),
+        )
+    )
+    # Poll so the UI can attach its live log viewer while the tool is still running.
+    while not task.done():
+        await asyncio.wait([task], timeout=0.05)
+        while not run_events.empty():
+            yield run_events.get_nowait()
+
+    yield {"type": "tool_end", "step": step, "tool": tc.name, "result": task.result()}
+
+
+async def run_agent_turn(
+    messages: list[dict[str, str]],
+    *,
+    registry: ToolRegistry,
+    run_service: RunService,
+    workspace_service: WorkspaceService,
+    app_dir: Path,
+    provider: str | None = None,
+    model: str | None = None,
+    max_steps: int | None = None,
+) -> AsyncGenerator[dict[str, Any], None]:
+    """Run the model until it answers without calling tools, or the step limit is reached."""
+    max_steps = _resolve_max_steps(max_steps)
+    tools_used: Counter[str] = Counter()
+    tool_specs = build_tool_specs(registry)
+    allowed = allowed_tool_names(tool_specs)
+
+    session = create_llm_session(
+        provider=provider,
+        model=model,
+        system_prompt=load_system_prompt(app_dir),
+        messages=messages,
+        tools=tool_specs,
+    )
+
+    for step_idx in range(1, max_steps + 1):
+        step_resp = await session.step()
+
+        if not step_resp.tool_calls:
+            yield {"type": "message", "text": step_resp.text}
+            return
+
+        # Optional intermediate reasoning text (common with Claude / OpenAI)
+        if step_resp.text.strip():
+            yield {"type": "thinking", "step": step_idx, "text": step_resp.text}
+
+        completed_calls: list[tuple[ToolCall, dict[str, Any]]] = []
+        for tc in step_resp.tool_calls:
+            yield {"type": "tool_start", "step": step_idx, "tool": tc.name, "args": tc.args}
+            tools_used[tc.name] += 1
+            async for event in _stream_tool_call(
+                tc, step_idx, allowed=allowed, run_service=run_service, workspace_service=workspace_service
+            ):
+                yield event
+                if event["type"] == "tool_end":
+                    completed_calls.append((tc, event["result"]))
+
+        session.add_tool_results(completed_calls)
+
+    yield {"type": "message", "text": _step_limit_message(max_steps, tools_used)}

@@ -1,0 +1,42 @@
+{
+  "name": "game_soc_v1",
+  "clocks": [
+    { "name": "clk_sys", "freq_mhz": 100 }
+  ],
+  "blocks": [
+    {
+      "id": "cpu_0",
+      "type": "cpu",
+      "module": "cpu_stub",
+      "clock": "clk_sys",
+      "role": "master",
+      "bus": "axi_main",
+      "interfaces": [
+        { "name": "m_axi", "protocol": "axi4_lite", "role": "master", "prefix": "m_axi_" }
+      ]
+    },
+    {
+      "id": "ram_0",
+      "type": "ram",
+      "module": "ram_stub",
+      "clock": "clk_sys",
+      "role": "slave",
+      "bus": "axi_main",
+      "base_addr": "0x0000_0000",
+      "size": "64KB",
+      "interfaces": [
+        { "name": "s_axi", "protocol": "axi4_lite", "role": "slave", "prefix": "s_axi_" }
+      ]
+    }
+  ],
+  "connections": [
+    {
+      "name": "cpu_to_ram",
+      "protocol": "axi4_lite",
+      "from_block": "cpu_0",
+      "from_if": "m_axi",
+      "to_block": "ram_0",
+      "to_if": "s_axi"
+    }
+  ]
+}

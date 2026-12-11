@@ -1,0 +1,767 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HW Workbench: Architecture, AI Agent, LLMs for RTL, and Security Review</title>
+<style>
+  :root {
+    --ink: #1c2333; --muted: #5b6478; --line: #e3e7ef; --bg: #f6f8fc; --card: #ffffff;
+    --blue: #2f6fed; --blue-soft: #e8f0ff;
+    --teal: #0f9d8a; --teal-soft: #e2f6f2;
+    --violet: #7b4dd8; --violet-soft: #f0eaff;
+    --amber: #d98a00; --amber-soft: #fff4dc;
+    --rose: #d9405b; --rose-soft: #ffe8ec;
+    --green: #2e9d4f; --green-soft: #e5f6ea;
+    --slate: #44506a; --slate-soft: #eef1f6;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.6 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif; color: var(--ink); background: var(--bg); }
+  code, .mono { font-family: "JetBrains Mono", "Cascadia Code", Consolas, monospace; font-size: .88em; }
+  code { background: var(--slate-soft); padding: .08em .35em; border-radius: 4px; }
+  header.hero {
+    background: linear-gradient(120deg, #1d3fa6 0%, #5b3fc4 45%, #0f9d8a 100%);
+    color: #fff; padding: 56px 24px 64px;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 0 24px; }
+  header.hero h1 { font-size: 2.5rem; line-height: 1.15; margin: 0 0 12px; letter-spacing: -.02em; }
+  header.hero p { font-size: 1.15rem; opacity: .92; max-width: 760px; margin: 0; }
+  .hero-tags { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px; }
+  .hero-tags span { background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.3); padding: 4px 12px; border-radius: 999px; font-size: .85rem; }
+  nav.toc { background: var(--card); border-bottom: 1px solid var(--line); position: sticky; top: 0; z-index: 5; }
+  nav.toc .wrap { display: flex; gap: 4px; overflow-x: auto; padding-top: 8px; padding-bottom: 8px; }
+  nav.toc a { white-space: nowrap; text-decoration: none; color: var(--slate); font-size: .9rem; padding: 6px 12px; border-radius: 8px; }
+  nav.toc a:hover { background: var(--blue-soft); color: var(--blue); }
+  section { padding: 44px 0 8px; }
+  h2 { font-size: 1.75rem; margin: 0 0 6px; letter-spacing: -.01em; display: flex; align-items: center; gap: 12px; }
+  h2 .num { display: inline-grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; color: #fff; font-size: 1.05rem; }
+  h3 { font-size: 1.2rem; margin: 28px 0 8px; }
+  .lead { color: var(--muted); font-size: 1.05rem; margin: 0 0 20px; max-width: 860px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; box-shadow: 0 1px 2px rgba(20,30,60,.04); }
+  .grid { display: grid; gap: 16px; }
+  .g2 { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); }
+  .g3 { grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); }
+  .g4 { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+  .accent-blue { border-top: 4px solid var(--blue); }
+  .accent-teal { border-top: 4px solid var(--teal); }
+  .accent-violet { border-top: 4px solid var(--violet); }
+  .accent-amber { border-top: 4px solid var(--amber); }
+  .accent-rose { border-top: 4px solid var(--rose); }
+  .accent-green { border-top: 4px solid var(--green); }
+  .card h4 { margin: 0 0 8px; font-size: 1.05rem; }
+  .card p { margin: 0 0 8px; }
+  .card ul { margin: 6px 0 0; padding-left: 20px; }
+  .card li { margin: 3px 0; }
+  .diagram { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px; overflow-x: auto; }
+  .diagram svg { display: block; width: 100%; min-width: 860px; height: auto; }
+  .caption { color: var(--muted); font-size: .9rem; margin: 8px 4px 0; }
+  table { width: 100%; border-collapse: collapse; background: var(--card); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; font-size: .94rem; }
+  th { text-align: left; background: var(--slate-soft); color: var(--slate); font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+  .pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-size: .78rem; font-weight: 600; white-space: nowrap; }
+  .p-crit { background: #3b0d17; color: #fff; }
+  .p-high { background: var(--rose-soft); color: var(--rose); }
+  .p-med { background: var(--amber-soft); color: #a86a00; }
+  .p-low { background: var(--slate-soft); color: var(--slate); }
+  .p-fixed { background: var(--green-soft); color: var(--green); }
+  .p-open { background: var(--amber-soft); color: #a86a00; }
+  .p-mitig { background: var(--blue-soft); color: var(--blue); }
+  .p-accept { background: var(--violet-soft); color: var(--violet); }
+  .cando li::marker { content: "✔  "; color: var(--green); }
+  .cannot li::marker { content: "✘  "; color: var(--rose); }
+  .meter { display: flex; gap: 3px; }
+  .meter i { width: 18px; height: 10px; border-radius: 3px; background: var(--line); display: inline-block; }
+  .meter.m5 i:nth-child(-n+5), .meter.m4 i:nth-child(-n+4), .meter.m3 i:nth-child(-n+3),
+  .meter.m2 i:nth-child(-n+2), .meter.m1 i:nth-child(-n+1) { background: var(--teal); }
+  .meter.m2 i:nth-child(-n+2), .meter.m1 i:nth-child(-n+1) { background: var(--amber); }
+  .callout { border-left: 5px solid var(--violet); background: var(--violet-soft); padding: 14px 18px; border-radius: 0 12px 12px 0; margin: 18px 0; }
+  .callout.blue { border-color: var(--blue); background: var(--blue-soft); }
+  .callout.teal { border-color: var(--teal); background: var(--teal-soft); }
+  .callout.rose { border-color: var(--rose); background: var(--rose-soft); }
+  .callout strong:first-child { display: block; margin-bottom: 2px; }
+  .phase { display: grid; grid-template-columns: 120px 1fr; gap: 14px; align-items: start; padding: 14px 0; border-bottom: 1px dashed var(--line); }
+  .phase:last-child { border-bottom: none; }
+  .phase .tag { font-weight: 700; color: #fff; border-radius: 10px; padding: 8px 10px; text-align: center; font-size: .9rem; }
+  footer { margin-top: 48px; padding: 28px 0 48px; color: var(--muted); font-size: .88rem; border-top: 1px solid var(--line); }
+  .appendix-banner { margin-top: 56px; padding: 20px 24px; border-radius: 14px; color: #fff; background: linear-gradient(110deg, #0f9d8a, #2f6fed); }
+  .appendix-banner h2 { color: #fff; margin: 0; }
+  .appendix-banner p { margin: 4px 0 0; opacity: .92; }
+  @media print { nav.toc { display: none; } section { break-inside: avoid-page; } }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <h1>HW Workbench</h1>
+    <p>Architecture, the AI hardware agent and its limits, how well LLMs write Verilog, a security review, and a roadmap for real hardware teams.</p>
+    <div class="hero-tags">
+      <span>FastAPI · React/Vite</span><span>Verilator · cocotb</span><span>Claude · Gemini · OpenAI</span><span>December 2026</span>
+    </div>
+  </div>
+</header>
+
+<nav class="toc"><div class="wrap">
+  <a href="#overview">1 · Overview</a>
+  <a href="#architecture">2 · Architecture</a>
+  <a href="#agent">3 · The AI agent</a>
+  <a href="#llm-verilog">4 · LLMs &amp; Verilog</a>
+  <a href="#security">5 · Security review</a>
+  <a href="#appA">A · Value for HW teams</a>
+  <a href="#appB">B · Scaling up</a>
+  <a href="#appC">C · Design tools</a>
+  <a href="#appD">D · Verification tools</a>
+  <a href="#appE">E · LLM + deterministic tools</a>
+  <a href="#appF">F · Recursive module agents</a>
+</div></nav>
+
+<main class="wrap">
+
+<!-- ============================ 1. OVERVIEW ============================ -->
+<section id="overview">
+  <h2><span class="num" style="background:var(--blue)">1</span>Overview</h2>
+  <p class="lead">HW Workbench is a local web workbench for SoC design and verification. An engineer browses a Git-backed <code>workspace/</code> (RTL, testbenches, spec), runs EDA tools with live logs, and talks to an AI agent that can drive the same tools.</p>
+  <div class="grid g4">
+    <div class="card accent-blue"><h4>📁 Workspace</h4><p><code>spec/</code> holds the SoC description (<code>soc_spec.json</code>, <code>protocols.json</code>), <code>rtl/</code> the SystemVerilog, <code>tb/</code> the cocotb tests and Makefile.</p></div>
+    <div class="card accent-teal"><h4>🛠 EDA tools</h4><p>A SoC top-level generator, Verilator lint, and Verilator + cocotb simulation with line and branch coverage and a waveform tail.</p></div>
+    <div class="card accent-violet"><h4>🤖 AI agent</h4><p>An LLM in a tool loop with 9 tools: read and edit the workspace, run the EDA tools, load skills. Claude Haiku 5.5 is the default model.</p></div>
+    <div class="card accent-amber"><h4>🛡 Guard rails</h4><p>Tool allowlist, argument validation, paths confined to the workspace, content checks on writes, and simulations without network access.</p></div>
+  </div>
+</section>
+
+<!-- ============================ 2. ARCHITECTURE ============================ -->
+<section id="architecture">
+  <h2><span class="num" style="background:var(--teal)">2</span>Architecture</h2>
+  <p class="lead">Three layers: a React UI, a FastAPI backend made of thin routers over shared services, and pluggable tool adapters that wrap the open-source EDA tools. The agent is just another client of the same services.</p>
+
+  <div class="diagram">
+  <svg viewBox="0 0 1000 640" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, system-ui, sans-serif">
+    <defs>
+      <marker id="ar" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a849a"/></marker>
+      <linearGradient id="gUI" x1="0" x2="1"><stop offset="0" stop-color="#2f6fed"/><stop offset="1" stop-color="#5b8bf5"/></linearGradient>
+      <linearGradient id="gAPI" x1="0" x2="1"><stop offset="0" stop-color="#7b4dd8"/><stop offset="1" stop-color="#9d76ea"/></linearGradient>
+      <linearGradient id="gAd" x1="0" x2="1"><stop offset="0" stop-color="#0f9d8a"/><stop offset="1" stop-color="#36c0ab"/></linearGradient>
+    </defs>
+
+    <!-- Browser -->
+    <rect x="20" y="16" width="720" height="128" rx="14" fill="#e8f0ff" stroke="#2f6fed"/>
+    <text x="36" y="42" font-size="15" font-weight="700" fill="#1d3fa6">Browser · React + Vite (localhost:5173)</text>
+    <g font-size="13" fill="#fff" font-weight="600">
+      <rect x="36" y="58" width="160" height="70" rx="10" fill="url(#gUI)"/><text x="116" y="88" text-anchor="middle">Explorer</text><text x="116" y="108" text-anchor="middle" font-weight="400" font-size="11">file tree</text>
+      <rect x="208" y="58" width="160" height="70" rx="10" fill="url(#gUI)"/><text x="288" y="88" text-anchor="middle">Views</text><text x="288" y="108" text-anchor="middle" font-weight="400" font-size="11">file viewer · SoC schema</text>
+      <rect x="380" y="58" width="160" height="70" rx="10" fill="url(#gUI)"/><text x="460" y="88" text-anchor="middle">Tools pane</text><text x="460" y="108" text-anchor="middle" font-weight="400" font-size="11">params · live log console</text>
+      <rect x="552" y="58" width="172" height="70" rx="10" fill="url(#gUI)"/><text x="638" y="88" text-anchor="middle">Agent chat</text><text x="638" y="108" text-anchor="middle" font-weight="400" font-size="11">streams steps + runs</text>
+    </g>
+
+    <!-- LLM providers -->
+    <rect x="770" y="16" width="210" height="128" rx="14" fill="#fff4dc" stroke="#d98a00"/>
+    <text x="875" y="42" text-anchor="middle" font-size="15" font-weight="700" fill="#8a5a00">LLM providers</text>
+    <text x="875" y="68" text-anchor="middle" font-size="12.5" fill="#5b4300">Anthropic · claude-haiku-5-5</text>
+    <text x="875" y="88" text-anchor="middle" font-size="12.5" fill="#5b4300">Google · Gemini</text>
+    <text x="875" y="108" text-anchor="middle" font-size="12.5" fill="#5b4300">OpenAI-compatible</text>
+    <text x="875" y="130" text-anchor="middle" font-size="11" fill="#8a5a00">(the only outbound traffic)</text>
+
+    <!-- HTTP arrows -->
+    <g stroke="#7a849a" stroke-width="1.6" fill="none" marker-end="url(#ar)">
+      <line x1="116" y1="130" x2="116" y2="186"/><line x1="288" y1="130" x2="288" y2="186"/>
+      <line x1="460" y1="130" x2="460" y2="186"/><line x1="638" y1="130" x2="638" y2="186"/>
+    </g>
+    <g font-size="11" fill="#5b6478">
+      <text x="122" y="164">REST</text><text x="294" y="164">REST</text><text x="466" y="164">REST + WebSocket</text><text x="644" y="164">SSE stream</text>
+    </g>
+
+    <!-- Backend -->
+    <rect x="20" y="190" width="960" height="250" rx="14" fill="#f0eaff" stroke="#7b4dd8"/>
+    <text x="36" y="214" font-size="15" font-weight="700" fill="#4b2a9a">FastAPI backend (127.0.0.1:8000)</text>
+    <g font-size="12" fill="#fff" font-weight="600">
+      <rect x="36" y="226" width="330" height="40" rx="8" fill="url(#gAPI)"/><text x="201" y="251" text-anchor="middle">/api/workspace/tree · /file · /schema</text>
+      <rect x="380" y="226" width="250" height="40" rx="8" fill="url(#gAPI)"/><text x="505" y="251" text-anchor="middle">/api/tools · /api/runs · /ws/runs/{id}</text>
+      <rect x="644" y="226" width="320" height="40" rx="8" fill="url(#gAPI)"/><text x="804" y="251" text-anchor="middle">/api/agent/chat  (origin + JSON guard)</text>
+    </g>
+    <!-- services -->
+    <g font-size="12.5">
+      <rect x="36" y="290" width="230" height="64" rx="10" fill="#fff" stroke="#7b4dd8"/><text x="151" y="316" text-anchor="middle" font-weight="700" fill="#4b2a9a">WorkspaceService</text><text x="151" y="336" text-anchor="middle" fill="#5b6478" font-size="11">read · tree · write/edit (with checks)</text>
+      <rect x="280" y="290" width="200" height="64" rx="10" fill="#fff" stroke="#7b4dd8"/><text x="380" y="316" text-anchor="middle" font-weight="700" fill="#4b2a9a">RunService</text><text x="380" y="336" text-anchor="middle" fill="#5b6478" font-size="11">runs · logs · subscribers</text>
+      <rect x="494" y="290" width="180" height="64" rx="10" fill="#fff" stroke="#7b4dd8"/><text x="584" y="316" text-anchor="middle" font-weight="700" fill="#4b2a9a">ToolRegistry</text><text x="584" y="336" text-anchor="middle" fill="#5b6478" font-size="11">auto-discovery + tools.yaml</text>
+      <rect x="688" y="290" width="276" height="64" rx="10" fill="#fff" stroke="#d98a00" stroke-width="2"/><text x="826" y="316" text-anchor="middle" font-weight="700" fill="#8a5a00">Agent (app/agent)</text><text x="826" y="336" text-anchor="middle" fill="#5b6478" font-size="11">loop · policy · tools · providers · skills</text>
+    </g>
+    <text x="36" y="432" font-size="11.5" fill="#5b6478">app/dependencies.py owns one shared WorkspaceService + RunService, so the UI and the agent see the same runs and files.</text>
+    <g stroke="#7a849a" stroke-width="1.4" fill="none" marker-end="url(#ar)">
+      <line x1="151" y1="266" x2="151" y2="288"/><line x1="505" y1="266" x2="400" y2="288"/>
+      <line x1="804" y1="266" x2="804" y2="288"/>
+      <path d="M688 330 C 600 400, 450 400, 400 356"/>
+      <path d="M760 354 C 700 420, 260 420, 180 356"/>
+      <path d="M964 322 L972 322 L972 146"/>
+      <line x1="480" y1="322" x2="492" y2="322"/>
+    </g>
+    <text x="934" y="180" font-size="11" fill="#8a5a00">HTTPS</text>
+    <text x="520" y="414" font-size="11" fill="#5b6478">agent → services (same as the UI)</text>
+
+    <!-- Adapters -->
+    <rect x="20" y="462" width="620" height="160" rx="14" fill="#e2f6f2" stroke="#0f9d8a"/>
+    <text x="36" y="486" font-size="15" font-weight="700" fill="#0b6e61">Tool adapters (app/adapters) → sandbox → EDA tools</text>
+    <g font-size="12.5" fill="#fff" font-weight="600">
+      <rect x="36" y="500" width="180" height="50" rx="10" fill="url(#gAd)"/><text x="126" y="530" text-anchor="middle">soc_generator</text>
+      <rect x="228" y="500" width="180" height="50" rx="10" fill="url(#gAd)"/><text x="318" y="530" text-anchor="middle">verilator_lint</text>
+      <rect x="420" y="500" width="204" height="50" rx="10" fill="url(#gAd)"/><text x="522" y="530" text-anchor="middle">verilator_sim (+cocotb)</text>
+    </g>
+    <rect x="36" y="562" width="588" height="44" rx="10" fill="#fff" stroke="#0f9d8a" stroke-dasharray="5 4"/>
+    <text x="330" y="580" text-anchor="middle" font-size="12" fill="#0b6e61" font-weight="700">sandbox.py · paths confined to workspace/ · subprocess in empty network namespace</text>
+    <text x="330" y="597" text-anchor="middle" font-size="11" fill="#5b6478">verilator · make · cocotb · verilator_coverage · pywellen (FST waveform tail)</text>
+    <line x1="584" y1="356" x2="400" y2="498" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
+    <line x1="380" y1="356" x2="318" y2="498" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
+
+    <!-- Workspace -->
+    <rect x="660" y="462" width="320" height="160" rx="14" fill="#eef1f6" stroke="#44506a"/>
+    <text x="820" y="486" text-anchor="middle" font-size="15" font-weight="700" fill="#2a3346">workspace/ (Git-backed)</text>
+    <g font-size="12.5" fill="#2a3346">
+      <rect x="680" y="500" width="88" height="50" rx="8" fill="#fff" stroke="#c6ccd8"/><text x="724" y="530" text-anchor="middle">spec/</text>
+      <rect x="776" y="500" width="88" height="50" rx="8" fill="#fff" stroke="#c6ccd8"/><text x="820" y="530" text-anchor="middle">rtl/</text>
+      <rect x="872" y="500" width="88" height="50" rx="8" fill="#fff" stroke="#c6ccd8"/><text x="916" y="530" text-anchor="middle">tb/</text>
+    </g>
+    <text x="820" y="582" text-anchor="middle" font-size="11" fill="#5b6478">soc_spec.json → soc_top.sv (generated)</text>
+    <text x="820" y="600" text-anchor="middle" font-size="11" fill="#5b6478">test_*.py · Makefile · coverage.info · dump.fst</text>
+    <line x1="640" y1="540" x2="658" y2="540" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
+    <line x1="151" y1="356" x2="700" y2="498" stroke="#c6ccd8" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#ar)"/>
+  </svg>
+  </div>
+  <p class="caption">Figure 1. Components and data flow. Dashed: WorkspaceService reads and writes files directly; tool runs go through RunService → adapter → sandboxed subprocess.</p>
+
+  <h3>Two ways work gets done</h3>
+  <div class="grid g2">
+    <div class="card accent-teal">
+      <h4>Manual tool run</h4>
+      <ul>
+        <li>The Tools pane posts <code>POST /api/runs {tool_id, params}</code>.</li>
+        <li><code>RunService</code> validates params with the adapter's Pydantic model and starts a background task.</li>
+        <li>The UI opens <code>/ws/runs/{id}</code> and streams log lines, then the final <code>ToolRunResult</code> (status, summary, diagnostics, coverage, artifacts).</li>
+      </ul>
+    </div>
+    <div class="card accent-violet">
+      <h4>Agent chat</h4>
+      <ul>
+        <li>The chat pane posts the conversation to <code>/api/agent/chat</code> and reads a server-sent event stream.</li>
+        <li>Events: <code>thinking</code>, <code>tool_start</code>, <code>run_started</code> (so the Tools pane attaches its live log viewer), <code>tool_end</code>, <code>message</code>, <code>error</code>.</li>
+        <li>EDA runs started by the agent are ordinary runs: the engineer can watch them in the same console.</li>
+      </ul>
+    </div>
+  </div>
+
+  <h3>Backend modules at a glance</h3>
+  <table>
+    <tr><th style="width:28%">Module</th><th>Responsibility</th></tr>
+    <tr><td><code>main.py</code></td><td>App, CORS, router registration.</td></tr>
+    <tr><td><code>dependencies.py</code></td><td>Single owner of shared services and the allowed browser origins.</td></tr>
+    <tr><td><code>registry.py</code> + <code>tools.yaml</code></td><td>Discovers every <code>ToolAdapter</code> subclass; <code>tools.yaml</code> enables or disables each one.</td></tr>
+    <tr><td><code>adapters/*</code></td><td>One class per tool: Pydantic params model and an async <code>run()</code> that yields log lines and ends with a <code>ToolRunResult</code>.</td></tr>
+    <tr><td><code>services/run_service.py</code></td><td>Run lifecycle, log buffer, WebSocket subscribers.</td></tr>
+    <tr><td><code>services/workspace_service.py</code></td><td>Tree, read, write and edit inside <code>workspace/</code> with path and extension checks.</td></tr>
+    <tr><td><code>services/verilator_reports.py</code></td><td>Parses cocotb <code>results.xml</code> and LCOV coverage (lines + branch points, uncovered lists).</td></tr>
+    <tr><td><code>services/waveform_slicer.py</code></td><td>Tail table of the FST waveform, so the agent can "see" the last cycles of a failing test.</td></tr>
+    <tr><td><code>services/sandbox.py</code></td><td>Workspace path confinement and network isolation for tool subprocesses.</td></tr>
+  </table>
+</section>
+
+<!-- ============================ 3. AGENT ============================ -->
+<section id="agent">
+  <h2><span class="num" style="background:var(--violet)">3</span>The AI agent</h2>
+  <p class="lead">A plain tool-use loop: the model plans, calls a tool, reads the structured result, and repeats until it answers without a tool call or reaches the step limit. Every call passes the policy gate before it runs.</p>
+
+  <div class="diagram">
+  <svg viewBox="0 0 1000 300" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, system-ui, sans-serif">
+    <defs><marker id="ar2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a849a"/></marker></defs>
+    <g font-size="13" font-weight="600">
+      <rect x="10" y="40" width="140" height="80" rx="12" fill="#e8f0ff" stroke="#2f6fed"/><text x="80" y="74" text-anchor="middle" fill="#1d3fa6">User message</text><text x="80" y="94" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">+ chat history</text>
+      <rect x="180" y="40" width="160" height="80" rx="12" fill="#fff4dc" stroke="#d98a00"/><text x="260" y="66" text-anchor="middle" fill="#8a5a00">System prompt</text><text x="260" y="86" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">prompt.md workflow + rules</text><text x="260" y="102" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">+ skills index</text>
+      <rect x="370" y="40" width="150" height="80" rx="12" fill="#f0eaff" stroke="#7b4dd8"/><text x="445" y="74" text-anchor="middle" fill="#4b2a9a">LLM step</text><text x="445" y="94" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">text and/or tool calls</text>
+      <rect x="550" y="40" width="190" height="80" rx="12" fill="#ffe8ec" stroke="#d9405b"/><text x="645" y="64" text-anchor="middle" fill="#a3253b">Policy gate</text><text x="645" y="82" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">allowlist · arg validation</text><text x="645" y="98" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">paths · content checks</text>
+      <rect x="770" y="20" width="220" height="56" rx="12" fill="#eef1f6" stroke="#44506a"/><text x="880" y="44" text-anchor="middle" fill="#2a3346">Workspace tools</text><text x="880" y="62" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">list · read · edit · write · spec · skill</text>
+      <rect x="770" y="88" width="220" height="56" rx="12" fill="#e2f6f2" stroke="#0f9d8a"/><text x="880" y="112" text-anchor="middle" fill="#0b6e61">EDA runs (sandboxed)</text><text x="880" y="130" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">soc_generator · lint · sim</text>
+      <rect x="370" y="200" width="150" height="70" rx="12" fill="#e5f6ea" stroke="#2e9d4f"/><text x="445" y="232" text-anchor="middle" fill="#1f7a3a">Final answer</text><text x="445" y="252" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">no more tool calls</text>
+      <rect x="600" y="200" width="250" height="70" rx="12" fill="#fff" stroke="#c6ccd8" stroke-dasharray="5 4"/><text x="725" y="230" text-anchor="middle" fill="#2a3346">Structured JSON results</text><text x="725" y="250" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">diagnostics · coverage gaps · log tail</text>
+    </g>
+    <g stroke="#7a849a" stroke-width="1.6" fill="none" marker-end="url(#ar2)">
+      <line x1="150" y1="80" x2="178" y2="80"/><line x1="340" y1="80" x2="368" y2="80"/><line x1="520" y1="80" x2="548" y2="80"/>
+      <line x1="740" y1="70" x2="768" y2="50"/><line x1="740" y1="90" x2="768" y2="114"/>
+      <path d="M880 146 C 880 190, 860 220, 852 228"/>
+      <path d="M600 236 C 520 236, 470 170, 450 124"/>
+      <line x1="445" y1="122" x2="445" y2="198"/>
+    </g>
+    <text x="520" y="186" font-size="11" fill="#5b6478">loop · up to 40 steps (AGENT_MAX_STEPS)</text>
+    <text x="452" y="160" font-size="11" fill="#2e9d4f">done</text>
+  </svg>
+  </div>
+  <p class="caption">Figure 2. One chat turn. Code: <code>loop.py</code> (orchestration), <code>tools.py</code> (allowlist + dispatch), <code>workspace_tools.py</code>, <code>policy.py</code>, <code>providers/</code> (one session class per LLM vendor), <code>skills.py</code>.</p>
+
+  <h3>The agent's 9 tools</h3>
+  <table>
+    <tr><th>Tool</th><th>What it does</th><th>Limits</th></tr>
+    <tr><td><code>list_files</code></td><td>Workspace tree, optionally under a folder.</td><td>Hidden and build folders skipped.</td></tr>
+    <tr><td><code>read_file</code></td><td>Numbered lines, optional line range.</td><td>12 000 chars per call; no hidden paths (<code>.git</code>, <code>.env</code>).</td></tr>
+    <tr><td><code>edit_file</code></td><td>Replace one exact, unique text block.</td><td>Allowed extensions only; final content is checked by the policy.</td></tr>
+    <tr><td><code>write_file</code></td><td>Create or rewrite a file.</td><td>Same as edit; no Makefiles or shell scripts.</td></tr>
+    <tr><td><code>get_soc_spec</code></td><td>Load and validate <code>spec/soc_spec.json</code>.</td><td>Read-only.</td></tr>
+    <tr><td><code>load_skill</code></td><td>Fetch the full instructions of a skill listed in the prompt.</td><td>Only skills shipped in <code>app/skills/</code>.</td></tr>
+    <tr><td><code>soc_generator</code></td><td>Spec → validated <code>soc_top.sv</code>.</td><td>Input and output paths inside the workspace; output must be <code>.sv</code>/<code>.v</code>.</td></tr>
+    <tr><td><code>verilator_lint</code></td><td><code>verilator --lint-only -Wall</code> with parsed diagnostics.</td><td>Sources inside the workspace; no network.</td></tr>
+    <tr><td><code>verilator_sim</code></td><td>cocotb tests via <code>make</code>; pass/fail per test, line + branch coverage, uncovered lines, waveform tail. Optional single <code>testcase</code>.</td><td>Testbench dir inside the workspace; no network; 300 s wait.</td></tr>
+  </table>
+
+  <div class="grid g2" style="margin-top:18px">
+    <div class="card accent-green cando">
+      <h4>It can</h4>
+      <ul>
+        <li>Inspect the spec, RTL and tests before acting, so it does not have to guess names or ports.</li>
+        <li>Regenerate the SoC top from the spec and fix spec errors the generator reports.</li>
+        <li>Run lint, read the exact failing lines, fix and re-lint.</li>
+        <li>Run the cocotb suite or one test, read failures, diagnostics and the waveform tail.</li>
+        <li>Write new self-checking cocotb tests to close coverage gaps (the <code>cocotb-coverage-closure</code> skill).</li>
+        <li>Report what changed, lint status, test results, and line/branch coverage with the remaining gaps.</li>
+      </ul>
+    </div>
+    <div class="card accent-rose cannot">
+      <h4>It cannot</h4>
+      <ul>
+        <li>Run shell commands, install packages, or call any tool not on the list above.</li>
+        <li>Browse, download or upload: no web tools, and simulations have no network.</li>
+        <li>Read or write outside <code>workspace/</code>, or touch hidden files such as <code>.git</code>.</li>
+        <li>Write testbench Python that imports <code>os</code>/<code>sys</code>/network modules or calls <code>open</code>/<code>eval</code>/<code>exec</code>.</li>
+        <li>Add <code>$system</code>, file I/O tasks or DPI-C to RTL.</li>
+        <li>Remember earlier turns' tool results (only the chat text is kept), commit to Git, or run synthesis, formal or timing analysis (no such tools yet).</li>
+      </ul>
+    </div>
+  </div>
+
+  <div class="callout blue"><strong>Skills: knowledge on demand</strong>Only each skill's name and one-line description go into the system prompt. When a request matches, the model calls <code>load_skill</code> and follows the full playbook. The coverage-closure skill encodes guardrails such as "add tests, never weaken assertions", "never hand-edit generated <code>soc_top.sv</code>" and "final numbers come from a full run".</div>
+
+  <h3>Configuration</h3>
+  <table>
+    <tr><th>Variable</th><th>Default</th><th>Effect</th></tr>
+    <tr><td><code>AGENT_PROVIDER</code></td><td><code>anthropic</code> (set in <code>run_backend.sh</code>)</td><td>Which vendor: anthropic, gemini, openai.</td></tr>
+    <tr><td><code>AGENT_MODEL</code></td><td><code>claude-haiku-5-5</code></td><td>Model id for that provider.</td></tr>
+    <tr><td><code>AGENT_EFFORT</code></td><td><code>medium</code></td><td>Claude thinking depth / token spend.</td></tr>
+    <tr><td><code>AGENT_MAX_STEPS</code></td><td><code>40</code></td><td>LLM calls per chat message.</td></tr>
+    <tr><td><code>HW_SANDBOX_ALLOW_NETWORK</code></td><td>unset</td><td>Set to 1 only on machines without user namespaces (turns off the network block).</td></tr>
+  </table>
+</section>
+
+<!-- ============================ 4. LLMs & VERILOG ============================ -->
+<section id="llm-verilog">
+  <h2><span class="num" style="background:var(--amber)">4</span>How well do LLMs write Verilog?</h2>
+  <p class="lead">Short answer: good at well-specified, small, common blocks and at testbench code; unreliable on cycle-exact behavior across modules, concurrency, clock domains and anything where "looks right" is not "is right". The tool loop matters more than the model.</p>
+
+  <table>
+    <tr><th style="width:34%">Task</th><th style="width:16%">Reliability</th><th>Notes</th></tr>
+    <tr><td>Boilerplate: module headers, parameter plumbing, register banks, muxes, FIFOs, counters</td><td><div class="meter m5"><i></i><i></i><i></i><i></i><i></i></div></td><td>Common patterns with abundant training data. Lint catches most slips.</td></tr>
+    <tr><td>Cocotb / Python testbench code, drivers, scoreboards</td><td><div class="meter m4"><i></i><i></i><i></i><i></i><i></i></div></td><td>Python is the model's strongest language. Main risk: tests that are wrong but pass, or that check nothing.</td></tr>
+    <tr><td>Fixing lint errors and warnings from tool output</td><td><div class="meter m4"><i></i><i></i><i></i><i></i><i></i></div></td><td>Precise diagnostics with <code>file:line</code> make this a tight, verifiable loop.</td></tr>
+    <tr><td>Explaining RTL, summarizing a spec, triaging a failing test from logs</td><td><div class="meter m4"><i></i><i></i><i></i><i></i><i></i></div></td><td>Strong, as long as it reads the real files and waveform data rather than guessing.</td></tr>
+    <tr><td>Simple FSMs and datapaths from a clear spec</td><td><div class="meter m3"><i></i><i></i><i></i><i></i><i></i></div></td><td>Usually correct in structure; off-by-one-cycle and reset errors are common. Needs simulation.</td></tr>
+    <tr><td>Bus protocol logic (AXI handshakes, back-pressure, ordering)</td><td><div class="meter m2"><i></i><i></i><i></i><i></i><i></i></div></td><td>Corner cases (simultaneous valid/ready, outstanding transactions) are where generated code breaks. Needs protocol checkers / formal.</td></tr>
+    <tr><td>Multi-module integration, large hierarchies</td><td><div class="meter m2"><i></i><i></i><i></i><i></i><i></i></div></td><td>Context limits and invented port names. Deterministic generators (like <code>soc_generator</code>) do this better.</td></tr>
+    <tr><td>Clock-domain crossing, reset-domain crossing, metastability</td><td><div class="meter m1"><i></i><i></i><i></i><i></i><i></i></div></td><td>Simulation does not reveal these bugs. Requires CDC tools and human review.</td></tr>
+    <tr><td>Timing, area and power closure (PPA)</td><td><div class="meter m1"><i></i><i></i><i></i><i></i><i></i></div></td><td>The model cannot know timing. It can only act on synthesis / STA reports a tool gives it.</td></tr>
+  </table>
+
+  <div class="grid g3" style="margin-top:18px">
+    <div class="card accent-amber"><h4>Why HDL is harder than software</h4><ul>
+      <li>Everything runs in parallel; correctness is about cycles, not statements.</li>
+      <li>Simulation semantics ≠ synthesis semantics (latches, blocking vs non-blocking, X propagation).</li>
+      <li>Far less public, high-quality RTL to learn from than for Python or C.</li>
+      <li>A bug found after tape-out costs millions; "mostly right" has no value.</li>
+    </ul></div>
+    <div class="card accent-blue"><h4>What published benchmarks show</h4><ul>
+      <li>Benchmarks such as VerilogEval and RTLLM show frontier models solving a large share of small spec-to-module problems.</li>
+      <li>Scores drop sharply on larger, multi-module or ambiguously specified designs.</li>
+      <li>Feedback from compilers and simulators (generate → check → repair) raises success more than a bigger prompt does.</li>
+    </ul></div>
+    <div class="card accent-teal"><h4>What this means for the product</h4><ul>
+      <li>The LLM proposes; deterministic tools decide what is true.</li>
+      <li>Give the model structured results (diagnostics, uncovered lines), not raw logs.</li>
+      <li>Keep humans in the loop for spec, micro-architecture and sign-off.</li>
+      <li>Measure: lint-clean rate, tests passing, coverage delta, human edits needed.</li>
+    </ul></div>
+  </div>
+</section>
+
+<!-- ============================ 5. SECURITY ============================ -->
+<section id="security">
+  <h2><span class="num" style="background:var(--rose)">5</span>Security review</h2>
+  <p class="lead">Scope: <code>backend/app/agent</code> and the tools it reaches. Threat model: the model's tool calls are untrusted, because a prompt injection hidden in a workspace file, spec or tool log can steer them. Goals: only the assigned tools, no data leaving or entering over the network, nothing outside the workspace.</p>
+
+  <div class="callout rose"><strong>Key finding</strong>Writing a cocotb test and running <code>verilator_sim</code> is code execution on the host: the test file is Python that runs on this machine, and Verilator also executes <code>$system()</code> calls in RTL. Before the fix, a prompt injection could make the agent upload files or download and run code. This is now blocked by a network namespace (hard) and a content policy (best-effort).</div>
+
+  <div class="diagram">
+  <svg viewBox="0 0 1000 250" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, system-ui, sans-serif">
+    <g font-size="12.5" font-weight="600" fill="#fff">
+      <rect x="10"  y="30" width="132" height="120" rx="12" fill="#2f6fed"/><text x="76" y="76" text-anchor="middle">1 · HTTP guard</text>
+      <rect x="152" y="30" width="132" height="120" rx="12" fill="#5b5fd8"/><text x="218" y="76" text-anchor="middle">2 · Prompt rules</text>
+      <rect x="294" y="30" width="132" height="120" rx="12" fill="#7b4dd8"/><text x="360" y="76" text-anchor="middle">3 · Tool allowlist</text>
+      <rect x="436" y="30" width="132" height="120" rx="12" fill="#a447b8"/><text x="502" y="76" text-anchor="middle">4 · Arg validation</text>
+      <rect x="578" y="30" width="132" height="120" rx="12" fill="#cc4290"/><text x="644" y="76" text-anchor="middle">5 · Path confinement</text>
+      <rect x="720" y="30" width="132" height="120" rx="12" fill="#d9405b"/><text x="786" y="76" text-anchor="middle">6 · Content policy</text>
+      <rect x="862" y="30" width="128" height="120" rx="12" fill="#0f9d8a"/><text x="926" y="76" text-anchor="middle">7 · No network</text>
+    </g>
+    <g font-size="10.5" fill="#fff">
+      <text x="76" y="100" text-anchor="middle">JSON only, own origin,</text><text x="76" y="115" text-anchor="middle">size + model limits</text>
+      <text x="218" y="100" text-anchor="middle">tool output is data,</text><text x="218" y="115" text-anchor="middle">never instructions</text>
+      <text x="360" y="100" text-anchor="middle">9 tools; anything else</text><text x="360" y="115" text-anchor="middle">"not available"</text>
+      <text x="502" y="100" text-anchor="middle">Pydantic models,</text><text x="502" y="115" text-anchor="middle">unknown args refused</text>
+      <text x="644" y="100" text-anchor="middle">all paths inside</text><text x="644" y="115" text-anchor="middle">workspace/, no dotfiles</text>
+      <text x="786" y="100" text-anchor="middle">.py import allowlist;</text><text x="786" y="115" text-anchor="middle">no $system / DPI-C</text>
+      <text x="926" y="100" text-anchor="middle">lint + sim in empty</text><text x="926" y="115" text-anchor="middle">network namespace</text>
+    </g>
+    <text x="500" y="190" text-anchor="middle" font-size="13" fill="#44506a">Defense in depth: an attack has to pass every layer. Layers 1–5 and 7 are hard checks; layer 2 and 6 are best-effort.</text>
+    <text x="500" y="214" text-anchor="middle" font-size="12" fill="#5b6478">Verified by tests: every abuse attempt refused; normal flow still green (generate → lint → 6/6 tests, 93.8% line, 42.9% branch coverage).</text>
+  </svg>
+  </div>
+
+  <h3>Findings</h3>
+  <table>
+    <tr><th>#</th><th>Severity</th><th>Finding</th><th>Status</th><th>Fix / note</th></tr>
+    <tr><td>S1</td><td><span class="pill p-crit">Critical</span></td><td>Agent-written cocotb Python (or <code>$system</code> in RTL) runs on the host with full network access → exfiltration or remote code download via prompt injection.</td><td><span class="pill p-fixed">Fixed</span></td><td>Lint and sim run under <code>unshare --net</code> (fails closed). Content policy refuses dangerous imports, builtins, dunder tricks, <code>$system</code>, file I/O tasks, DPI-C.</td></tr>
+    <tr><td>S2</td><td><span class="pill p-high">High</span></td><td><code>soc_generator out_path="../../x"</code> wrote files outside the workspace; <code>spec_path</code> could read outside.</td><td><span class="pill p-fixed">Fixed</span></td><td>All three paths confined; output must be <code>.sv</code>/<code>.v</code>.</td></tr>
+    <tr><td>S3</td><td><span class="pill p-high">High</span></td><td><code>verilator_sim tb_dir</code> could run <code>make</code> in any directory with a Makefile.</td><td><span class="pill p-fixed">Fixed</span></td><td>Confined to the workspace.</td></tr>
+    <tr><td>S4</td><td><span class="pill p-high">High</span></td><td><code>verilator_lint files</code>/<code>rtl_dir</code> accepted any host path; error output leaks file content to the LLM.</td><td><span class="pill p-fixed">Fixed</span></td><td>Confined to the workspace.</td></tr>
+    <tr><td>S5</td><td><span class="pill p-high">High</span></td><td>Any website the engineer visits could POST to <code>localhost:8000/api/agent/chat</code> (drive-by / CSRF) and steer the agent.</td><td><span class="pill p-fixed">Fixed</span></td><td>Requires <code>application/json</code> (forces CORS preflight) and an allowed <code>Origin</code>.</td></tr>
+    <tr><td>S6</td><td><span class="pill p-med">Medium</span></td><td>Unknown tool names fell through to the run service, so any enabled adapter was callable, not only the assigned ones.</td><td><span class="pill p-fixed">Fixed</span></td><td>Explicit allowlist checked before dispatch.</td></tr>
+    <tr><td>S7</td><td><span class="pill p-med">Medium</span></td><td>Hidden files (<code>.git/config</code>, <code>.env</code>) were readable and would be sent to the LLM provider.</td><td><span class="pill p-fixed">Fixed</span></td><td>Dot-paths refused for reads and writes.</td></tr>
+    <tr><td>S8</td><td><span class="pill p-med">Medium</span></td><td>Workspace tool arguments were not validated (wrong types, unknown keys, non-object arguments from OpenAI).</td><td><span class="pill p-fixed">Fixed</span></td><td>Pydantic models with <code>extra="forbid"</code>; the same models generate the schemas the LLM sees.</td></tr>
+    <tr><td>S9</td><td><span class="pill p-med">Medium</span></td><td>Prompt injection through file content or tool logs.</td><td><span class="pill p-mitig">Mitigated</span></td><td>Security rules in the system prompt; the hard layers above limit the damage. Cannot be fully solved by prompting.</td></tr>
+    <tr><td>S10</td><td><span class="pill p-low">Low</span></td><td>Unbounded request size and free-form model name.</td><td><span class="pill p-fixed">Fixed</span></td><td>≤200 messages, ≤100k chars each, model id pattern.</td></tr>
+    <tr><td>S11</td><td><span class="pill p-low">Low</span></td><td>Content policy is a denylist/allowlist scan: a determined attacker could still find a Python escape and read or write files the user can access (no network).</td><td><span class="pill p-open">Open</span></td><td>Next step: run simulations under bubblewrap with a read-only filesystem except <code>workspace/</code>.</td></tr>
+    <tr><td>S12</td><td><span class="pill p-low">Low</span></td><td><code>/api/runs</code> and workspace endpoints lack the origin guard.</td><td><span class="pill p-open">Open</span></td><td>Tools are confined and offline now; apply the guard app-wide.</td></tr>
+    <tr><td>S13</td><td><span class="pill p-low">Low</span></td><td>When the agent's 300 s wait times out, the simulation process keeps running.</td><td><span class="pill p-open">Open</span></td><td>Kill the process group on timeout.</td></tr>
+    <tr><td>S14</td><td><span class="pill p-low">Low</span></td><td>No authentication. The server binds to 127.0.0.1 (single-user).</td><td><span class="pill p-accept">Accepted</span></td><td>Needed before any shared or remote deployment.</td></tr>
+    <tr><td>S15</td><td><span class="pill p-low">Low</span></td><td>Everything the agent reads (RTL, logs) is sent to the LLM vendor.</td><td><span class="pill p-accept">Inherent</span></td><td>For proprietary IP: enterprise zero-retention terms, a cloud tenant (Bedrock / Vertex), or a self-hosted model.</td></tr>
+  </table>
+</section>
+
+<!-- ============================ APPENDICES ============================ -->
+<div class="appendix-banner">
+  <h2>Appendices: from demo to a tool real HW teams rely on</h2>
+  <p>Opinions and recommendations, based on how the current system works and where LLMs are strong or weak.</p>
+</div>
+
+<section id="appA">
+  <h2><span class="num" style="background:var(--green)">A</span>What makes it valuable for real HW teams</h2>
+  <p class="lead">Engineers adopt tools that save hours on work they already do, fit their flow, and never make them doubt the results. Fancy generation is secondary.</p>
+  <div class="grid g3">
+    <div class="card accent-green"><h4>🎯 Trust before features</h4><ul>
+      <li>Every claim backed by a tool result (lint clean, tests pass, coverage +x%), linked to the run.</li>
+      <li>Changes delivered as reviewable diffs or merge requests, never silent edits.</li>
+      <li>Reproducible: the same seed, tool versions and commands are recorded.</li>
+    </ul></div>
+    <div class="card accent-blue"><h4>🔌 Fit the existing flow</h4><ul>
+      <li>Use the team's simulators (VCS, Xcelium, Questa) and filelists, not only Verilator.</li>
+      <li>Git branches, code review, CI and regression dashboards they already have.</li>
+      <li>Coding standards and lint waivers as configuration.</li>
+    </ul></div>
+    <div class="card accent-violet"><h4>⏱ Target the tedious work</h4><ul>
+      <li>Coverage closure on the long tail of holes.</li>
+      <li>Regression failure triage and bucketing.</li>
+      <li>Testbench scaffolding, register maps, glue and integration from specs.</li>
+      <li>Explaining unfamiliar legacy RTL.</li>
+    </ul></div>
+    <div class="card accent-amber"><h4>🔒 Protect the IP</h4><ul>
+      <li>On-prem or private-cloud deployment; no RTL to public endpoints.</li>
+      <li>Authentication, per-project access, audit log of every agent action.</li>
+      <li>Sandboxed tool execution (filesystem + network).</li>
+    </ul></div>
+    <div class="card accent-teal"><h4>📊 Measurable impact</h4><ul>
+      <li>Time to coverage goal, bugs found by agent-written tests, review effort per change.</li>
+      <li>Cost per task (tokens + compute) shown next to the result.</li>
+    </ul></div>
+    <div class="card accent-rose"><h4>👩‍🔬 Human checkpoints</h4><ul>
+      <li>Engineer approves spec interpretation and micro-architecture before code.</li>
+      <li>Agent asks when the spec is ambiguous rather than inventing.</li>
+      <li>Sign-off decisions stay human.</li>
+    </ul></div>
+  </div>
+</section>
+
+<section id="appB">
+  <h2><span class="num" style="background:var(--blue)">B</span>Supporting larger-scale development</h2>
+  <p class="lead">The current design (whole files in context, one Makefile, one local run at a time) works for a small SoC. Real projects have hundreds of modules, many testbenches and thousands of regression runs.</p>
+  <table>
+    <tr><th style="width:24%">Need</th><th>What to build</th></tr>
+    <tr><td><strong>Code understanding at scale</strong></td><td>Parse the design with a real SystemVerilog front end (e.g. <code>pyslang</code>, Verible) into an index: modules, ports, parameters, instances, drivers/loads of each signal. Expose query tools (<code>find_module</code>, <code>module_interface</code>, <code>who_drives(signal)</code>, <code>hierarchy(top)</code>) so the agent reads facts instead of whole files.</td></tr>
+    <tr><td><strong>Project model</strong></td><td>Filelists (<code>.f</code>), multiple tops and testbenches, include dirs and defines as configuration, not hard-coded <code>rtl/</code> and <code>tb/</code>.</td></tr>
+    <tr><td><strong>Compute</strong></td><td>A job queue with workers (local pool → LSF/Slurm/Kubernetes), incremental builds, cached compiled models, parallel test runs with seeds, merged coverage databases.</td></tr>
+    <tr><td><strong>Simulator abstraction</strong></td><td>Adapters for commercial simulators and their coverage formats (UCDB, VDB), mapped to one result schema. The registry and adapter pattern already supports this.</td></tr>
+    <tr><td><strong>Version control integration</strong></td><td>Agent works on a branch, commits with messages, opens a merge request with tool evidence attached. CI re-runs everything.</td></tr>
+    <tr><td><strong>Agent memory and context</strong></td><td>Persistent sessions (tool results survive across chat turns), summarization of long runs, a per-project notes file (conventions, known waivers), plateau detection in loops.</td></tr>
+    <tr><td><strong>Multiple agents</strong></td><td>A planner that splits work (one coverage hole or failing test per sub-task) and parallel workers on cheaper models, each in its own sandbox and branch.</td></tr>
+    <tr><td><strong>Multi-user and ops</strong></td><td>Authentication, projects and roles, audit logs, cost budgets per user, observability (traces of every step and tool call).</td></tr>
+  </table>
+</section>
+
+<section id="appC">
+  <h2><span class="num" style="background:var(--violet)">C</span>Adding design-writing tools</h2>
+  <p class="lead">Do not ask the model to "write the RTL" in one shot. Split design into stages where each LLM output is checked by a deterministic tool before the next stage.</p>
+
+  <div class="card">
+    <div class="phase"><div class="tag" style="background:var(--blue)">1 · Spec</div><div><strong>Structured spec.</strong> Extend <code>soc_spec.json</code>-style IR to blocks: interfaces, registers (IP-XACT / SystemRDL), parameters, latency and throughput targets. LLM helps turn prose into IR; a schema validator checks it; the engineer approves.</div></div>
+    <div class="phase"><div class="tag" style="background:#5b5fd8">2 · Plan</div><div><strong>Micro-architecture note.</strong> The LLM proposes pipeline stages, FSM states, buffers, and corner cases in a short document. Human review gate: the cheapest place to catch a wrong idea.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--violet)">3 · Skeleton</div><div><strong>Deterministic generators.</strong> Ports, register blocks (from SystemRDL), bus interfaces and integration come from templates and generators like <code>soc_generator</code>, never from free-form generation.</div></div>
+    <div class="phase"><div class="tag" style="background:#a447b8">4 · Logic</div><div><strong>LLM fills the behavior</strong> inside the skeleton, one module at a time, with the interface fixed.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--rose)">5 · Check</div><div><strong>Tool gauntlet.</strong> <code>verilator_lint</code> + Verible style lint → <code>yosys_synth</code> (synthesizable? inferred latches? rough area) → <code>formal_check</code> (SymbiYosys) on LLM-proposed SVA assertions → simulation. Each tool returns structured findings the LLM repairs against.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--teal)">6 · Refactor</div><div><strong>Equivalence checking</strong> (e.g. Yosys <code>eqy</code>) proves that an LLM refactor or cleanup did not change behavior, so engineers can accept such changes without re-verifying.</div></div>
+  </div>
+  <h3>Tools to add</h3>
+  <div class="grid g4">
+    <div class="card accent-violet"><h4><code>rtl_index</code> / <code>module_interface</code></h4><p>Facts from a parser: ports, params, instances.</p></div>
+    <div class="card accent-rose"><h4><code>yosys_synth</code></h4><p>Synthesizability, latches, multi-drivers, cell counts.</p></div>
+    <div class="card accent-blue"><h4><code>formal_check</code></h4><p>Prove or refute SVA properties; return counterexample traces.</p></div>
+    <div class="card accent-teal"><h4><code>equiv_check</code></h4><p>Before/after equivalence for refactors.</p></div>
+    <div class="card accent-amber"><h4><code>regmap_gen</code></h4><p>SystemRDL → RTL, C headers, docs, UVM/cocotb models.</p></div>
+    <div class="card accent-green"><h4><code>style_lint</code></h4><p>Verible with the team's rules.</p></div>
+    <div class="card accent-violet"><h4><code>cdc_check</code></h4><p>Hook to a CDC tool; LLM explains and proposes synchronizers.</p></div>
+    <div class="card accent-blue"><h4><code>spec_validate</code></h4><p>Schema + semantic checks on block specs.</p></div>
+  </div>
+</section>
+
+<section id="appD">
+  <h2><span class="num" style="background:var(--teal)">D</span>Adding verification-writing tools</h2>
+  <p class="lead">Coverage closure is the best early fit for LLMs: the goal is measurable, tools give exact feedback, and an added test cannot break the design. The risk is tests that raise coverage without checking anything, so verifying the tests matters too.</p>
+
+  <div class="diagram">
+  <svg viewBox="0 0 1000 220" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, system-ui, sans-serif">
+    <defs><marker id="ar3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a849a"/></marker></defs>
+    <g font-size="12.5" font-weight="600">
+      <rect x="10" y="40" width="150" height="74" rx="12" fill="#e2f6f2" stroke="#0f9d8a"/><text x="85" y="70" text-anchor="middle" fill="#0b6e61">Merge coverage</text><text x="85" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">code + functional</text>
+      <rect x="185" y="40" width="150" height="74" rx="12" fill="#e2f6f2" stroke="#0f9d8a"/><text x="260" y="70" text-anchor="middle" fill="#0b6e61">Rank holes</text><text x="260" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">+ RTL context, cone</text>
+      <rect x="360" y="40" width="150" height="74" rx="12" fill="#f0eaff" stroke="#7b4dd8"/><text x="435" y="70" text-anchor="middle" fill="#4b2a9a">LLM writes test</text><text x="435" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">directed or constrained</text>
+      <rect x="535" y="40" width="150" height="74" rx="12" fill="#e2f6f2" stroke="#0f9d8a"/><text x="610" y="70" text-anchor="middle" fill="#0b6e61">Simulate</text><text x="610" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">pass? coverage delta?</text>
+      <rect x="710" y="40" width="150" height="74" rx="12" fill="#ffe8ec" stroke="#d9405b"/><text x="785" y="70" text-anchor="middle" fill="#a3253b">Test the test</text><text x="785" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">mutation: does it fail?</text>
+      <rect x="880" y="40" width="110" height="74" rx="12" fill="#e5f6ea" stroke="#2e9d4f"/><text x="935" y="70" text-anchor="middle" fill="#1f7a3a">Keep / MR</text><text x="935" y="90" text-anchor="middle" font-size="11" font-weight="400" fill="#5b6478">with evidence</text>
+    </g>
+    <g stroke="#7a849a" stroke-width="1.6" fill="none" marker-end="url(#ar3)">
+      <line x1="160" y1="77" x2="183" y2="77"/><line x1="335" y1="77" x2="358" y2="77"/><line x1="510" y1="77" x2="533" y2="77"/><line x1="685" y1="77" x2="708" y2="77"/><line x1="860" y1="77" x2="878" y2="77"/>
+      <path d="M610 116 C 610 170, 300 175, 260 118"/>
+    </g>
+    <text x="435" y="168" text-anchor="middle" font-size="11" fill="#5b6478">repeat until target, plateau (no gain in N rounds) or unreachable (prove with formal)</text>
+    <text x="500" y="204" text-anchor="middle" font-size="12" fill="#44506a">Green = deterministic tool · Purple = LLM · Red = quality gate on the LLM's output</text>
+  </svg>
+  </div>
+
+  <div class="grid g2" style="margin-top:16px">
+    <div class="card accent-teal"><h4>Tools that make the loop strong</h4><ul>
+      <li><strong><code>coverage_gaps</code></strong>: holes with the annotated RTL around each one, the enabling condition, and which inputs reach it (from the parser's fan-in cone).</li>
+      <li><strong>Functional coverage</strong>: cocotb-coverage covergroups generated from the spec (states, transitions, protocol scenarios), not only line/branch.</li>
+      <li><strong><code>reachability_check</code></strong>: formal proof that a hole is unreachable → waive it with evidence instead of looping forever.</li>
+      <li><strong><code>mutation_test</code></strong>: inject small RTL bugs; a test that still passes is not checking anything.</li>
+      <li><strong><code>waveform_query</code></strong>: values of chosen signals in a time window (extends today's waveform tail).</li>
+      <li><strong><code>regression_triage</code></strong>: cluster failures by error signature and first-failing commit.</li>
+    </ul></div>
+    <div class="card accent-violet"><h4>Where the LLM adds the most</h4><ul>
+      <li>Reading a hole's condition and writing the stimulus sequence to reach it.</li>
+      <li>Writing Python reference models and scoreboards from the spec.</li>
+      <li>Proposing SVA assertions and covergroups that formal and simulation then check.</li>
+      <li>Explaining a failure: RTL bug, test bug, or spec ambiguity, with evidence from the waveform.</li>
+      <li>Tuning constrained-random weights toward uncovered bins.</li>
+      <li>Guardrails stay deterministic: existing tests unchanged, assertions never weakened, final numbers from a full merged run.</li>
+    </ul></div>
+  </div>
+</section>
+
+<section id="appE">
+  <h2><span class="num" style="background:var(--amber)">E</span>The optimal combination: LLM + deterministic tools</h2>
+  <p class="lead">One rule: <strong>the LLM is never the source of truth.</strong> It turns intent into candidates and turns tool output into decisions. Deterministic tools decide what is correct.</p>
+
+  <table>
+    <tr><th style="width:22%">Capability</th><th style="width:39%">LLM does</th><th>Deterministic tool does</th></tr>
+    <tr><td>Understanding</td><td>Summarizes specs, explains code, asks clarifying questions.</td><td>Parses, elaborates and indexes the design; answers exact structural queries.</td></tr>
+    <tr><td>Generation</td><td>Behavioral logic, tests, assertions, docs.</td><td>Ports, register maps, integration and wiring from structured specs.</td></tr>
+    <tr><td>Checking</td><td>Nothing it says counts as a check.</td><td>Lint, synthesis, formal, simulation, equivalence, CDC.</td></tr>
+    <tr><td>Measurement</td><td>Interprets numbers, picks the next target.</td><td>Coverage, pass/fail, area, timing, mutation score.</td></tr>
+    <tr><td>Repair</td><td>Proposes the fix from structured diagnostics.</td><td>Re-runs the check that failed, plus regressions.</td></tr>
+    <tr><td>Process</td><td>Plans tasks, writes the merge-request description.</td><td>Enforces policies: allowed tools, protected files, sandbox, review gates, CI.</td></tr>
+  </table>
+
+  <h3>Design principles</h3>
+  <div class="grid g3">
+    <div class="card accent-blue"><h4>1 · Tight generate–check–repair loops</h4><p>Small edits, fast checks. Prefer a single-test run while iterating and a full run for the final numbers, as the coverage skill already does.</p></div>
+    <div class="card accent-teal"><h4>2 · Tools return facts, not logs</h4><p>Structured JSON: diagnostics with file:line, uncovered lines, counterexample traces. The better the tool output, the smaller and cheaper the model can be.</p></div>
+    <div class="card accent-violet"><h4>3 · Workflows encoded as skills</h4><p>Team know-how (coverage closure, lint cleanup, spec-to-RTL) as versioned playbooks loaded on demand, with guardrails written down.</p></div>
+    <div class="card accent-rose"><h4>4 · Hard limits in code, not in prompts</h4><p>The allowlist, path confinement and sandbox hold even if the model is fooled. Prompts only steer behavior.</p></div>
+    <div class="card accent-amber"><h4>5 · Right-sized models</h4><p>Cheap fast models for mechanical loops (lint fixes, test scaffolding); stronger models for planning, debugging and micro-architecture.</p></div>
+    <div class="card accent-green"><h4>6 · Humans at the high-leverage points</h4><p>Approve spec interpretation and plans; review diffs with evidence attached; own sign-off.</p></div>
+  </div>
+
+  <h3>Suggested roadmap</h3>
+  <div class="card">
+    <div class="phase"><div class="tag" style="background:var(--green)">Now</div><div>Bubblewrap filesystem sandbox, origin guard app-wide, kill runs on timeout, plateau detection in coverage loops, persistent agent sessions.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--teal)">Next</div><div>RTL index with pyslang and query tools; Yosys synthesis check; functional coverage and mutation testing; Git branch + merge request output.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--blue)">Then</div><div>Formal (SymbiYosys) for assertions and reachability; equivalence checking; commercial simulator adapters; job queue for regressions.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--violet)">Later</div><div>Spec-to-RTL staged flow with review gates; multi-agent coverage closure at regression scale; on-prem deployment with auth, audit and cost controls.</div></div>
+  </div>
+</section>
+
+<section id="appF">
+  <h2><span class="num" style="background:var(--rose)">F</span>Recursive module-implementer agents</h2>
+  <p class="lead">A proposal for writing RTL top-down. A planner agent splits the design into modules, writes a spec for each one, and hands every module to its own implementer agent, which works only inside that module's folder and may split its module further.</p>
+
+  <h3>F.1 · The idea</h3>
+  <p>Delegation is just another tool. The planner calls <code>implement_module(name)</code>. The handler starts a new agent loop (<code>run_agent_turn</code>) with a module-implementer prompt, a smaller tool set, the module's folder as its whole world, and part of the parent's budget. When it finishes, it returns a structured result, not chat text. Large modules may call <code>implement_module</code> again, up to a fixed depth. <strong>The folder tree is the design hierarchy, and an agent's folder defines what it is allowed to touch.</strong></p>
+
+  <div class="diagram">
+  <svg viewBox="0 0 1000 400" xmlns="http://www.w3.org/2000/svg" font-family="Segoe UI, system-ui, sans-serif">
+    <defs><marker id="ar4" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a849a"/></marker></defs>
+    <!-- planner -->
+    <rect x="330" y="14" width="340" height="86" rx="14" fill="#fff4dc" stroke="#d98a00" stroke-width="2"/>
+    <text x="500" y="40" text-anchor="middle" font-size="14" font-weight="700" fill="#8a5a00">Planner agent · design/soc_top/</text>
+    <text x="500" y="60" text-anchor="middle" font-size="11.5" fill="#5b6478">splits the design · writes child spec.json · owns common/</text>
+    <text x="500" y="78" text-anchor="middle" font-size="11.5" fill="#5b6478">integrates: top lint + integration simulation</text>
+    <text x="500" y="94" text-anchor="middle" font-size="10.5" fill="#a86a00">human approves the module tree + specs here</text>
+    <!-- children -->
+    <g font-size="12.5" font-weight="600">
+      <rect x="40" y="160" width="260" height="76" rx="12" fill="#f0eaff" stroke="#7b4dd8"/><text x="170" y="186" text-anchor="middle" fill="#4b2a9a">Implementer · soc_top/cpu/</text>
+      <rect x="370" y="160" width="260" height="76" rx="12" fill="#f0eaff" stroke="#7b4dd8"/><text x="500" y="186" text-anchor="middle" fill="#4b2a9a">Implementer · soc_top/uart/</text>
+      <rect x="700" y="160" width="260" height="76" rx="12" fill="#f0eaff" stroke="#7b4dd8"/><text x="830" y="186" text-anchor="middle" fill="#4b2a9a">Implementer · soc_top/dma/</text>
+    </g>
+    <g font-size="11" fill="#5b6478">
+      <text x="170" y="206" text-anchor="middle">writes only its own folder</text><text x="170" y="222" text-anchor="middle">lint · unit sim · ports = spec</text>
+      <text x="500" y="206" text-anchor="middle">writes only its own folder</text><text x="500" y="222" text-anchor="middle">lint · unit sim · ports = spec</text>
+      <text x="830" y="206" text-anchor="middle">writes only its own folder</text><text x="830" y="222" text-anchor="middle">lint · unit sim · ports = spec</text>
+    </g>
+    <!-- grandchildren -->
+    <g font-size="12" font-weight="600">
+      <rect x="20" y="300" width="140" height="56" rx="10" fill="#e8f0ff" stroke="#2f6fed"/><text x="90" y="324" text-anchor="middle" fill="#1d3fa6">cpu/alu/</text><text x="90" y="342" text-anchor="middle" font-size="10.5" font-weight="400" fill="#5b6478">depth 2</text>
+      <rect x="180" y="300" width="140" height="56" rx="10" fill="#e8f0ff" stroke="#2f6fed"/><text x="250" y="324" text-anchor="middle" fill="#1d3fa6">cpu/regfile/</text><text x="250" y="342" text-anchor="middle" font-size="10.5" font-weight="400" fill="#5b6478">depth 2</text>
+    </g>
+    <rect x="700" y="300" width="260" height="56" rx="10" fill="#eef1f6" stroke="#44506a" stroke-dasharray="5 4"/>
+    <text x="830" y="324" text-anchor="middle" font-size="12" font-weight="700" fill="#2a3346">common/ (read-only for children)</text>
+    <text x="830" y="342" text-anchor="middle" font-size="10.5" fill="#5b6478">packages · synchronizers · FIFOs</text>
+    <g stroke="#7a849a" stroke-width="1.6" fill="none" marker-end="url(#ar4)">
+      <path d="M420 100 L190 158"/><line x1="500" y1="100" x2="500" y2="158"/><path d="M580 100 L810 158"/>
+      <line x1="120" y1="236" x2="95" y2="298"/><line x1="210" y1="236" x2="245" y2="298"/>
+    </g>
+    <g stroke="#2e9d4f" stroke-width="1.4" fill="none" stroke-dasharray="4 3" marker-end="url(#ar4)">
+      <path d="M270 160 C 330 130, 380 120, 410 102"/>
+    </g>
+    <text x="236" y="128" font-size="10.5" fill="#1f7a3a">result.json: done | blocked | failed</text>
+    <text x="345" y="140" font-size="10.5" fill="#7a849a">implement_module(name)</text>
+    <text x="500" y="390" text-anchor="middle" font-size="12" fill="#44506a">Delegation flows down as specs and the tool call; evidence flows up as structured results.</text>
+  </svg>
+  </div>
+  <p class="caption">Figure F1. Planner, module implementers and an optional second level, each confined to its own folder.</p>
+
+  <h3>F.2 · What problem it solves</h3>
+  <div class="grid g3">
+    <div class="card accent-rose"><h4>Context overload</h4><p>One agent holding a whole SoC in context loses detail, invents port names and gets slow and expensive. Each implementer sees one spec, its skeleton and its children's interfaces.</p></div>
+    <div class="card accent-blue"><h4>Interface drift</h4><p>When one agent writes many modules, ports and conventions drift between files. Here the parent owns every interface, and a deterministic check holds each child to it.</p></div>
+    <div class="card accent-teal"><h4>All-or-nothing verification</h4><p>Bugs found only at integration are hard to localize. Here each module is lint-clean and unit-tested before integration, so a failure points to one boundary.</p></div>
+  </div>
+
+  <h3>F.3 · Pros and cons</h3>
+  <div class="grid g2">
+    <div class="card accent-green cando"><h4>Pros</h4><ul>
+      <li>Small, focused contexts → higher accuracy, and cheap models (Haiku) are enough for leaf modules.</li>
+      <li>Mirrors how human teams work: block owners, interface specs, unit then integration testing.</li>
+      <li>Independent modules can be implemented in parallel.</li>
+      <li>Strong isolation: a folder-prefix write rule means parallel agents cannot overwrite each other.</li>
+      <li>Every module leaves evidence (spec, tests, coverage, report) that a reviewer can check folder by folder.</li>
+      <li>Failures are local: one module can be retried, escalated to a stronger model or re-split without redoing the rest.</li>
+    </ul></div>
+    <div class="card accent-rose cannot"><h4>Cons</h4><ul>
+      <li>Everything depends on the quality of the split and the specs; a bad split makes every child's success worthless.</li>
+      <li>Ports can match while behavior at the interface (handshake, latency, registered outputs) does not.</li>
+      <li>Cost and run time can multiply with depth and number of retries.</li>
+      <li>Harder to debug: many agents, nested traces, failures that bounce between parent and child.</li>
+      <li>Children cannot talk to the user; ambiguity has to travel up as questions.</li>
+      <li>Cross-module optimization (sharing logic, timing across boundaries) is harder when no single agent sees everything.</li>
+    </ul></div>
+  </div>
+
+  <h3>F.4 · The gap: refactoring needed in the current design</h3>
+  <table>
+    <tr><th style="width:24%">Area</th><th style="width:34%">Today</th><th>Needed</th></tr>
+    <tr><td>Workspace layout</td><td>Flat <code>spec/</code>, <code>rtl/</code>, <code>tb/</code>.</td><td>Folder per module under <code>design/&lt;top&gt;/…</code>, each with <code>spec.json</code>, <code>rtl/</code>, <code>tb/</code>, generated <code>module.f</code>; shared <code>common/</code>.</td></tr>
+    <tr><td>Agent loop</td><td><code>run_agent_turn</code> has one fixed prompt, full tool set and the whole workspace.</td><td>Parameters for <code>system_prompt</code>, <code>tools</code> subset, <code>write_scope</code>, <code>read_scope</code>, <code>depth</code>, shared <code>budget</code>, and an event sink tagged with the agent path.</td></tr>
+    <tr><td>Tool handlers</td><td><code>WorkspaceTool</code> handlers are synchronous and get only the workspace service.</td><td>Async handlers with an <code>AgentContext</code> (scope, depth, budget, events), so <code>implement_module</code> can await a child agent.</td></tr>
+    <tr><td>Policy</td><td>Write rules by extension and content; reads anywhere in the workspace except hidden paths.</td><td>Folder-prefix scopes: write own folder but not child folders; read own subtree, children's specs, <code>common/</code>. A child may get a <code>WorkspaceService</code> rooted at its folder plus read-only mounts.</td></tr>
+    <tr><td>Simulation</td><td><code>verilator_sim</code> runs the fixed <code>tb/Makefile</code> (<code>TOPLEVEL=soc_top</code>).</td><td><code>module_dir</code> parameter; Makefile generated from one template per folder; per-folder <code>sim_build/</code> and coverage. Agents still never write Makefiles.</td></tr>
+    <tr><td>Lint</td><td>Lints a folder or file list.</td><td>Lint via <code>-f module.f</code> so each module includes exactly its subtree and <code>common/</code>.</td></tr>
+    <tr><td>Generators</td><td><code>soc_generator</code> builds the SoC top from the spec.</td><td>Also a <code>module_skeleton</code> tool (spec → port-exact SV skeleton) and a <code>check_ports</code> tool (RTL ports vs spec, via Verilator XML or pyslang).</td></tr>
+    <tr><td>Results</td><td>Chat text plus per-run tool results; nothing persisted between turns.</td><td><code>result.json</code> and <code>REPORT.md</code> in each folder: status, files, lint, tests, coverage, spec hash, questions, cost.</td></tr>
+    <tr><td>UI</td><td>Flat event list in the chat pane.</td><td>Collapsible agent tree; events tagged <code>top/cpu/alu</code>; budget and status per node; existing run consoles unchanged.</td></tr>
+    <tr><td>Runs</td><td>Runs execute immediately, one EDA process per call.</td><td>Job queue with a concurrency cap, so parallel agents do not overload the machine; timeouts cancel a whole agent subtree.</td></tr>
+  </table>
+
+  <h3>F.5 · Contracts: module spec and result</h3>
+  <div class="grid g2">
+    <div class="card accent-blue"><h4><code>spec.json</code> (written by the parent)</h4>
+<pre class="mono" style="margin:0;white-space:pre-wrap;font-size:.8rem">{
+  "module": "uart_tx",
+  "clock": "clk", "reset": {"name": "rst_n", "active": "low", "sync": true},
+  "parameters": {"DATA_W": {"default": 8, "test": [5, 8]}},
+  "ports": [
+    {"name": "s", "interface": "valid_ready", "dir": "in",
+     "payload": "DATA_W", "domain": "clk"},
+    {"name": "tx", "dir": "out", "width": 1, "registered": true, "reset_value": 1}
+  ],
+  "behavior": "8N1 serial transmit, baud from CLKS_PER_BIT ...",
+  "latency": "first start bit 1 cycle after s.valid&&s.ready",
+  "acceptance": ["back-to-back bytes", "ready low while busy"],
+  "budget": {"cells": 400},
+  "children": []
+}</pre></div>
+    <div class="card accent-green"><h4><code>result.json</code> (returned by the child)</h4>
+<pre class="mono" style="margin:0;white-space:pre-wrap;font-size:.8rem">{
+  "module": "uart_tx",
+  "status": "done",            // done | blocked | failed
+  "spec_hash": "9f2c…",
+  "files": ["rtl/uart_tx.sv", "tb/test_uart_tx.py"],
+  "ports_match_spec": true,
+  "lint": "clean",
+  "tests": "7/7", "line_pct": 97.4, "branch_pct": 81.0,
+  "params_tested": [5, 8],
+  "synth_cells": 212,
+  "questions": [],
+  "cost": {"steps": 18, "tokens": 91000}
+}</pre></div>
+  </div>
+  <p class="caption">Interfaces use named types (<code>valid_ready</code>, <code>axi_lite</code>, <code>req_ack</code>), so protocol checkers can be generated for each boundary.</p>
+
+  <h3>F.6 · The 10 decision items</h3>
+  <table>
+    <tr><th style="width:4%">#</th><th style="width:22%">Hurdle</th><th style="width:30%">Risk</th><th>Decision / mitigation</th></tr>
+    <tr><td>1</td><td><strong>Decomposition quality</strong></td><td>A bad split makes every child's success worthless; found only at integration.</td><td>Human approves the module tree and specs. A deterministic check rejects specs missing clock, reset, latency, protocol, parameter ranges or acceptance criteria. Children return a plan and questions first, then implement.</td></tr>
+    <tr><td>2</td><td><strong>Interface semantics</strong></td><td>Ports match, but handshake rules, latency or registered vs combinational outputs differ; combinational loops across modules.</td><td>Named interface types with generated protocol checkers (SVA or cocotb monitors), attached in the child's unit tests and at integration. Each output states whether it is registered. Integration lint flags loops (Verilator <code>UNOPTFLAT</code>).</td></tr>
+    <tr><td>3</td><td><strong>Independent test oracle</strong></td><td>The same agent writes RTL and tests with the same misreading; everything passes.</td><td>A separate verifier agent writes tests and a Python reference model from the spec only, without the RTL, ideally on a different model. Mutation testing checks that the tests catch injected bugs.</td></tr>
+    <tr><td>4</td><td><strong>Ordering and stubs</strong></td><td>Bottom-up is slow; top-down leaves the parent nothing to test against.</td><td>Schedule from the dependency graph: leaves first, independent modules in parallel. Generate behavioral stubs from child specs so the parent verifies its glue early.</td></tr>
+    <tr><td>5</td><td><strong>Change propagation</strong></td><td>A changed interface silently invalidates already-verified modules; parent and child can ping-pong.</td><td>Spec content hash recorded in each <code>result.json</code>; changed specs mark their dependents stale and re-run their checks; unchanged + passing modules are skipped. A cap on revision rounds per spec.</td></tr>
+    <tr><td>6</td><td><strong>Clocks, resets, parameters</strong></td><td>Unsafe crossings; bugs only at untested parameter values.</td><td>Each port declares its clock domain; crossings only through approved synchronizers in <code>common/</code>, enforced by a check. Parameterized modules tested at minimum, typical and maximum values.</td></tr>
+    <tr><td>7</td><td><strong>Area and timing budgets</strong></td><td>A correct module breaks chip-level timing or area.</td><td>A rough budget per spec (cells or logic levels); a per-module Yosys synthesis step reports against it; over budget means not done.</td></tr>
+    <tr><td>8</td><td><strong>Failure escalation</strong></td><td>Endless retries, or a child stuck forever.</td><td>Escalation ladder: retry, a stronger model (Haiku → Sonnet → Opus), ask the parent to re-split, then hand to a human with the report. Failed attempts and their reports are kept.</td></tr>
+    <tr><td>9</td><td><strong>Memory, tracing, parallel runs</strong></td><td>Lost context between turns; no audit trail; parallel builds overload the machine; conflicting edits.</td><td><code>REPORT.md</code> + <code>result.json</code> per folder as project memory. A trace tree with model, prompt version, steps, tokens and time per agent. Job queue, a <code>sim_build/</code> per folder, one writer for <code>common/</code>, one Git branch or commit per module agent.</td></tr>
+    <tr><td>10</td><td><strong>Security and evaluation</strong></td><td>LLM-written specs carry injected instructions; agents spawn agents without bound; no way to know if a change helped.</td><td>Specs are untrusted data, like any file. Depth limit, shared budget, concurrency cap. A benchmark set of designs (FIFO, UART, arbiter, small DMA) with golden tests to measure every prompt or model change.</td></tr>
+  </table>
+  <div class="callout teal"><strong>Most important first</strong>Items 1, 2 and 3 address the most common way multi-agent RTL fails: modules that pass on their own but fail together. Do them before parallelism or deeper recursion.</div>
+
+  <h3>F.7 · Other important points</h3>
+  <div class="grid g3">
+    <div class="card accent-violet"><h4>Global module names</h4><p>Folders do not create namespaces in Verilog: two <code>fifo</code> modules clash at elaboration. Enforce unique names when specs are created (registry check or a path-derived prefix).</p></div>
+    <div class="card accent-amber"><h4>Reuse through <code>common/</code></h4><p>Without it, every agent writes its own synchronizer or FIFO, each slightly different. Children may request additions in their result; only the planner changes <code>common/</code>.</p></div>
+    <div class="card accent-blue"><h4>Model per role</h4><p>Strong model for the planner and for debugging integration; Haiku for leaf implementation; a different model for the verifier, for independent errors.</p></div>
+    <div class="card accent-teal"><h4>Generated <code>soc_top</code> stays generated</h4><p>The top-level wiring still comes from <code>soc_generator</code>; the planner edits the spec, never the generated file. The same rule applies to skeletons: the port list is generated, only the body is written by an agent.</p></div>
+    <div class="card accent-green"><h4>Read rules</h4><p>A parent may read its whole subtree (to debug integration) but write only its own level. Children read upward only their own spec and <code>common/</code>, never siblings.</p></div>
+    <div class="card accent-rose"><h4>Cost visibility</h4><p>Show tokens, steps and run time per node in the agent tree, with a budget that the user sets per request and that children draw from.</p></div>
+  </div>
+
+  <h3>F.8 · Rollout</h3>
+  <div class="card">
+    <div class="phase"><div class="tag" style="background:var(--green)">Step 1</div><div>Folder-per-module layout, <code>spec.json</code> format with its check, skeleton generator, <code>check_ports</code>, generated Makefiles and filelists, <code>verilator_sim module_dir</code>, scoped writes, <code>implement_module</code> at depth 1, run one at a time. Human approval of the tree.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--teal)">Step 2</div><div>Typed interfaces with generated protocol checkers, independent verifier agent, behavioral stubs, spec hashes and stale tracking, agent tree in the UI.</div></div>
+    <div class="phase"><div class="tag" style="background:var(--blue)">Step 3</div><div>Parallel children with a job queue, depth 2, Yosys budgets, escalation ladder, mutation testing, benchmark suite.</div></div>
+  </div>
+</section>
+
+<footer>
+  HW Workbench architecture and review · generated from the code in <code>backend/</code> and <code>frontend/</code> as of December 2026. Reliability ratings in section 4 are qualitative engineering judgment, not benchmark scores.
+</footer>
+</main>
+</body>
+</html>

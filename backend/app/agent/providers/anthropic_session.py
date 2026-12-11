@@ -1,0 +1,72 @@
+"""Claude (Anthropic) session. Credentials: ANTHROPIC_API_KEY, or a profile from `ant auth login`."""
+
+import json
+import os
+from typing import Any
+
+from app.agent.providers.base import LLMSession, StepResponse, ToolCall, ToolResults
+from app.agent.specs import ToolSpec
+
+MAX_TOKENS = 16000
+
+
+class AnthropicSession(LLMSession):
+    def __init__(self, model: str, system_prompt: str, messages: list[dict], tools: list[ToolSpec]):
+        from anthropic import AsyncAnthropic
+
+        self._client = AsyncAnthropic()
+        self._model = model
+        self._system = system_prompt
+        # Thinking depth / token spend: low | medium | high | xhigh | max.
+        self._effort = os.getenv("AGENT_EFFORT", "medium")
+        # Only our client tools: no server tools (web search, web fetch, code execution).
+        self._tools = [
+            {"name": t.name, "description": t.description, "input_schema": t.json_schema} for t in tools
+        ]
+        self._messages: list[dict[str, Any]] = [{"role": m["role"], "content": m["content"]} for m in messages]
+
+    async def step(self) -> StepResponse:
+        # No temperature: current Claude models reject non-default sampling values.
+        resp = await self._client.messages.create(
+            model=self._model,
+            max_tokens=MAX_TOKENS,
+            system=self._system,
+            messages=self._messages,
+            tools=self._tools,
+            output_config={"effort": self._effort},
+        )
+        # Keep the full content (including thinking blocks) so the next request replays it unchanged.
+        self._messages.append({"role": "assistant", "content": resp.content})
+
+        texts = [b.text for b in resp.content if b.type == "text"]
+        calls = [
+            ToolCall(call_id=b.id, name=b.name, args=b.input if isinstance(b.input, dict) else None)
+            for b in resp.content
+            if b.type == "tool_use"
+        ]
+        return StepResponse(text=_with_stop_notice(resp, "\n".join(texts)), tool_calls=calls)
+
+    def add_tool_results(self, results: ToolResults) -> None:
+        self._messages.append({
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": tc.call_id,
+                    "content": json.dumps(res),
+                    "is_error": res.get("ok") is False,
+                }
+                for tc, res in results
+            ],
+        })
+
+
+def _with_stop_notice(resp: Any, text: str) -> str:
+    """Tell the user when Claude stopped for a reason other than finishing normally."""
+    if resp.stop_reason == "refusal":
+        details = resp.stop_details
+        reason = f" ({details.category})" if details and details.category else ""
+        return (text + f"\n\n[Claude declined this request{reason}.]").strip()
+    if resp.stop_reason == "max_tokens":
+        return (text + "\n\n[Response cut off at the token limit.]").strip()
+    return text

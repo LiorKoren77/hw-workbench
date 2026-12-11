@@ -1,0 +1,20 @@
+[project]
+name = "backend"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = [
+    "anthropic>=2.20.0",
+    "cocotb>=2.1.0",
+    "fastapi>=0.166.0",
+    "pytest>=9.2.0",
+    "pywellen>=0.25.7",
+    "pyyaml>=6.0.4",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[dependency-groups]
+dev = [
+    "coverage>=7.18.0",
+    "pydantic-to-typescript>=2.0.0",
+    "ruff>=0.17.6",
+]

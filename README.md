@@ -1,0 +1,19 @@
+# HW Workbench
+
+A local web workbench for SoC design and verification: browse a Git-backed `workspace/` (spec, RTL, cocotb tests), run EDA tools with live logs, and drive them through an AI agent.
+
+- **Backend:** FastAPI (`backend/`), tool adapters for an SoC top-level generator, Verilator lint, and Verilator + cocotb simulation with line/branch coverage.
+- **Frontend:** React + Vite (`frontend/`): file explorer, viewers, tools pane with live logs, agent chat.
+- **AI agent:** tool-use loop (Claude, Gemini or OpenAI) with a fixed tool allowlist, workspace-confined paths, content checks on writes, and network-isolated simulations.
+
+See [`docs/hw-workbench-architecture.html`](docs/hw-workbench-architecture.html) for the architecture, agent design, security review and roadmap.
+
+## Run
+
+```bash
+./scripts/run_backend.sh            # needs OSS CAD Suite (Verilator) at ~/tools/oss-cad-suite
+cd frontend && npm install && npm run dev
+./scripts/check_all.sh              # ruff + frontend typecheck/lint
+```
+
+The agent defaults to `AGENT_PROVIDER=anthropic`; sign in with `ant auth login` or set `ANTHROPIC_API_KEY`.

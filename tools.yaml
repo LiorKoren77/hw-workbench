@@ -1,0 +1,5 @@
+tools:
+  mock_sim: false
+  verilator_sim: true
+  verilator_lint: true
+  soc_generator: true

@@ -1,0 +1,384 @@
+import json
+import re
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+from pydantic import BaseModel, Field, ValidationError
+
+from app.adapters.base import ToolAdapter
+from app.models import (
+    Diagnostic,
+    ProtocolSpec,
+    SoCBlock,
+    SoCSpec,
+    ToolCapability,
+    ToolRunResult,
+)
+from app.services.sandbox import SandboxError, resolve_in_workspace
+
+SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
+SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
+
+class SocGeneratorParams(BaseModel):
+    spec_path: str = Field(
+        default="spec/soc_spec.json",
+        description="Relative path to SoC IR JSON",
+    )
+    protocols_path: str = Field(
+        default="spec/protocols.json",
+        description="Relative path to bus protocols JSON",
+    )
+    out_path: str = Field(
+        default="rtl/soc_top.sv",
+        description="Relative output path for generated SystemVerilog",
+    )
+    top_module: str = Field(
+        default="soc_top",
+        description="Name of the generated top-level SystemVerilog module",
+    )
+
+
+class SocGeneratorAdapter(ToolAdapter):
+    tool_id = "soc_generator"
+    display_name = "SoC Generator"
+    capability = ToolCapability.GENERATOR
+    params_model = SocGeneratorParams
+
+    async def run(
+        self, run_id: str, workspace_dir: str, params: dict
+    ) -> AsyncIterator[str | ToolRunResult]:
+        cfg = SocGeneratorParams.model_validate(params)
+        root = Path(workspace_dir).resolve()
+        try:
+            spec_path = resolve_in_workspace(root, cfg.spec_path)
+            protocols_path = resolve_in_workspace(root, cfg.protocols_path)
+            out_path = resolve_in_workspace(root, cfg.out_path)
+        except SandboxError as exc:
+            yield f"[soc-gen] ERROR: {exc}"
+            yield self._failed_result(run_id, str(exc))
+            return
+        if out_path.suffix not in {".sv", ".v"}:
+            msg = f"out_path must be a .sv or .v file: {cfg.out_path}"
+            yield f"[soc-gen] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+
+        yield f"[soc-gen] Loading IR from {spec_path.relative_to(root)}..."
+        spec, load_err = self._load_spec(spec_path)
+        if load_err or spec is None:
+            yield f"[soc-gen] ERROR: {load_err}"
+            yield self._failed_result(run_id, load_err or "Failed to load spec")
+            return
+
+        yield f"[soc-gen] Loading protocols from {protocols_path.relative_to(root)}..."
+        protocols, proto_err = self._load_protocols(protocols_path)
+        if proto_err or protocols is None:
+            yield f"[soc-gen] ERROR: {proto_err}"
+            yield self._failed_result(run_id, proto_err or "Failed to load protocols")
+            return
+
+        yield f"[soc-gen] Validating SoC '{spec.name}' ({len(spec.clocks)} clocks, {len(spec.blocks)} blocks)..."
+        
+        diagnostics = self._validate_spec(spec, str(spec_path.relative_to(root)), protocols)
+        for d in diagnostics:
+            yield f"[soc-gen] {d.severity.upper()}: {d.message}"
+
+        if any(d.severity == "error" for d in diagnostics):
+            yield ToolRunResult(
+                run_id=run_id,
+                tool_id=self.tool_id,
+                capability=self.capability,
+                status="failed",
+                summary=f"Validation failed with {len(diagnostics)} diagnostic(s).",
+                diagnostics=diagnostics,
+            )
+            return
+
+        sv_code = self._render_sv(spec, protocols, cfg.top_module)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(sv_code, encoding="utf-8")
+
+        rel_out = out_path.relative_to(root).as_posix()
+        yield f"[soc-gen] Generated {rel_out} ({len(sv_code.splitlines())} lines)."
+
+        yield ToolRunResult(
+            run_id=run_id,
+            tool_id=self.tool_id,
+            capability=self.capability,
+            status="passed",
+            summary=f"Generated {rel_out} for '{spec.name}'.",
+            diagnostics=diagnostics,
+            artifacts={"rtl": str(out_path)},
+        )
+
+    def _load_spec(self, spec_path: Path) -> tuple[SoCSpec | None, str | None]:
+        if not spec_path.is_file():
+            return None, f"Spec file not found: {spec_path}"
+        try:
+            raw = json.loads(spec_path.read_text(encoding="utf-8"))
+            return SoCSpec.model_validate(raw), None
+        except (json.JSONDecodeError, ValidationError) as exc:
+            return None, f"Invalid SoC spec: {exc}"
+
+    def _load_protocols(
+        self, protocols_path: Path
+    ) -> tuple[dict[str, ProtocolSpec] | None, str | None]:
+        if not protocols_path.is_file():
+            return None, f"Protocols file not found: {protocols_path}"
+        try:
+            raw = json.loads(protocols_path.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return None, "protocols.json must be a JSON object keyed by protocol name."
+            return {k: ProtocolSpec.model_validate(v) for k, v in raw.items()}, None
+        except (json.JSONDecodeError, ValidationError) as exc:
+            return None, f"Invalid protocols.json: {exc}"
+
+    def _validate_spec(self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec]) -> list[Diagnostic]:
+        diags: list[Diagnostic] = []
+        valid_clocks = {c.name for c in spec.clocks}
+        ranges_by_bus: dict[str, list[tuple[int, int, str]]] = {}
+
+        # 1. Check clock references and address ranges
+        for block in spec.blocks:
+            if block.clock not in valid_clocks:
+                diags.append(
+                    Diagnostic(
+                        severity="error",
+                        file=spec_file,
+                        message=f"Block '{block.id}' references unknown clock '{block.clock}'.",
+                    )
+                )
+
+            if block.role == "slave":
+                addr_range = self._parse_addr_range(block)
+                if isinstance(addr_range, str):
+                    diags.append(
+                        Diagnostic(severity="error", file=spec_file, message=addr_range)
+                    )
+                else:
+                    start, end = addr_range
+                    for prev_start, prev_end, prev_id in ranges_by_bus.get(block.bus, []):
+                        if start < prev_end and prev_start < end:
+                            diags.append(
+                                Diagnostic(
+                                    severity="error",
+                                    file=spec_file,
+                                    message=(
+                                        f"Address overlap on bus '{block.bus}' "
+                                        f"between '{prev_id}' and '{block.id}'."
+                                    ),
+                                )
+                            )
+                    ranges_by_bus.setdefault(block.bus, []).append((start, end, block.id))
+
+        # 2. Detect Clock Domain Crossings (CDC) on shared buses
+        masters_by_bus = {b.bus: b for b in spec.blocks if b.role == "master"}
+        for block in spec.blocks:
+            master = masters_by_bus.get(block.bus)
+            if master and block.role == "slave" and block.clock != master.clock:
+                diags.append(
+                    Diagnostic(
+                        severity="info",
+                        file=spec_file,
+                        message=(
+                            f"CDC boundary detected on '{block.bus}': "
+                            f"{master.id} ({master.clock}) -> {block.id} ({block.clock}). "
+                            "Async CDC bridge required."
+                        ),
+                    )
+                )
+
+        diags.extend(self._validate_connections(spec, spec_file, protocols))
+        return diags
+
+    def _validate_connections(self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec]) -> list[Diagnostic]:
+        diags: list[Diagnostic] = []
+        iface_map: dict[tuple[str, str], str] = {}
+        connected: set[tuple[str, str]] = set()
+
+        # 1. Validate every block interface's protocol
+        for block in spec.blocks:
+            for iface in block.interfaces:
+                iface_map[(block.id, iface.name)] = iface.protocol
+                if iface.protocol not in protocols:
+                    diags.append(
+                        Diagnostic(
+                            severity="error",
+                            file=spec_file,
+                            message=(
+                                f"Interface '{block.id}.{iface.name}' uses unknown "
+                                f"protocol '{iface.protocol}'. Valid: {list(protocols)}."
+                            ),
+                        )
+                    )
+
+        # 2. Validate every connection's protocol and endpoints
+        for conn in spec.connections:
+            if conn.protocol not in protocols:
+                diags.append(
+                    Diagnostic(
+                        severity="error",
+                        file=spec_file,
+                        message=(
+                            f"Connection '{conn.name}' uses unknown protocol "
+                            f"'{conn.protocol}'. Valid: {list(protocols)}."
+                        ),
+                    )
+                )
+
+            endpoints = [
+                (conn.from_block, conn.from_if),
+                (conn.to_block, conn.to_if),
+            ]
+            for block_id, if_name in endpoints:
+                if (block_id, if_name) not in iface_map:
+                    diags.append(
+                        Diagnostic(
+                            severity="error",
+                            file=spec_file,
+                            message=(
+                                f"Connection '{conn.name}' references missing "
+                                f"interface '{block_id}.{if_name}'."
+                            ),
+                        )
+                    )
+                else:
+                    connected.add((block_id, if_name))
+                    if iface_map[(block_id, if_name)] != conn.protocol:
+                        diags.append(
+                            Diagnostic(
+                                severity="error",
+                                file=spec_file,
+                                message=(
+                                    f"Protocol mismatch on '{conn.name}': connection is "
+                                    f"'{conn.protocol}' but '{block_id}.{if_name}' is "
+                                    f"'{iface_map[(block_id, if_name)]}'."
+                                ),
+                            )
+                        )
+
+        # 3. Warn on any declared interface not wired in spec.connections
+        for block_id, if_name in iface_map:
+            if (block_id, if_name) not in connected:
+                diags.append(
+                    Diagnostic(
+                        severity="warning",
+                        file=spec_file,
+                        message=(
+                            f"Interface '{block_id}.{if_name}' is not referenced "
+                            "in 'connections' and will be left unconnected."
+                        ),
+                    )
+                )
+
+        return diags
+
+    def _parse_addr_range(self, block: SoCBlock) -> tuple[int, int] | str:
+        if not block.base_addr or not block.size:
+            return f"Slave '{block.id}' is missing base_addr or size."
+        try:
+            base = int(block.base_addr.replace("_", ""), 0)
+        except ValueError:
+            return f"Slave '{block.id}' has invalid base_addr '{block.base_addr}'."
+
+        match = SIZE_RE.match(block.size.strip())
+        if not match:
+            return f"Slave '{block.id}' has invalid size '{block.size}'."
+        amount, unit = int(match.group(1)), (match.group(2) or "B").upper()
+        return base, base + amount * SIZE_MULT[unit]
+
+    def _render_sv(
+        self,
+        spec: SoCSpec,
+        protocols: dict[str, ProtocolSpec],
+        top_module: str = "soc_top",
+    ) -> str:
+        clk_ports = [f"    input  logic {c.name}," for c in spec.clocks]
+        lines = [
+            "// Auto-generated by SocGeneratorAdapter from spec/soc_spec.json",
+            f"// SoC: {spec.name}",
+            "/* verilator lint_off UNUSED */",
+            f"module {top_module} (",
+            *clk_ports,
+            "    input  logic rst_n,",
+            "    output logic status_ok",
+            ");",
+            "",
+            *self._render_wires(spec, protocols),
+            *self._render_instances(spec, protocols),
+            "    assign status_ok = rst_n;",
+            "",
+            "endmodule",
+            "/* verilator lint_on UNUSED */",
+            "",
+        ]
+        return "\n".join(lines)
+
+    def _render_wires(
+        self, spec: SoCSpec, protocols: dict[str, ProtocolSpec]
+    ) -> list[str]:
+        if not spec.connections:
+            return []
+        lines = ["    // --- Interconnect Bus Wires ---"]
+        for conn in spec.connections:
+            proto = protocols.get(conn.protocol)
+            if not proto:
+                continue
+            lines.append(
+                f"    // {conn.name}: {conn.from_block}.{conn.from_if} -> "
+                f"{conn.to_block}.{conn.to_if} ({conn.protocol})"
+            )
+            for sig in proto.signals:
+                rng = f"[{sig.width - 1}:0] " if sig.width > 1 else ""
+                lines.append(f"    logic {rng}{conn.name}_{sig.name};")
+            lines.append("")
+        return lines
+
+    def _render_instances(
+        self, spec: SoCSpec, protocols: dict[str, ProtocolSpec]
+    ) -> list[str]:
+        lines = ["    // --- Module Instantiations ---"]
+        conn_map: dict[tuple[str, str], str] = {}
+        for conn in spec.connections:
+            conn_map[(conn.from_block, conn.from_if)] = conn.name
+            conn_map[(conn.to_block, conn.to_if)] = conn.name
+
+        for block in spec.blocks:
+            if not block.module:
+                lines.append(f"    // [SKIP] {block.id}: no 'module' defined")
+                continue
+
+            port_lines = [
+                f"        .{block.clock_port}({block.clock})",
+                f"        .{block.reset_port}(rst_n)",
+            ]
+            for iface in block.interfaces:
+                wire_prefix = conn_map.get((block.id, iface.name))
+                proto = protocols.get(iface.protocol)
+                if not wire_prefix or not proto:
+                    continue
+                for sig in proto.signals:
+                    port_lines.append(
+                        f"        .{iface.prefix}{sig.name}({wire_prefix}_{sig.name})"
+                    )
+
+            if block.parameters:
+                params = ", ".join(f".{k}({v})" for k, v in block.parameters.items())
+                lines.append(f"    {block.module} #({params}) u_{block.id} (")
+            else:
+                lines.append(f"    {block.module} u_{block.id} (")
+
+            lines.append(",\n".join(port_lines))
+            lines.append("    );")
+            lines.append("")
+        return lines
+
+    def _failed_result(self, run_id: str, msg: str) -> ToolRunResult:
+        return ToolRunResult(
+            run_id=run_id,
+            tool_id=self.tool_id,
+            capability=self.capability,
+            status="failed",
+            summary=msg,
+            diagnostics=[Diagnostic(severity="error", message=msg)],
+        )
