@@ -55,7 +55,7 @@ module cpu_stub (
                     m_axi_awaddr  <= {22'd0, txn_cnt, 2'b00};
                     m_axi_wvalid  <= 1'b1;
                     m_axi_wdata   <= 32'hC0DE_0000 | {24'd0, txn_cnt};
-                    state         <= ST_WRITE;
+                    state         <= ST_WRITE;  // NOTE: text was a stray '#' comment; now a valid comment
                 end
                 ST_WRITE: begin
                     if (m_axi_awvalid && m_axi_awready) m_axi_awvalid <= 1'b0;
