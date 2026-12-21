@@ -8,7 +8,7 @@ services:
       - seccomp=./seccomp-hw-workbench.json
     env_file:
       - path: ${APP_ENV_FILE:-/etc/hw-workbench.env}
-        required: false
+        required: true
 
   caddy:
     image: caddy:2-alpine
@@ -22,7 +22,7 @@ services:
     # Caddy gets its own env file so it never sees the LLM API key.
     env_file:
       - path: ${CADDY_ENV_FILE:-/etc/hw-workbench-caddy.env}
-        required: false
+        required: true
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data

@@ -1,50 +1,61 @@
 # Deploying HW Workbench
 
-Single-container FastAPI + React + Verilator/cocotb app fronted by Caddy (automatic HTTPS + Basic Auth).
+One Docker image (FastAPI backend, built React frontend, Verilator 5.036, cocotb) behind Caddy
+(automatic HTTPS and a Basic Auth login). The live setup on Azure and how to rebuild it from
+scratch are in [docs/deploy/azure.md](../docs/deploy/azure.md) and
+[docs/deploy/azure-runbook.md](../docs/deploy/azure-runbook.md).
 
-## Build locally
+## Files
+
+- `compose.yml`: the `app` and `caddy` services. Both env files are **required**: a missing or
+  unreadable file stops startup instead of running without a key or a login.
+- `Caddyfile`: site address, Basic Auth, reverse proxy to `app:8000`.
+- `seccomp-hw-workbench.json`: Docker's default seccomp profile plus `unshare`, needed by the
+  tool sandbox.
+- `env.example` → `/etc/hw-workbench.env` (LLM settings, read only by the app).
+- `caddy.env.example` → `/etc/hw-workbench-caddy.env` (site address and login, read only by Caddy).
+- `remote-deploy.sh`: run on the VM by the GitHub Actions deploy job (see below).
+
+## Build and run locally
 
 ```bash
 docker build -t hw-workbench:local .
-```
 
-## Run locally (no TLS / no API key required)
-
-With `docker run`:
-
-```bash
+# Without an API key (tools work, the agent chat does not):
 docker run --rm -p 127.0.0.1:8000:8000 \
-  --security-opt seccomp=deploy/seccomp-hw-workbench.json \
-  hw-workbench:local
+  --security-opt seccomp=deploy/seccomp-hw-workbench.json hw-workbench:local
 ```
 
-Or with Compose (builds if needed, publishes only on `127.0.0.1:8000`):
+With Compose, copy `env.example` to `deploy/local.env`, fill in the LLM settings, and name both
+env files (Caddy is not started, but Compose still checks its file):
 
 ```bash
-docker compose -f deploy/compose.yml -f deploy/compose.local.yml up --build app
+cd deploy
+APP_ENV_FILE=./local.env CADDY_ENV_FILE=./caddy.env.example \
+  docker compose -f compose.yml -f compose.local.yml up --build app
 ```
 
-To test the AI agent locally, copy `deploy/env.example` to `deploy/local.env`, fill in the LLM vars, and run with `APP_ENV_FILE=./local.env`.
+## On the VM
 
-## Run on the Azure VM
+Env files are owned by the user that runs `docker compose` (mode 600). Generate the login hash
+with `docker run --rm -it caddy:2-alpine caddy hash-password` and keep it in single quotes
+(`BASIC_AUTH_HASH='$2a$14$...'`) so Compose does not expand the `$` signs.
 
-1. Install Docker Engine + Compose plugin and open inbound TCP ports `80` and `443` (leave `8000` closed).
-2. Create two env files, both `chmod 600`:
-   - `/etc/hw-workbench.env` from `deploy/env.example` (LLM settings, read only by the app).
-   - `/etc/hw-workbench-caddy.env` from `deploy/caddy.env.example` (site address and login, read only by Caddy).
-   Generate `BASIC_AUTH_HASH` with:
-   ```bash
-   docker run --rm caddy:2-alpine caddy hash-password
-   ```
-   Wrap the hash in single quotes (`BASIC_AUTH_HASH='$2a$14$...'`) so Compose does not interpolate `$` segments.
-3. Start the stack from the `deploy/` directory (or pass `-f deploy/compose.yml`):
-   ```bash
-   docker compose -f deploy/compose.yml pull
-   docker compose -f deploy/compose.yml up -d
-   ```
+```bash
+cd ~/hw-workbench/deploy
+docker compose pull && docker compose up -d --no-build
+```
 
-## Sandbox & Ubuntu AppArmor note
+## Automatic deploy
 
-Tool runs use `unshare --net --map-root-user` and fail closed if unavailable. `compose.yml` applies `deploy/seccomp-hw-workbench.json` (Docker's default profile plus `unshare`).
+`.github/workflows/build-image.yml` builds and pushes `ghcr.io/liorkoren77/hw-workbench` on every
+merge to `main`, then its `deploy` job logs in to Azure with OIDC (no stored password) and runs
+`remote-deploy.sh` on the VM with `az vm run-command`. The script fetches this folder's files at
+the merged commit, pulls the image, restarts the stack and checks `/api/health`. No inbound port
+is opened for it.
 
-On Ubuntu 24.04+ hosts, `kernel.apparmor_restrict_unprivileged_userns=1` can still block `unshare` inside containers even with the seccomp profile. If tool runs report a sandbox error on Ubuntu, check `sysctl kernel.apparmor_restrict_unprivileged_userns` and ensure your Docker/AppArmor policy permits unprivileged user namespaces for this container.
+## Sandbox and Ubuntu AppArmor
+
+Tool runs use `unshare --net --map-root-user` and fail closed if it is unavailable. On Ubuntu
+24.04 (`kernel.apparmor_restrict_unprivileged_userns=1`) it works inside the container with the
+seccomp profile above; this was tested on the Azure VM on 2026-12-21.
