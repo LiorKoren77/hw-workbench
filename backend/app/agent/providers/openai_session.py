@@ -5,9 +5,11 @@ from typing import Any
 
 from app.agent.providers.base import (
     LLMSession,
+    ProviderError,
     StepResponse,
     ToolCall,
     ToolResults,
+    llm_timeout_seconds,
     parse_json_args,
 )
 from app.agent.specs import ToolSpec
@@ -17,7 +19,7 @@ class OpenAISession(LLMSession):
     def __init__(self, model: str, system_prompt: str, messages: list[dict], tools: list[ToolSpec]):
         from openai import AsyncOpenAI
 
-        self._client = AsyncOpenAI()
+        self._client = AsyncOpenAI(timeout=llm_timeout_seconds())
         self._model = model
         self._tools = [
             {
@@ -38,15 +40,28 @@ class OpenAISession(LLMSession):
             tools=self._tools or None,
             temperature=0.1,
         )
-        msg = resp.choices[0].message
+        if not resp.choices or resp.choices[0].message is None:
+            raise ProviderError("The OpenAI API returned no choices; nothing to show for this step.")
+        choice = resp.choices[0]
+        msg = choice.message
         self._messages.append(msg.model_dump(exclude_none=True))
 
         calls = [
             ToolCall(call_id=tc.id, name=tc.function.name, args=parse_json_args(tc.function.arguments))
             for tc in (msg.tool_calls or [])
         ]
-        return StepResponse(text=msg.content or "", tool_calls=calls)
+        text = msg.content or getattr(msg, "refusal", None) or ""
+        return StepResponse(text=_with_stop_notice(choice.finish_reason, text), tool_calls=calls)
 
     def add_tool_results(self, results: ToolResults) -> None:
         for tc, res in results:
             self._messages.append({"role": "tool", "tool_call_id": tc.call_id, "content": json.dumps(res)})
+
+
+def _with_stop_notice(finish_reason: str | None, text: str) -> str:
+    """Tell the user when the model stopped for a reason other than finishing normally."""
+    if finish_reason == "content_filter":
+        return (text + "\n\n[Response withheld by the provider's content filter.]").strip()
+    if finish_reason == "length":
+        return (text + "\n\n[Response cut off at the token limit.]").strip()
+    return text

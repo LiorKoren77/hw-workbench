@@ -2,10 +2,18 @@ import asyncio
 import os
 from collections import Counter
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
-from app.agent.providers import ToolCall, create_llm_session
+from app.agent.providers import (
+    LLMSession,
+    ProviderError,
+    StepResponse,
+    ToolCall,
+    create_llm_session,
+    llm_timeout_seconds,
+)
 from app.agent.skills import skills_index
 from app.agent.tools import allowed_tool_names, build_tool_specs, dispatch_tool
 from app.registry import ToolRegistry
@@ -83,13 +91,45 @@ async def _stream_tool_call(
             on_run_started=_run_started_callback(run_events, step),
         )
     )
-    # Poll so the UI can attach its live log viewer while the tool is still running.
-    while not task.done():
-        await asyncio.wait([task], timeout=0.05)
-        while not run_events.empty():
-            yield run_events.get_nowait()
+    try:
+        # Poll so the UI can attach its live log viewer while the tool is still running.
+        while not task.done():
+            await asyncio.wait([task], timeout=0.05)
+            while not run_events.empty():
+                yield run_events.get_nowait()
+        result = task.result()
+    finally:
+        # Cancelled or closed early (the chat client went away): stop the tool too. Cancelling the
+        # dispatch task makes _run_eda_tool cancel its run, which kills the simulator.
+        await _cancel_and_wait(task)
 
-    yield {"type": "tool_end", "step": step, "tool": tc.name, "result": task.result()}
+    yield {"type": "tool_end", "step": step, "tool": tc.name, "result": result}
+
+
+async def _cancel_and_wait(task: asyncio.Task[Any]) -> None:
+    """Cancel task if still running and wait for it, without swallowing our own cancellation."""
+    if task.done():
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        current = asyncio.current_task()
+        if current is not None and current.cancelling():
+            raise  # we are being cancelled ourselves, not just seeing the task's cancellation
+    except Exception:  # noqa: BLE001, S110 - the result is unwanted; the tool reports its own failures
+        pass
+
+
+async def _step_with_deadline(session: LLMSession, timeout_s: float) -> StepResponse:
+    """One model step, bounded so a stalled provider cannot hang the chat."""
+    try:
+        async with asyncio.timeout(timeout_s):
+            return await session.step()
+    except TimeoutError as exc:
+        raise ProviderError(
+            f"The model did not answer within {timeout_s:g} s; try again (or raise AGENT_LLM_TIMEOUT)."
+        ) from exc
 
 
 async def run_agent_turn(
@@ -117,8 +157,9 @@ async def run_agent_turn(
         tools=tool_specs,
     )
 
+    step_timeout = llm_timeout_seconds()
     for step_idx in range(1, max_steps + 1):
-        step_resp = await session.step()
+        step_resp = await _step_with_deadline(session, step_timeout)
 
         if not step_resp.tool_calls:
             yield {"type": "message", "text": step_resp.text}
@@ -132,12 +173,17 @@ async def run_agent_turn(
         for tc in step_resp.tool_calls:
             yield {"type": "tool_start", "step": step_idx, "tool": tc.name, "args": tc.args}
             tools_used[tc.name] += 1
-            async for event in _stream_tool_call(
-                tc, step_idx, allowed=allowed, run_service=run_service, workspace_service=workspace_service
-            ):
-                yield event
-                if event["type"] == "tool_end":
-                    completed_calls.append((tc, event["result"]))
+            # aclosing: if this generator is closed mid-tool, close the inner one now (its finally
+            # cancels the tool) instead of leaving it to garbage collection.
+            async with aclosing(
+                _stream_tool_call(
+                    tc, step_idx, allowed=allowed, run_service=run_service, workspace_service=workspace_service
+                )
+            ) as tool_events:
+                async for event in tool_events:
+                    yield event
+                    if event["type"] == "tool_end":
+                        completed_calls.append((tc, event["result"]))
 
         session.add_tool_results(completed_calls)
 

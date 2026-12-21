@@ -4,7 +4,13 @@ import json
 import os
 from typing import Any
 
-from app.agent.providers.base import LLMSession, StepResponse, ToolCall, ToolResults
+from app.agent.providers.base import (
+    LLMSession,
+    StepResponse,
+    ToolCall,
+    ToolResults,
+    llm_timeout_seconds,
+)
 from app.agent.specs import ToolSpec
 
 MAX_TOKENS = 16000
@@ -14,7 +20,7 @@ class AnthropicSession(LLMSession):
     def __init__(self, model: str, system_prompt: str, messages: list[dict], tools: list[ToolSpec]):
         from anthropic import AsyncAnthropic
 
-        self._client = AsyncAnthropic()
+        self._client = AsyncAnthropic(timeout=llm_timeout_seconds())
         self._model = model
         self._system = system_prompt
         # Thinking depth / token spend: low | medium | high | xhigh | max.

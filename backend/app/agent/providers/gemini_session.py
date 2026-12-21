@@ -3,7 +3,14 @@
 import uuid
 from typing import Any
 
-from app.agent.providers.base import LLMSession, StepResponse, ToolCall, ToolResults
+from app.agent.providers.base import (
+    LLMSession,
+    ProviderError,
+    StepResponse,
+    ToolCall,
+    ToolResults,
+    llm_timeout_seconds,
+)
 from app.agent.specs import ToolSpec
 
 
@@ -13,7 +20,8 @@ class GeminiSession(LLMSession):
         from google.genai import types
 
         self._types = types
-        self._client = genai.Client()
+        # google-genai takes the HTTP timeout in milliseconds.
+        self._client = genai.Client(http_options=types.HttpOptions(timeout=int(llm_timeout_seconds() * 1000)))
         self._model = model
         # Only our function declarations: no built-in Google Search, URL context or code execution.
         self._config = types.GenerateContentConfig(
@@ -42,8 +50,9 @@ class GeminiSession(LLMSession):
             contents=self._contents,
             config=self._config,
         )
+        content = _first_content(resp)
         # Preserve native Content verbatim (retains Gemini 2.5/3 thought signatures)
-        self._contents.append(resp.candidates[0].content)
+        self._contents.append(content)
 
         calls = [
             ToolCall(
@@ -58,3 +67,25 @@ class GeminiSession(LLMSession):
     def add_tool_results(self, results: ToolResults) -> None:
         parts = [self._types.Part.from_function_response(name=tc.name, response=res) for tc, res in results]
         self._contents.append(self._types.Content(role="user", parts=parts))
+
+
+def _name(value: Any) -> str:
+    """Enum or plain value as a readable name."""
+    return str(getattr(value, "name", value))
+
+
+def _first_content(resp: Any) -> Any:
+    """The first candidate's content; a clear ProviderError when Gemini sent none (e.g. a safety block)."""
+    candidates = resp.candidates or []
+    if not candidates:
+        feedback = getattr(resp, "prompt_feedback", None)
+        block = getattr(feedback, "block_reason", None) if feedback else None
+        reason = f" (blocked: {_name(block)})" if block else ""
+        raise ProviderError(f"Gemini returned no response candidates{reason}.")
+    candidate = candidates[0]
+    content = candidate.content
+    if content is None or not content.parts:
+        finish = getattr(candidate, "finish_reason", None)
+        reason = f" (finish reason: {_name(finish)})" if finish else ""
+        raise ProviderError(f"Gemini returned an empty response{reason}.")
+    return content
