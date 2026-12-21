@@ -23,3 +23,6 @@ workspace/tb/.coverage
 
 # Editor backups
 *.bak
+
+# Third-party reference code (fpga4student), not ours to redistribute
+workspace/libraries/
