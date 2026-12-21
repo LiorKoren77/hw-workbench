@@ -89,7 +89,14 @@ List prices, Sweden Central, Linux, December 2026; the trial credit pays all of 
 - **Trial end, 2027-01-17:** resources stop unless the subscription is upgraded.
 - **Basic Auth is one shared password:** fine for a demo; Cloudflare Access or Entra login would give
   per-person access and revocation.
-- **No in-app spend cap:** the $10 budget only emails. A daily request cap in the app is a follow-up.
+- **Spend guards:** `compose.yml` sets `AGENT_DAILY_LIMIT=30` agent requests per UTC day and
+  `AGENT_MAX_STEPS=15` model calls per request; past the cap the chat explains it and the Tools pane still
+  works. The count is in memory, so a restart or deploy resets it. Change the numbers in `compose.yml`;
+  merging deploys them.
+- **Uptime check:** `.github/workflows/uptime.yml` runs every 15 minutes. It checks the public `/healthz`
+  (the only path without a login), that `/` still answers 401, and that the certificate has 14 or more days
+  left. A failed run emails the repo owner. GitHub pauses scheduled workflows after 60 days without
+  repository activity.
 - **SSH rule pinned to a home IP:** if it changes, update the NSG rule's source in the portal.
 - **Custom domain later:** add a CNAME `hw-workbench.stackchameleon.com` → the Azure DNS name (DNS only,
   not proxied) and change `SITE_ADDRESS` in `/etc/hw-workbench-caddy.env`.

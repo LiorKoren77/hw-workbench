@@ -1,0 +1,44 @@
+name: Uptime check
+
+# Checks the live demo every 15 minutes. A failed run makes GitHub email the person who last changed
+# the schedule below (Settings → Notifications → Actions must allow failed-workflow emails).
+# GitHub may delay scheduled runs, and pauses them after 60 days without repository activity.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SITE: hw-workbench-demo.swedencentral.cloudapp.azure.com
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: App answers through Caddy (/healthz)
+        run: |
+          # Three tries, so a deploy's few seconds of restart do not raise an alarm.
+          for i in 1 2 3; do
+            body="$(curl -fsS --max-time 15 "https://$SITE/healthz" || true)"
+            if [[ "$body" == *'"ok"'* ]]; then echo "healthy: $body"; exit 0; fi
+            echo "try $i failed: ${body:-no answer}"; sleep 30
+          done
+          exit 1
+
+      - name: Login is still required
+        run: |
+          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SITE/")"
+          echo "GET / without login: $code"
+          test "$code" = "401"
+
+      - name: Certificate valid for at least 14 more days
+        run: |
+          end="$(echo | openssl s_client -connect "$SITE:443" -servername "$SITE" 2>/dev/null \
+            | openssl x509 -noout -enddate | cut -d= -f2)"
+          days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+          echo "certificate expires $end ($days days)"
+          test "$days" -ge 14

@@ -9,6 +9,11 @@ services:
     env_file:
       - path: ${APP_ENV_FILE:-/etc/hw-workbench.env}
         required: true
+    # Demo spend guards (these override the env file). A typical agent request uses 3-6 model
+    # calls; the daily cap counts requests per UTC day and resets on restart.
+    environment:
+      AGENT_DAILY_LIMIT: "30"
+      AGENT_MAX_STEPS: "15"
 
   caddy:
     image: caddy:2-alpine

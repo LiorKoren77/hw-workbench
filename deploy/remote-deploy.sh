@@ -14,6 +14,10 @@ as_user() { sudo -u "$DEPLOY_USER" -H bash -euo pipefail -c "$1"; }
 echo "Deploying commit ${SHA}"
 
 # 1. Fetch the deploy files at the merged commit (env files on the VM are never touched).
+fingerprint() { as_user "cd '$DIR' && sha256sum $1 2>/dev/null || true"; }
+old_caddyfile="$(fingerprint Caddyfile)"
+old_seccomp="$(fingerprint seccomp-hw-workbench.json)"
+
 as_user "
   mkdir -p '$DIR' && cd '$DIR'
   for f in compose.yml Caddyfile seccomp-hw-workbench.json; do
@@ -21,8 +25,18 @@ as_user "
   done
 "
 
-# 2. Pull the new image and restart what changed.
+# 2. Pull the new image and restart what changed. Compose only notices changes to compose.yml and
+#    images, not to the files it mounts or reads (a replaced Caddyfile is not seen by a running
+#    container), so those services are recreated when their file changed.
 as_user "cd '$DIR' && docker compose pull --quiet && docker compose up -d --no-build --remove-orphans"
+if [ "$(fingerprint seccomp-hw-workbench.json)" != "$old_seccomp" ]; then
+  echo "Seccomp profile changed: recreating app"
+  as_user "cd '$DIR' && docker compose up -d --no-build --force-recreate app"
+fi
+if [ "$(fingerprint Caddyfile)" != "$old_caddyfile" ]; then
+  echo "Caddyfile changed: recreating caddy"
+  as_user "cd '$DIR' && docker compose up -d --no-build --force-recreate caddy"
+fi
 
 # 3. Health check from inside the app container (the app port is not published on the host).
 for _ in $(seq 1 30); do
