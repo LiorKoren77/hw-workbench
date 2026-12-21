@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from starlette.types import Send
 
 from app.agent.loop import run_agent_turn
-from app.dependencies import ALLOWED_ORIGINS, run_service, workspace_service
+from app.dependencies import is_allowed_origin, run_service, workspace_service
 from app.registry import registry
 
 # backend/app — the agent loop loads prompt.md and skills/ relative to this.
@@ -35,7 +35,7 @@ def require_trusted_caller(request: Request) -> None:
     if request.headers.get("content-type", "").split(";")[0].strip() != "application/json":
         raise HTTPException(415, "Content-Type must be application/json")
     origin = request.headers.get("origin")
-    if origin is not None and origin not in ALLOWED_ORIGINS:
+    if not is_allowed_origin(request):
         raise HTTPException(403, f"Origin not allowed: {origin}")
 
 

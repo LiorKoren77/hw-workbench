@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisco
 from pydantic import BaseModel, ValidationError
 
 from app.agent.agent_controller import require_trusted_caller
-from app.dependencies import ALLOWED_ORIGINS, run_service
+from app.dependencies import is_allowed_origin, run_service
 
 router = APIRouter()
 
@@ -45,8 +45,7 @@ async def stream_run(websocket: WebSocket, run_id: str):
         await websocket.close(code=4004)
         return
 
-    origin = websocket.headers.get("origin")
-    if origin is not None and origin not in ALLOWED_ORIGINS:
+    if not is_allowed_origin(websocket):
         await websocket.close(code=1008)
         return
 

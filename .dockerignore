@@ -1,0 +1,37 @@
+.git
+.gitignore
+.nojekyll
+README.md
+docs/
+deploy/
+scripts/
+
+# Python
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+**/.ruff_cache
+backend/tests/
+
+# Node / frontend build outputs (rebuilt in Docker stage)
+frontend/node_modules
+frontend/dist
+
+# Secrets
+.env
+.env.*
+
+# Simulation outputs & third-party reference code
+workspace/libraries/
+workspace/tb/sim_build/
+workspace/tb/*.dat
+workspace/tb/coverage.info
+workspace/tb/dump.fst
+workspace/tb/*.fst
+workspace/tb/*.vcd
+workspace/tb/results.xml
+workspace/tb/.coverage
+
+# Backups
+**/*.bak
