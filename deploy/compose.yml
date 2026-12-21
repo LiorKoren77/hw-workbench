@@ -1,0 +1,33 @@
+services:
+  app:
+    image: ghcr.io/liorkoren77/hw-workbench:latest
+    build: ..
+    restart: unless-stopped
+    mem_limit: 1500m
+    security_opt:
+      - seccomp=./seccomp-hw-workbench.json
+    env_file:
+      - path: ${APP_ENV_FILE:-/etc/hw-workbench.env}
+        required: false
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - app
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    # Caddy gets its own env file so it never sees the LLM API key.
+    env_file:
+      - path: ${CADDY_ENV_FILE:-/etc/hw-workbench-caddy.env}
+        required: false
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

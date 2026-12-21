@@ -6,6 +6,7 @@ dependencies = [
     "anthropic>=2.20.0",
     "cocotb>=2.1.0",
     "fastapi>=0.166.0",
+    "openai>=3.74.1",
     "pytest>=9.2.0",
     "pywellen>=0.25.7",
     "pyyaml>=6.0.4",

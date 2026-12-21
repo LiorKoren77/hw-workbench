@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { API_BASE } from "../../services/config";
 
-const API_BASE = import.meta.env.VITE_API_BASE ?? "http://localhost:8000";
 const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator"]);
 
 type ToolStep = {

@@ -1,6 +1,5 @@
 import type { FileNode, SoCSpec } from "../types/workspace";
-
-const API_BASE = "http://localhost:8000";
+import { API_BASE } from "./config";
 
 export async function fetchWorkspaceTree(): Promise<FileNode> {
   const res = await fetch(`${API_BASE}/api/workspace/tree`);

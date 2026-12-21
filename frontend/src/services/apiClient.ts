@@ -1,7 +1,5 @@
 import type { RunStreamEvent, ToolInfo } from "../types/workbench";
-
-const API_BASE = "http://localhost:8000";
-const WS_BASE = "ws://localhost:8000";
+import { API_BASE, WS_BASE } from "./config";
 
 export async function fetchTools(): Promise<ToolInfo[]> {
   const res = await fetch(`${API_BASE}/api/tools`);
