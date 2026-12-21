@@ -35,6 +35,30 @@ def check_readable(rel_path: str) -> None:
 
 
 # ---------------- writes: Python (cocotb tests) ----------------
+#
+# Threat model. The file is written by an untrusted model and later run as ordinary
+# Python inside the simulator. The way out of an "import only these modules" rule is
+# Python's object graph: from any object, dunder attributes (__globals__, __builtins__,
+# __subclasses__, ...) or interpreter internals (frames, code objects) lead to
+# __import__ and so to os/sys. Strings can be computed at run time in endless ways
+# ("_" + "_", chr(95), bytes.decode, f-strings, %-formatting, ...), so the check does
+# not try to spot dunder-looking *strings*; it closes the *sinks* that turn a string
+# into an attribute lookup:
+#   - attribute syntax (x.attr, match-case keyword patterns): names are checked;
+#   - getattr(): the name must be a string literal, or a loop variable that only ever
+#     takes values from a literal tuple/list of plain names; getattr itself may not
+#     be passed around as a value (functools.partial(getattr, ...), reduce, map, ...);
+#   - operator.attrgetter/methodcaller, string.Formatter, logging.Formatter and
+#     str.format on a non-literal format string (format fields do attribute lookups);
+#   - typing.get_type_hints/ForwardRef/functools.singledispatch, which eval strings.
+# Allowed modules also hold references to other modules (logging.traceback ->
+# linecache reads host files, typing.types.FunctionType builds functions from code
+# objects, cocotb.regression.import_module is importlib's). Those attribute names are
+# refused whatever the receiver, so aliasing a module to a variable does not help.
+# tests/test_policy.py walks the installed modules to keep that list complete.
+#
+# This remains a denylist over a very dynamic language. The real boundary is the
+# sandbox the simulation runs in (no network; ideally also no host filesystem).
 
 # Top-level modules a cocotb testbench may import.
 _ALLOWED_IMPORTS = frozenset({
@@ -45,24 +69,39 @@ _ALLOWED_IMPORTS = frozenset({
 })
 # Builtins that run code, touch files or reach into the interpreter.
 _FORBIDDEN_CALLS = frozenset({
-    "__import__", "breakpoint", "compile", "delattr", "eval", "exec", "globals",
+    "__import__", "breakpoint", "compile", "delattr", "eval", "exec", "globals", "help",
     "input", "locals", "open", "setattr", "vars",
 })
-# Names that lead from an allowed module to os/sys or to host files
-# (e.g. logging.os.system, logging.FileHandler("/home/...")).
+# Attribute / imported names refused on any object:
 _FORBIDDEN_ATTRS = frozenset({
+    # host files, processes, interpreter (e.g. logging.os.system, logging.FileHandler)
     "FileHandler", "basicConfig", "builtins", "config", "ctypes", "handlers", "http",
-    "importlib", "io", "os", "pathlib", "shutil", "socket", "subprocess", "sys", "urllib",
+    "importlib", "import_module", "io", "os", "pathlib", "shutil", "socket", "subprocess",
+    "sys", "urllib",
+    # other modules reachable from the allowed ones (see the threat model above)
+    "asyncio", "atexit", "bdb", "bltns", "cProfile", "codecs", "contextlib", "copyreg",
+    "hashlib", "inspect", "keyword", "linecache", "pdb", "pickle", "pstats", "pytest",
+    "reprlib", "threading", "tokenize", "traceback", "types", "warnings", "weakref",
+    # frames and code objects (coroutines are everywhere in cocotb: coro.cr_frame.f_globals)
+    "ag_code", "ag_frame", "co_code", "cr_code", "cr_frame", "f_back", "f_builtins",
+    "f_code", "f_globals", "f_locals", "func_code", "func_globals", "gi_code", "gi_frame",
+    "tb_frame", "tb_next",
+    # turn a computed string into an attribute lookup or an eval
+    "attrgetter", "methodcaller", "Formatter", "StrFormatStyle", "format_map", "get_field",
+    "vformat", "ForwardRef", "evaluate_forward_ref", "get_annotations", "get_type_hints",
+    "singledispatch", "singledispatchmethod",
 })
+# A forbidden name that is fine on one specific, never-rebound import: cocotb.types.
+_ALLOWED_MODULE_MEMBERS = frozenset({("cocotb", "types")})
 # Handle attributes cocotb tests commonly use despite the leading underscore.
 _ALLOWED_PRIVATE = frozenset({"_log", "_name", "_path", "_id"})
 _ALLOWED_DUNDERS = frozenset({"__init__", "__name__", "__doc__", "__eq__", "__repr__", "__str__"})
 
-
-def _import_roots(node: ast.Import | ast.ImportFrom) -> list[str]:
-    if isinstance(node, ast.ImportFrom):
-        return ["." if node.level else (node.module or "").split(".")[0]]
-    return [alias.name.split(".")[0] for alias in node.names]
+_GETATTR_HINT = (
+    "getattr() needs a literal attribute name, or a loop variable over a literal tuple "
+    "of names, e.g. `for sig in (\"a\", \"b\"): getattr(dut, sig)`; for a computed signal "
+    "name use dut[name]"
+)
 
 
 def _forbidden_member(name: str) -> bool:
@@ -71,35 +110,143 @@ def _forbidden_member(name: str) -> bool:
     return name in _FORBIDDEN_ATTRS or name.startswith("_") or name == "*"
 
 
+def _safe_attr_literal(value: object) -> bool:
+    return isinstance(value, str) and value.isidentifier() and not _forbidden_member(value)
+
+
+class _Bindings:
+    """Every way each name is bound anywhere in the module (scopes merged, conservatively).
+
+    Used to prove two things: a name is only ever the module bound by `import cocotb`,
+    or a name is only ever a loop variable over a literal tuple/list of safe names.
+    """
+
+    def __init__(self, tree: ast.AST) -> None:
+        self.kinds: dict[str, set[str]] = {}
+        safe_loop_targets: set[int] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.For | ast.AsyncFor | ast.comprehension):
+                literal = isinstance(node.iter, ast.Tuple | ast.List | ast.Set) and all(
+                    isinstance(e, ast.Constant) and _safe_attr_literal(e.value) for e in node.iter.elts
+                )
+                if literal and isinstance(node.target, ast.Name):
+                    safe_loop_targets.add(id(node.target))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+                self._add(node.id, "loop" if id(node) in safe_loop_targets else "other")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    root = alias.name.split(".")[0]
+                    self._add(alias.asname or root, f"import:{root}" if not alias.asname else "other")
+            elif isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    self._add(alias.asname or alias.name, "other")
+            elif isinstance(node, ast.arg):
+                self._add(node.arg, "other")
+            elif isinstance(node, ast.Global | ast.Nonlocal):
+                for name in node.names:
+                    self._add(name, "other")
+            elif not isinstance(node, ast.alias):
+                for field in ("name", "rest"):  # def/class, except-as, match-as/star/mapping, type params
+                    value = getattr(node, field, None)
+                    if isinstance(value, str):
+                        self._add(value, "other")
+
+    def _add(self, name: str, kind: str) -> None:
+        self.kinds.setdefault(name, set()).add(kind)
+
+    def is_module(self, name: str, module: str) -> bool:
+        return self.kinds.get(name) == {f"import:{module}"}
+
+    def is_safe_loop_var(self, name: str) -> bool:
+        return self.kinds.get(name) == {"loop"}
+
+
+def _module_path_violation(dotted: str) -> str | None:
+    """`a.b.c` may be imported if a is allowed and no later part is forbidden
+    (so not logging.handlers, logging.config, cocotb._init, ...)."""
+    root, *rest = dotted.split(".")
+    if root not in _ALLOWED_IMPORTS:
+        return dotted
+    for i, part in enumerate(rest):
+        if _forbidden_member(part) and not (i == 0 and (root, part) in _ALLOWED_MODULE_MEMBERS):
+            return dotted
+    return None
+
+
 def _import_violation(node: ast.Import | ast.ImportFrom) -> str | None:
-    bad = [root for root in _import_roots(node) if root not in _ALLOWED_IMPORTS]
     if isinstance(node, ast.ImportFrom):
-        bad += [alias.name for alias in node.names if _forbidden_member(alias.name)]
+        if node.level or not node.module:
+            return "relative import"
+        bad = [why] if (why := _module_path_violation(node.module)) else []
+        bad += [
+            f"{node.module}.{alias.name}" for alias in node.names
+            if _module_path_violation(f"{node.module}.{alias.name}")
+        ]
+    else:
+        bad = [alias.name for alias in node.names if _module_path_violation(alias.name)]
     return f"import of {', '.join(bad)}" if bad else None
 
 
-def _getattr_violation(node: ast.Call) -> str | None:
-    """getattr(dut, sig) is common in cocotb; anything else could reach dunders."""
-    ok = len(node.args) == 2 and not node.keywords and isinstance(node.args[0], ast.Name)
-    return None if ok else "getattr() other than getattr(name, attribute)"
-
-
-def _python_violation(node: ast.AST) -> str | None:
-    """Why this AST node is not allowed in an agent-written testbench, or None."""
-    if isinstance(node, ast.Import | ast.ImportFrom):
-        return _import_violation(node)
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
-        return _getattr_violation(node)
-    if isinstance(node, ast.Name) and node.id in _FORBIDDEN_CALLS:
-        return f"use of {node.id}()"
-    if isinstance(node, ast.Name) and node.id.startswith("__") and node.id not in _ALLOWED_DUNDERS:
-        return f"name {node.id}"
-    if isinstance(node, ast.Attribute) and _forbidden_member(node.attr):
-        return f"attribute {node.attr}"
-    if isinstance(node, ast.Constant) and isinstance(node.value, str | bytes):
-        text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
-        return "string containing '__'" if "__" in text else None
+def _attr_violation(attr: str, receiver: ast.expr, bindings: _Bindings) -> str | None:
+    """Why `receiver.attr` is not allowed, or None."""
+    if isinstance(receiver, ast.Name) and any(
+        (receiver.id, attr) == pair and bindings.is_module(pair[0], pair[0]) for pair in _ALLOWED_MODULE_MEMBERS
+    ):
+        return None
+    if _forbidden_member(attr):
+        return f"attribute {attr}"
+    if attr in {"format", "format_map"} and not isinstance(receiver, ast.Constant):
+        return "str.format on a non-literal format string (use an f-string)"
     return None
+
+
+def _getattr_violation(node: ast.Call, bindings: _Bindings) -> str | None:
+    if len(node.args) not in (2, 3) or node.keywords:
+        return "getattr() takes (object, name[, default])"
+    obj, name = node.args[0], node.args[1]
+    if isinstance(name, ast.Constant):
+        if not isinstance(name.value, str) or not name.value.isidentifier():
+            return f"getattr() with name {name.value!r}"
+        why = _attr_violation(name.value, obj, bindings)
+        return f"getattr(..., {name.value!r}): {why}" if why else None
+    if isinstance(name, ast.Name) and bindings.is_safe_loop_var(name.id):
+        return None
+    return _GETATTR_HINT
+
+
+def _python_violations(tree: ast.AST) -> list[tuple[int, str]]:
+    """(line, reason) for each construct not allowed in an agent-written testbench."""
+    bindings = _Bindings(tree)
+    getattr_funcs: set[int] = set()
+    found: list[tuple[ast.AST, str | None]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr":
+            getattr_funcs.add(id(node.func))
+            found.append((node, _getattr_violation(node, bindings)))
+    for node in ast.walk(tree):
+        why: str | None = None
+        if isinstance(node, ast.Import | ast.ImportFrom):
+            why = _import_violation(node)
+        elif isinstance(node, ast.Name):
+            if node.id == "getattr" and id(node) not in getattr_funcs:
+                why = "getattr may only be called directly, not passed as a value"
+            elif node.id in _FORBIDDEN_CALLS:
+                why = f"use of {node.id}()"
+            elif node.id.startswith("__") and node.id not in _ALLOWED_DUNDERS:
+                why = f"name {node.id}"
+        elif isinstance(node, ast.Attribute):
+            why = _attr_violation(node.attr, node.value, bindings)
+        elif isinstance(node, ast.MatchClass):
+            bad = [attr for attr in node.kwd_attrs if _forbidden_member(attr)]
+            why = f"match pattern on attribute {', '.join(bad)}" if bad else None
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str | bytes):
+            text = node.value if isinstance(node.value, str) else node.value.decode("latin-1")
+            why = "string containing '__'" if "__" in text else None
+        found.append((node, why))
+    return sorted(
+        {(getattr(node, "lineno", 0), why) for node, why in found if why}
+    )
 
 
 def check_python_source(rel_path: str, source: str) -> None:
@@ -107,31 +254,66 @@ def check_python_source(rel_path: str, source: str) -> None:
         tree = ast.parse(source, filename=rel_path)
     except SyntaxError as exc:
         raise PolicyError(f"{rel_path}: Python syntax error at line {exc.lineno}: {exc.msg}") from exc
-    problems = [
-        f"line {node.lineno}: {why}"
-        for node in ast.walk(tree)
-        if (why := _python_violation(node))
-    ]
+    problems = [f"line {line}: {why}" for line, why in _python_violations(tree)]
     if problems:
         raise PolicyError(
             f"{rel_path}: refused for safety ({'; '.join(problems[:5])}). Testbenches may import "
-            f"only {', '.join(sorted(_ALLOWED_IMPORTS))}, and may not open files or run code."
+            f"only {', '.join(sorted(_ALLOWED_IMPORTS))}, may not open files or run code, and "
+            "may not use dunder/private attributes or interpreter internals."
         )
 
 
 # ---------------- writes: SystemVerilog / Verilog ----------------
 
-_HDL_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\$system\b"), "$system runs shell commands"),
-    (re.compile(r"\$(fopen|fdisplay|fwrite|fstrobe|fmonitor)\b"), "file I/O system tasks"),
-    (re.compile(r"\b(import|export)\s+\"DPI"), "DPI-C imports run native code"),
-    (re.compile(r"`include\s+\"(/|[^\"]*\.\.)"), "includes from outside the workspace"),
-    (re.compile(r"\$(readmem|writemem)[bh]\s*\(\s*\"(/|[^\"]*\.\.)"), "memory files outside the workspace"),
+# Verilator compiles the design to C++ and runs it natively, so anything that reaches
+# C++, the shell or host files is refused. Comments are removed first (so
+# `import /* x */ "DPI-C"` is seen as `import "DPI-C"`); string literals are kept.
+# Preprocessor tricks that could assemble a forbidden token out of harmless pieces
+# (token pasting ``, stringification `", a macro or line break right after `import`)
+# are refused outright rather than expanded: being conservative here costs little,
+# because synthesizable RTL and ordinary testbenches do not need them.
+_SAFE_PATH = r"\"(?![/~$])(?![^\"]*\.\.)[^\"`$%\\]*\""
+# (pattern, reason, needs string literals): rules marked False run on the code with the
+# contents of string literals blanked, so `$display("costs $5 // not a comment")` is fine.
+_HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
+    (re.compile(r"\$system\b"), "$system runs shell commands", False),
+    (re.compile(r"\$c(?:pure)?\d*\b"), "$c/$cN inline C++ runs native code", False),
+    (re.compile(r"`systemc_\w*"), "`systemc_* blocks inject C++ into the model", False),
+    (re.compile(r"\b(?:import|export)\s*(?:\"|`)"), "DPI imports/exports run native code", False),
+    (re.compile(r"\"DPI"), "\"DPI...\" strings (DPI imports run native code)", True),
+    (re.compile(r"``|`\\`\"|`\""), "macro token pasting/stringification (`` and `\")", False),
+    (re.compile(r"\$\s*`|^[ \t]*`define\b[^\n]*\$(?![A-Za-z_])", re.MULTILINE),
+     "a '$' that a macro could complete (write system task names out in full)", False),
+    (re.compile(r"^[ \t]*`define\b[^\n]*\b(?:import|export)\b", re.MULTILINE),
+     "`define bodies containing import/export", False),
+    (re.compile(
+        r"\$(?:fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fscanf|fgets|fgetc|ungetc"
+        r"|fread|fflush|feof|ferror|fseek|ftell|frewind|getenv)\b"
+    ), "file I/O / environment system tasks", False),
+    (re.compile(r"`include\b(?!\s*" + _SAFE_PATH + ")"),
+     "`include other than a relative \"path\" inside the workspace", True),
+    (re.compile(r"\$(?:readmem[bh]|writemem[bh]|dumpfile)\s*\((?!\s*" + _SAFE_PATH + ")"),
+     "$readmem/$writemem/$dumpfile need a relative \"path\" literal inside the workspace", True),
 ]
+_HDL_COMMENT_OR_STRING = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|//[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
+
+
+def _strip_hdl_comments(source: str, *, blank_strings: bool) -> str:
+    """Drop // and /* */ comments (keeping line breaks) and line continuations; string
+    literals are kept, or reduced to "" with blank_strings."""
+    def repl(match: re.Match[str]) -> str:
+        text = match.group(0)
+        if text.startswith('"'):
+            return '""' if blank_strings else text
+        return "\n" * text.count("\n")
+    return _HDL_COMMENT_OR_STRING.sub(repl, re.sub(r"\\\r?\n", " ", source))
 
 
 def check_hdl_source(rel_path: str, source: str) -> None:
-    problems = [why for pattern, why in _HDL_RULES if pattern.search(source)]
+    views = {
+        keep: _strip_hdl_comments(source, blank_strings=not keep) for keep in (True, False)
+    }
+    problems = [why for pattern, why, keep in _HDL_RULES if pattern.search(views[keep])]
     if problems:
         raise PolicyError(f"{rel_path}: refused for safety ({'; '.join(problems)}).")
 

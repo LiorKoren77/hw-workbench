@@ -8,14 +8,30 @@ import yaml
 import app.adapters as adapters_pkg
 from app.adapters.base import ToolAdapter
 
+# <repo>/tools.yaml, independent of the process working directory.
+DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "tools.yaml"
+
 
 class ToolRegistry:
-    def __init__(self, config_path: str = "../tools.yaml") -> None:
+    def __init__(self, config_path: str | Path = DEFAULT_CONFIG_PATH) -> None:
         self._config_path = Path(config_path).resolve()
         self._adapters: dict[str, ToolAdapter] = {}
         self._enabled: dict[str, bool] = {}
 
+    def discover(self) -> None:
+        """Discover adapters and load enabled flags. Never writes to disk."""
+        self._load()
+
     def discover_and_sync(self) -> None:
+        """Discover adapters and persist newly found tools to tools.yaml."""
+        config, updated = self._load()
+        if updated or not self._config_path.is_file():
+            self._config_path.write_text(
+                yaml.safe_dump({"tools": config}, sort_keys=False),
+                encoding="utf-8",
+            )
+
+    def _load(self) -> tuple[dict[str, bool], bool]:
         # 1. Auto-discover all concrete ToolAdapter subclasses in app/adapters/
         for module_info in pkgutil.iter_modules(adapters_pkg.__path__):
             if module_info.name == "base":
@@ -43,13 +59,8 @@ class ToolRegistry:
                 config[tool_id] = True
                 updated = True
 
-        if updated or not self._config_path.is_file():
-            self._config_path.write_text(
-                yaml.safe_dump({"tools": config}, sort_keys=False),
-                encoding="utf-8",
-            )
-
         self._enabled = config
+        return config, updated
 
     def get(self, tool_id: str) -> ToolAdapter | None:
         if not self._enabled.get(tool_id, False):
@@ -70,4 +81,4 @@ class ToolRegistry:
 
 
 registry = ToolRegistry()
-registry.discover_and_sync()
+registry.discover()

@@ -91,32 +91,62 @@ def _flatten_file_tree(node: FileNode, prefix: str = "") -> list[dict[str, str]]
 
 
 def _list_files(args: ListFilesArgs, ws: WorkspaceService) -> dict[str, Any]:
-    entries = _flatten_file_tree(ws.get_file_tree(), args.path)
+    prefix = args.path.strip().strip("/")
+    if prefix in ("", "."):
+        prefix = ""
+    else:
+        policy.check_readable(ws.resolve_rel(prefix))
+    try:
+        tree = ws.get_file_tree(prefix)
+    except FileNotFoundError:
+        return {"ok": False, "error": f"Directory not found: {args.path}. Call list_files with no path."}
+    entries = _flatten_file_tree(tree)
     return {"ok": True, "count": len(entries), "entries": entries}
 
 
-def _numbered_slice(lines: list[str], start: int, end: int) -> tuple[str, bool]:
-    """Lines start..end prefixed with their numbers, cut at MAX_READ_CHARS."""
-    text = "\n".join(f"{idx}: {lines[idx - 1]}" for idx in range(start, end + 1))
-    if len(text) <= MAX_READ_CHARS:
-        return text, False
-    return text[:MAX_READ_CHARS] + "\n... [truncated — pass start_line/end_line to inspect further]", True
+def _numbered_slice(lines: list[str], start: int, end: int) -> tuple[str, int, bool]:
+    """Numbered lines start..end, cut on a whole line at MAX_READ_CHARS.
+
+    Returns (text, last line included, truncated). At least one line is always included.
+    """
+    out: list[str] = []
+    size = 0
+    last = start - 1
+    for idx in range(start, end + 1):
+        row = f"{idx}: {lines[idx - 1]}"
+        if out and size + len(row) + 1 > MAX_READ_CHARS:
+            return "\n".join(out), last, True
+        out.append(row)
+        size += len(row) + 1
+        last = idx
+    return "\n".join(out), last, False
 
 
 def _read_file(args: ReadFileArgs, ws: WorkspaceService) -> dict[str, Any]:
-    policy.check_readable(args.path)
-    lines = ws.read_file(args.path).splitlines()
+    rel = ws.resolve_rel(args.path)  # refuses symlinks / escapes; policy sees the real path
+    policy.check_readable(rel)
+    lines = ws.read_file(rel).splitlines()
+    total = len(lines)
     start = args.start_line or 1
-    end = min(len(lines), args.end_line or len(lines))
-    content, truncated = _numbered_slice(lines, start, end)
-    return {
+    end = min(total, args.end_line or total)
+    if total == 0 and start == 1:
+        return {"ok": True, "path": rel, "total_lines": 0, "range": [1, 0], "truncated": False, "content": ""}
+    if start > total:
+        return {"ok": False, "error": f"start_line {start} is past the end; the file has {total} lines."}
+    if start > end:
+        return {"ok": False, "error": f"start_line {start} is after end_line {end}; the file has {total} lines."}
+    content, last, truncated = _numbered_slice(lines, start, end)
+    result: dict[str, Any] = {
         "ok": True,
-        "path": args.path,
-        "total_lines": len(lines),
-        "range": [start, end],
+        "path": rel,
+        "total_lines": total,
+        "range": [start, last],
         "truncated": truncated,
         "content": content,
     }
+    if truncated:
+        result["note"] = f"Output cut at line {last}; call read_file with start_line={last + 1} to continue."
+    return result
 
 
 def _edit_file(args: EditFileArgs, ws: WorkspaceService) -> dict[str, Any]:

@@ -1,11 +1,14 @@
 import json
 from collections.abc import AsyncIterator
+from contextlib import aclosing
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
+import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+from starlette.types import Send
 
 from app.agent.loop import run_agent_turn
 from app.dependencies import ALLOWED_ORIGINS, run_service, workspace_service
@@ -18,6 +21,9 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 MAX_MESSAGES = 200
 MAX_MESSAGE_CHARS = 100_000
+
+# How long closing a disconnected chat may wait for its running tool to stop.
+_CLOSE_TIMEOUT_S = 10.0
 
 
 def require_trusted_caller(request: Request) -> None:
@@ -53,24 +59,47 @@ def _sse(event: dict[str, Any]) -> str:
 
 async def _agent_events(req: ChatRequest) -> AsyncIterator[str]:
     """Run one agent turn and encode each event as a server-sent event line."""
+    turn = run_agent_turn(
+        [m.model_dump() for m in req.messages],
+        registry=registry,
+        run_service=run_service,
+        workspace_service=workspace_service,
+        app_dir=APP_DIR,
+        provider=req.provider,
+        model=req.model,
+    )
     try:
-        async for event in run_agent_turn(
-            [m.model_dump() for m in req.messages],
-            registry=registry,
-            run_service=run_service,
-            workspace_service=workspace_service,
-            app_dir=APP_DIR,
-            provider=req.provider,
-            model=req.model,
-        ):
-            yield _sse(event)
+        # aclosing: closing this stream closes the agent turn now, which cancels a running tool.
+        async with aclosing(turn):
+            async for event in turn:
+                yield _sse(event)
     except Exception as exc:  # noqa: BLE001 - the HTTP response has already started; report the error in the stream
-        yield _sse({"type": "error", "error": str(exc)})
+        yield _sse({"type": "error", "error": str(exc) or type(exc).__name__})
+
+
+class _ClosingStreamingResponse(StreamingResponse):
+    """StreamingResponse that always closes its body generator when the response ends.
+
+    On a client disconnect Starlette cancels the response, but if the generator was paused at a
+    yield (waiting for the send) it is only closed whenever it is garbage-collected. Closing it here
+    runs the agent's cleanup (cancelling a running tool) right away.
+    """
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if aclose is not None:
+                # Shielded so the disconnect's cancellation cannot interrupt the cleanup; bounded so a
+                # stuck cleanup cannot hold the request open.
+                with anyio.move_on_after(_CLOSE_TIMEOUT_S, shield=True):
+                    await aclose()
 
 
 @router.post("/chat")
 async def agent_chat(req: ChatRequest) -> StreamingResponse:
-    return StreamingResponse(
+    return _ClosingStreamingResponse(
         _agent_events(req),
         media_type="text/event-stream",
         headers=_SSE_HEADERS,

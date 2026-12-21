@@ -2,19 +2,30 @@ import asyncio
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+from app.services.sandbox import spawn_contained
+
 
 def parse_cocotb_results(results_xml: Path) -> dict | None:
     """Parses cocotb's JUnit results.xml into structured test counts and failures."""
     if not results_xml.is_file():
         return None
 
-    tree = ET.parse(results_xml)
-    root = tree.getroot()
+    try:
+        root = ET.parse(results_xml).getroot()
+    except ET.ParseError:
+        return None
     testcases = list(root.iter("testcase"))
 
     failures: list[dict[str, str]] = []
+    skipped = 0
     for tc in testcases:
+        if tc.find("skipped") is not None:
+            skipped += 1
+            continue
+        # JUnit reports assertion failures as <failure> and unexpected exceptions as <error>.
         fail = tc.find("failure")
+        if fail is None:
+            fail = tc.find("error")
         if fail is not None:
             failures.append(
                 {
@@ -23,12 +34,14 @@ def parse_cocotb_results(results_xml: Path) -> dict | None:
                 }
             )
 
-    total = len(testcases)
+    # "total" excludes skipped tests so it means "tests that actually ran".
+    total = len(testcases) - skipped
     failed = len(failures)
     return {
         "total": total,
         "passed": total - failed,
         "failed": failed,
+        "skipped": skipped,
         "failures": failures,
     }
 
@@ -40,11 +53,9 @@ async def collect_verilator_coverage(tb_dir: Path) -> tuple[dict | None, list[st
         return None, []
 
     info_path = tb_dir / "coverage.info"
-    proc = await asyncio.create_subprocess_exec(
-        "verilator_coverage",
-        "--write-info",
-        str(info_path),
-        str(cov_dat),
+    # Same containment as the simulation: stripped env, killed with the run.
+    proc = await spawn_contained(
+        ["verilator_coverage", "--write-info", str(info_path), str(cov_dat)],
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.STDOUT,
     )
@@ -72,6 +83,11 @@ async def collect_verilator_coverage(tb_dir: Path) -> tuple[dict | None, list[st
             "[coverage] Partially covered branches: "
             f"{', '.join(stats['uncovered_branches'][:10])}"
         )
+    if stats.get("malformed_lines"):
+        logs.append(
+            f"[coverage] Skipped {stats['malformed_lines']} malformed line(s) in coverage.info; "
+            "coverage numbers may be incomplete."
+        )
     return stats, logs
 
 
@@ -79,6 +95,7 @@ _MAX_REPORTED = 200
 
 
 def _parse_lcov_info(info_path: Path) -> dict:
+    """Parse lcov info; malformed DA/BRDA lines are skipped and counted, never raised."""
     current_file = ""
     lines_found = 0
     lines_hit = 0
@@ -87,33 +104,45 @@ def _parse_lcov_info(info_path: Path) -> dict:
     branches_hit = 0
     uncovered_branches: list[str] = []
     seen_branch_lines: set[str] = set()
+    malformed = 0
 
-    for line in info_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    try:
+        text = info_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
         if line.startswith("SF:"):
             current_file = Path(line[3:]).name
         elif line.startswith("DA:"):
             parts = line[3:].split(",")
-            if len(parts) >= 2:
-                line_no, hits = parts[0], int(parts[1])
-                lines_found += 1
-                if hits > 0:
-                    lines_hit += 1
-                else:
-                    uncovered.append(f"{current_file}:{line_no}")
+            try:
+                line_no, hits = str(int(parts[0])), int(parts[1])
+            except (ValueError, IndexError):
+                malformed += 1
+                continue
+            lines_found += 1
+            if hits > 0:
+                lines_hit += 1
+            else:
+                uncovered.append(f"{current_file}:{line_no}")
         elif line.startswith("BRDA:"):
             # BRDA:<line>,<block>,<branch>,<taken>; <taken> is an int or "-" (not executed).
             parts = line[5:].split(",")
-            if len(parts) >= 4:
-                line_no, taken_str = parts[0], parts[3].strip()
+            try:
+                line_no = str(int(parts[0]))
+                taken_str = parts[3].strip()
                 taken = 0 if taken_str == "-" else int(taken_str)
-                branches_found += 1
-                if taken > 0:
-                    branches_hit += 1
-                else:
-                    key = f"{current_file}:{line_no}"
-                    if key not in seen_branch_lines:
-                        seen_branch_lines.add(key)
-                        uncovered_branches.append(key)
+            except (ValueError, IndexError):
+                malformed += 1
+                continue
+            branches_found += 1
+            if taken > 0:
+                branches_hit += 1
+            else:
+                key = f"{current_file}:{line_no}"
+                if key not in seen_branch_lines:
+                    seen_branch_lines.add(key)
+                    uncovered_branches.append(key)
 
     pct = (lines_hit / lines_found * 100.0) if lines_found > 0 else 0.0
     branch_pct = (branches_hit / branches_found * 100.0) if branches_found > 0 else 0.0
@@ -128,4 +157,5 @@ def _parse_lcov_info(info_path: Path) -> dict:
         "branch_pct": round(branch_pct, 2),
         "uncovered_branches": uncovered_branches[:_MAX_REPORTED],
         "uncovered_branches_total": len(uncovered_branches),
+        "malformed_lines": malformed,
     }

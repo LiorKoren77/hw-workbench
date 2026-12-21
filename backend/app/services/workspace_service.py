@@ -1,4 +1,5 @@
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -18,14 +19,23 @@ class WorkspaceService:
     def __init__(self, workspace_dir: str | Path = DEFAULT_WORKSPACE_DIR) -> None:
         self._root = Path(workspace_dir).resolve()
 
-    def get_file_tree(self) -> FileNode:
+    def get_file_tree(self, rel_dir: str = "") -> FileNode:
+        """Tree of the workspace, or of one subfolder. Symlinks are never listed or followed."""
         self._root.mkdir(parents=True, exist_ok=True)
-        return self._scan_dir(self._root)
+        if not rel_dir.strip().strip("/") or rel_dir.strip() == ".":
+            return self._scan_dir(self._root)
+        target = self._safe_path(rel_dir)
+        if any(part in IGNORED_DIRS for part in target.relative_to(self._root).parts):
+            raise PermissionError(f"Protected path: {rel_dir}")
+        if not target.is_dir():
+            raise FileNotFoundError(f"Directory not found: {rel_dir}")
+        return self._scan_dir(target)
 
     def _scan_dir(self, path: Path) -> FileNode:
         children: list[FileNode] = []
         for entry in sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name)):
-            if entry.name in IGNORED_DIRS:
+            # Symlinks are skipped entirely: following them can loop forever or leave the workspace.
+            if entry.name in IGNORED_DIRS or entry.is_symlink():
                 continue
             rel = entry.relative_to(self._root).as_posix()
             if entry.is_dir():
@@ -36,17 +46,36 @@ class WorkspaceService:
         rel_self = "" if path == self._root else path.relative_to(self._root).as_posix()
         return FileNode(name=path.name, path=rel_self, kind="dir", children=children)
 
+    def _safe_path(self, rel_path: str) -> Path:
+        """Absolute path for rel_path, refusing escapes and any symlink along the way.
+
+        Every component under the root is checked with is_symlink(), so a link can't be used to
+        reach a file whose real name/extension differs from the one the policy checks saw.
+        """
+        lexical = Path(os.path.normpath(self._root / rel_path))
+        if not lexical.is_relative_to(self._root):
+            raise PermissionError(f"Path escapes workspace: {rel_path}")
+        cur = self._root
+        for part in lexical.relative_to(self._root).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise PermissionError(f"Symlinks are not allowed in workspace paths: {rel_path}")
+        if not cur.resolve().is_relative_to(self._root):
+            raise PermissionError(f"Path escapes workspace: {rel_path}")
+        return lexical
+
+    def resolve_rel(self, rel_path: str) -> str:
+        """Normalized workspace-relative path (symlink-free), for policy checks."""
+        return self._safe_path(rel_path).relative_to(self._root).as_posix()
+
     def read_file(self, rel_path: str) -> str:
-        target = (self._root / rel_path).resolve()
-        if not target.is_relative_to(self._root) or not target.is_file():
+        target = self._safe_path(rel_path)
+        if not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
         return target.read_text(encoding="utf-8", errors="replace")
 
     def _resolve_writable_path(self, rel_path: str) -> Path:
-        target = (self._root / rel_path).resolve()
-        if not target.is_relative_to(self._root):
-            raise PermissionError(f"Path escapes workspace: {rel_path}")
-
+        target = self._safe_path(rel_path)
         rel_parts = target.relative_to(self._root).parts
         if not rel_parts or any(part in IGNORED_DIRS or part.startswith(".") for part in rel_parts):
             raise PermissionError(f"Cannot write inside protected/hidden path: {rel_path}")
@@ -62,7 +91,7 @@ class WorkspaceService:
         """Create a new file or overwrite an existing file inside workspace/."""
         target = self._resolve_writable_path(rel_path)
         if check:
-            check(rel_path, content)
+            check(target.relative_to(self._root).as_posix(), content)
         created = not target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
@@ -95,7 +124,7 @@ class WorkspaceService:
 
         updated = content.replace(old_text, new_text, 1)
         if check:
-            check(rel_path, updated)
+            check(target.relative_to(self._root).as_posix(), updated)
         target.write_text(updated, encoding="utf-8")
         return {
             "path": target.relative_to(self._root).as_posix(),

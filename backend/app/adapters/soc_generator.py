@@ -172,10 +172,16 @@ class SocGeneratorAdapter(ToolAdapter):
                     ranges_by_bus.setdefault(block.bus, []).append((start, end, block.id))
 
         # 2. Detect Clock Domain Crossings (CDC) on shared buses
-        masters_by_bus = {b.bus: b for b in spec.blocks if b.role == "master"}
+        masters_by_bus: dict[str, list[SoCBlock]] = {}
+        for b in spec.blocks:
+            if b.role == "master":
+                masters_by_bus.setdefault(b.bus, []).append(b)
         for block in spec.blocks:
-            master = masters_by_bus.get(block.bus)
-            if master and block.role == "slave" and block.clock != master.clock:
+            if block.role != "slave":
+                continue
+            for master in masters_by_bus.get(block.bus, []):
+                if block.clock == master.clock:
+                    continue
                 diags.append(
                     Diagnostic(
                         severity="info",
@@ -213,7 +219,26 @@ class SocGeneratorAdapter(ToolAdapter):
                     )
 
         # 2. Validate every connection's protocol and endpoints
+        used_by: dict[tuple[str, str], str] = {}
         for conn in spec.connections:
+            for block_id, if_name in (
+                (conn.from_block, conn.from_if),
+                (conn.to_block, conn.to_if),
+            ):
+                prev = used_by.setdefault((block_id, if_name), conn.name)
+                if prev != conn.name:
+                    diags.append(
+                        Diagnostic(
+                            severity="error",
+                            file=spec_file,
+                            message=(
+                                f"Interface '{block_id}.{if_name}' is used by multiple "
+                                f"connections ('{prev}' and '{conn.name}'). Fan-out is not "
+                                "supported; each interface may appear in exactly one "
+                                "connection (use an interconnect block for multiple targets)."
+                            ),
+                        )
+                    )
             if conn.protocol not in protocols:
                 diags.append(
                     Diagnostic(
@@ -285,7 +310,10 @@ class SocGeneratorAdapter(ToolAdapter):
         if not match:
             return f"Slave '{block.id}' has invalid size '{block.size}'."
         amount, unit = int(match.group(1)), (match.group(2) or "B").upper()
-        return base, base + amount * SIZE_MULT[unit]
+        size_bytes = amount * SIZE_MULT[unit]
+        if size_bytes <= 0:
+            return f"Slave '{block.id}' has non-positive size '{block.size}'; size must be > 0."
+        return base, base + size_bytes
 
     def _render_sv(
         self,

@@ -1,0 +1,114 @@
+from pathlib import Path
+
+from app.adapters.verilator_sim import VerilatorSimAdapter
+from app.models import Diagnostic
+from app.services.verilator_reports import parse_cocotb_results
+
+
+def _xml(tmp_path: Path, body: str) -> Path:
+    path = tmp_path / "results.xml"
+    path.write_text(f'<testsuites><testsuite name="s">{body}</testsuite></testsuites>')
+    return path
+
+
+def test_parse_missing_file(tmp_path):
+    assert parse_cocotb_results(tmp_path / "results.xml") is None
+
+
+def test_parse_empty_testsuite(tmp_path):
+    res = parse_cocotb_results(_xml(tmp_path, ""))
+    assert res["total"] == 0 and res["failed"] == 0 and res["skipped"] == 0
+
+
+def test_parse_failure_error_skipped(tmp_path):
+    body = (
+        '<testcase name="ok"/>'
+        '<testcase name="bad"><failure message="boom"/></testcase>'
+        '<testcase name="exc"><error message="kaput"/></testcase>'
+        '<testcase name="skip"><skipped/></testcase>'
+    )
+    res = parse_cocotb_results(_xml(tmp_path, body))
+    assert res["total"] == 3
+    assert res["passed"] == 1
+    assert res["failed"] == 2
+    assert res["skipped"] == 1
+    assert {f["test"]: f["message"] for f in res["failures"]} == {
+        "bad": "boom",
+        "exc": "kaput",
+    }
+
+
+def _build(tests, rc=0, diags=None):
+    return VerilatorSimAdapter()._build_result("r", rc, diags or [], {}, "", tests, None)
+
+
+def _tests(tmp_path, body):
+    return parse_cocotb_results(_xml(tmp_path, body))
+
+
+def test_build_all_pass(tmp_path):
+    res = _build(_tests(tmp_path, '<testcase name="a"/>'))
+    assert res.status == "passed"
+
+
+def test_build_missing_results(tmp_path):
+    res = _build(parse_cocotb_results(tmp_path / "results.xml"))
+    assert res.status == "failed"
+    assert "no tests ran" in res.summary
+
+
+def test_build_zero_tests(tmp_path):
+    res = _build(_tests(tmp_path, ""))
+    assert res.status == "failed"
+    assert "no tests ran" in res.summary
+
+
+def test_build_failure(tmp_path):
+    res = _build(_tests(tmp_path, '<testcase name="a"/><testcase name="b"><failure message="x"/></testcase>'))
+    assert res.status == "failed"
+    assert "1/2 tests failed" in res.summary
+
+
+def test_build_error_element(tmp_path):
+    res = _build(_tests(tmp_path, '<testcase name="a"><error message="x"/></testcase>'))
+    assert res.status == "failed"
+
+
+def test_build_all_skipped_fails(tmp_path):
+    res = _build(_tests(tmp_path, '<testcase name="a"><skipped/></testcase>'))
+    assert res.status == "failed"
+
+
+def test_build_nonzero_rc(tmp_path):
+    assert _build(_tests(tmp_path, '<testcase name="a"/>'), rc=2).status == "failed"
+
+
+def test_build_error_diagnostic(tmp_path):
+    diag = Diagnostic(severity="error", message="x")
+    assert _build(_tests(tmp_path, '<testcase name="a"/>'), diags=[diag]).status == "failed"
+
+
+def test_clear_stale_outputs(tmp_path):
+    tb = tmp_path / "tb"
+    (tb / "sim_build").mkdir(parents=True)
+    (tb / ".hidden").mkdir()
+    stale = [
+        tb / "results.xml",
+        tb / "coverage.info",
+        tb / "sim_build" / "coverage.dat",
+        tb / "sim_build" / "dump.fst",
+        tb / "sim_build" / "dump.fst.hier",
+        tb / "dump.vcd",
+    ]
+    keep = [
+        tb / "Makefile",
+        tb / "test_soc.py",
+        tb / "top.sv",
+        tb / ".hidden" / "keep.fst",
+        tmp_path / "outside.fst",
+    ]
+    for f in stale + keep:
+        f.write_text("x")
+    VerilatorSimAdapter()._clear_stale_outputs(tb)
+    assert not any(f.exists() for f in stale)
+    assert all(f.exists() for f in keep)

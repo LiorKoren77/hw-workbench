@@ -21,6 +21,7 @@ from app.services.sandbox import SandboxError
 from app.services.workspace_service import WorkspaceService
 
 EDA_TIMEOUT_SEC = 300.0
+STOP_WAIT_SEC = 10.0  # how long to wait for a timed-out run to be killed
 MAX_LOG_CHARS = 12000
 
 RunStarted = Callable[[str, str], Awaitable[None]]
@@ -94,9 +95,31 @@ async def _run_eda_tool(
         if on_run_started:
             await on_run_started(run.run_id, name)
         await _wait_for_run_end(queue)
+    except TimeoutError:
+        await _stop_run(run_service, run)
+        return {
+            "ok": False,
+            "run_id": run.run_id,
+            "status": "failed",
+            "error": f"Tool '{name}' did not finish within {EDA_TIMEOUT_SEC:g}s; the run and its "
+            "processes were killed. Check for a test that never ends (e.g. a loop with no exit "
+            "condition) or a missing timeout in the testbench.",
+            "log_tail": "\n".join(run.logs)[-MAX_LOG_CHARS:],
+        }
+    except asyncio.CancelledError:
+        # The agent itself was cancelled (e.g. the client went away): do not leave the run behind.
+        run_service.cancel_run(run.run_id)
+        raise
     finally:
         run.subscribers.discard(queue)
     return _format_run_output(run)
+
+
+async def _stop_run(run_service: RunService, run: RunState) -> None:
+    """Cancel the run and wait (bounded) until its process groups are dead."""
+    task = run_service.cancel_run(run.run_id)
+    if task is not None:
+        await asyncio.wait({task}, timeout=STOP_WAIT_SEC)
 
 
 async def _wait_for_run_end(queue: asyncio.Queue) -> None:

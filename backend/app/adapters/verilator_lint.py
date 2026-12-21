@@ -7,7 +7,12 @@ from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
-from app.services.sandbox import SandboxError, resolve_in_workspace, without_network
+from app.services.sandbox import (
+    SandboxError,
+    resolve_in_workspace,
+    spawn_contained,
+    without_network,
+)
 
 VERILATOR_DIAG_RE = re.compile(
     r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d+)(?::\d+)?:\s+(.*)$"
@@ -35,10 +40,16 @@ class VerilatorLintAdapter(ToolAdapter):
         cfg = VerilatorLintParams.model_validate(params)
         root = Path(workspace_dir).resolve()
         try:
-            sources = self._resolve_sources(root, cfg)
+            sources, missing = self._resolve_sources(root, cfg)
         except SandboxError as exc:
             yield f"[verilator-lint] ERROR: {exc}"
             yield self._failed_result(run_id, str(exc))
+            return
+
+        if missing:
+            msg = f"Listed file(s) not found in workspace: {', '.join(missing)}"
+            yield f"[verilator-lint] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
             return
 
         if not sources:
@@ -47,14 +58,16 @@ class VerilatorLintAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        cmd = ["verilator", "--lint-only", "-Wall", "--sv", *sources]
+        rel_sources = [_rel(root, p) for p in sources]
+        cmd = ["verilator", "--lint-only", "-Wall", "--sv", *rel_sources]
         yield f"[verilator-lint] Running: {' '.join(cmd)}"
 
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *without_network(cmd),
+            proc = await spawn_contained(
+                without_network(cmd),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
+                cwd=str(root),
             )
         except (FileNotFoundError, SandboxError) as exc:
             msg = f"Executable not found: {exc}" if isinstance(exc, FileNotFoundError) else str(exc)
@@ -75,7 +88,7 @@ class VerilatorLintAdapter(ToolAdapter):
                 diagnostics.append(
                     Diagnostic(
                         severity="error" if level == "Error" else "warning",
-                        file=file_path,
+                        file=_rel(root, file_path),
                         line=int(line_no),
                         message=text,
                     )
@@ -84,7 +97,7 @@ class VerilatorLintAdapter(ToolAdapter):
         rc = await proc.wait()
         passed = rc == 0 and not diagnostics
         summary = (
-            f"Lint passed cleanly ({len(sources)} file(s))."
+            f"Lint passed cleanly ({len(rel_sources)} file(s))."
             if passed
             else f"Lint finished with {len(diagnostics)} diagnostic(s) (exit code {rc})."
         )
@@ -96,7 +109,7 @@ class VerilatorLintAdapter(ToolAdapter):
             status="passed" if passed else "failed",
             summary=summary,
             diagnostics=diagnostics,
-            metadata={"return_code": rc, "files": sources},
+            metadata={"return_code": rc, "files": rel_sources},
         )
 
 
@@ -110,12 +123,27 @@ class VerilatorLintAdapter(ToolAdapter):
             diagnostics=[Diagnostic(severity="error", message=msg)],
         )
 
-    def _resolve_sources(self, root: Path, cfg: VerilatorLintParams) -> list[str]:
-        """Source files to lint, all inside root. Raises SandboxError for paths outside it."""
+    def _resolve_sources(
+        self, root: Path, cfg: VerilatorLintParams
+    ) -> tuple[list[Path], list[str]]:
+        """(sources, missing). Raises SandboxError for paths outside root."""
         if cfg.files:
-            resolved = [resolve_in_workspace(root, f.strip()) for f in cfg.files if f.strip()]
-            return [str(p) for p in resolved if p.is_file()]
+            names = [f.strip() for f in cfg.files if f.strip()]
+            resolved = [(n, resolve_in_workspace(root, n)) for n in names]
+            missing = [n for n, p in resolved if not p.is_file()]
+            return [p for _, p in resolved if p.is_file()], missing
         rtl_dir = resolve_in_workspace(root, cfg.rtl_dir)
         if not rtl_dir.is_dir():
-            return []
-        return sorted(str(p) for p in rtl_dir.rglob("*") if p.suffix in {".sv", ".v"})
+            return [], []
+        return sorted(p for p in rtl_dir.rglob("*") if p.suffix in {".sv", ".v"}), []
+
+
+def _rel(root: Path, path: str | Path) -> str:
+    """Workspace-relative POSIX path; unchanged if not under root."""
+    p = Path(path)
+    if p.is_absolute():
+        try:
+            return p.relative_to(root).as_posix()
+        except ValueError:
+            return p.as_posix()
+    return p.as_posix()

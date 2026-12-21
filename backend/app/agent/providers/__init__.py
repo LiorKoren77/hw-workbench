@@ -2,10 +2,26 @@
 
 import os
 
-from app.agent.providers.base import LLMSession, StepResponse, ToolCall, ToolResults
+from app.agent.providers.base import (
+    LLMSession,
+    ProviderError,
+    StepResponse,
+    ToolCall,
+    ToolResults,
+    llm_timeout_seconds,
+)
 from app.agent.specs import ToolSpec
 
-__all__ = ["DEFAULT_MODELS", "LLMSession", "StepResponse", "ToolCall", "ToolResults", "create_llm_session"]
+__all__ = [
+    "DEFAULT_MODELS",
+    "LLMSession",
+    "ProviderError",
+    "StepResponse",
+    "ToolCall",
+    "ToolResults",
+    "create_llm_session",
+    "llm_timeout_seconds",
+]
 
 DEFAULT_MODELS = {
     "gemini": "gemini-2.5-flash",
