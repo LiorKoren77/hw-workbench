@@ -45,8 +45,11 @@ All in subscription "Azure subscription 1" (free trial), resource group **`rg-hw
   (version 2025-04-14, Global Standard, 50K tokens per minute). Microsoft lists its retirement as
   2027-04-14. The EU-only Data Zone option had zero quota on the trial.
 - **Budget:** `hw-workbench-demo-cap`, $10 a month on the resource group, email at 50% and 100%.
-- **Deploy identity:** Entra app `gh-deploy-hw-workbench` with a federated credential for `main` of
-  `LiorKoren77/hw-workbench`, role **Virtual Machine Contributor** on the VM only.
+- **Deploy identity:** Entra app `gh-deploy-hw-workbench`, with no client secret and a federated credential
+  `github-main` for subject `repo:LiorKoren77@91222748/hw-workbench@1493228616:ref:refs/heads/main`
+  (GitHub's immutable format, with owner and repo IDs). Its only role is **Virtual Machine Contributor** on
+  the VM. Its IDs are in the repository variables `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
+  `AZURE_SUBSCRIPTION_ID`. First automatic deploy: 2026-12-21, `DEPLOY-OK`.
 
 ## On the VM
 

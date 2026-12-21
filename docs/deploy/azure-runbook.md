@@ -148,14 +148,35 @@ skipped silently; it is now a startup error, because the files are marked requir
 The `deploy` job in `build-image.yml` runs after the image is pushed. It uses OIDC, so no password or key
 is stored in GitHub, and `az vm run-command`, so no inbound port is opened.
 
-1. Entra app and service principal: `az ad app create --display-name gh-deploy-hw-workbench`, then
-   `az ad sp create --id <appId>`.
-2. Federated credential with issuer `https://token.actions.githubusercontent.com`, subject
-   `repo:LiorKoren77/hw-workbench:ref:refs/heads/main`, audience `api://AzureADTokenExchange`.
-3. Role: `az role assignment create --assignee-object-id <sp object id> --assignee-principal-type
-   ServicePrincipal --role "Virtual Machine Contributor" --scope <VM resource id>`. Scope it to the VM only.
-4. Repository **variables** (not secrets; these are IDs, not credentials): `AZURE_CLIENT_ID`,
-   `AZURE_TENANT_ID` and `AZURE_SUBSCRIPTION_ID`. The job is skipped while `AZURE_CLIENT_ID` is empty.
-5. Test it: Actions → Build and deploy → Run workflow on `main`; the log must end with `DEPLOY-OK`.
+Done in the portal on 2026-12-21; the CLI equivalents are given too.
+
+1. **Register the app:** Microsoft Entra ID → App registrations → New registration, named
+   `gh-deploy-hw-workbench`, single tenant, no redirect URI. The Application (client) ID on its Overview
+   page is `AZURE_CLIENT_ID`. CLI: `az ad app create --display-name gh-deploy-hw-workbench`, then
+   `az ad sp create --id <appId>`. Create **no** client secret.
+2. **Federated credential:** the app → Certificates & secrets → Federated credentials → Add credential →
+   "GitHub Actions deploying Azure resources", entity type Branch, branch `main`.
+   - The portal asks for the **organization ID and repository ID**, because the repo uses GitHub's
+     immutable subject format. Get them with
+     `gh api repos/<owner>/<repo> --jq '{repo_id: .id, owner_id: .owner.id}'`.
+   - Check the format with `gh api repos/<owner>/<repo>/actions/oidc/customization/sub`.
+   - The subject must read exactly
+     `repo:LiorKoren77@91222748/hw-workbench@1493228616:ref:refs/heads/main` (issuer
+     `https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange`).
+   - The older form `repo:LiorKoren77/hw-workbench:ref:refs/heads/main` would not match, and the Azure
+     login would fail.
+3. **Role:** the VM → Access control (IAM) → Add role assignment → **Virtual Machine Contributor** →
+   members: `gh-deploy-hw-workbench`. Scope it to the VM only. CLI: `az role assignment create
+   --assignee-object-id <sp object id> --assignee-principal-type ServicePrincipal --role "Virtual Machine
+   Contributor" --scope <VM resource id>`.
+4. **Repository variables**, not secrets, since these are IDs, not credentials: GitHub → Settings → Secrets
+   and variables → Actions → Variables. Add `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and
+   `AZURE_SUBSCRIPTION_ID`. The job is skipped while `AZURE_CLIENT_ID` is empty.
+5. **Test:** Actions → Build and deploy → Run workflow on `main`. The deploy log must end with
+   `DEPLOY-OK`. The first run on 2026-12-21 passed; containers whose config didn't change were left
+   running.
+
+Anyone who can push to `main` can run commands on the VM through this job, so keep `main` limited to
+trusted people.
 
 See also: [Azure deployment](azure.md) · [deploy/README.md](../../deploy/README.md)
