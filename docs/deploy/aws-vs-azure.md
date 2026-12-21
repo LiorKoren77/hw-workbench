@@ -2,6 +2,11 @@
 
 Dec 21, 2026 · Lior Koren
 
+> **Outcome:** HW Workbench was deployed on **Azure** on 2026-12-21, on a B2als v2 VM (4 GiB) with Caddy and
+> a model on Microsoft Foundry instead of the free 1 GiB VM, the Cloudflare gate and the OpenAI API. See the
+> [Azure deployment](azure.md) and the [Azure runbook](azure-runbook.md). The comparison below is the
+> analysis as it stood before that decision.
+
 ## Recommendation
 
 Deploy on a **new AWS Lightsail Small-2GB instance ($10/month)** unless keeping the cost at $0 matters more than headroom; then use the Azure B2ats v2 free VM.

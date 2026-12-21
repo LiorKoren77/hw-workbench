@@ -1,4 +1,4 @@
-name: Build and push Docker image
+name: Build and deploy
 
 on:
   push:
@@ -40,3 +40,39 @@ jobs:
             ghcr.io/liorkoren77/hw-workbench:${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  # Deploys to the Azure VM with `az vm run-command`: Azure login is OIDC (no stored password),
+  # and nothing inbound is opened on the VM. Skipped until the AZURE_* repository variables exist.
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: deploy-azure-vm
+      cancel-in-progress: false
+    env:
+      AZURE_RG: rg-hw-workbench-demo
+      AZURE_VM: vm-hwwb-demo
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Log in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy on the VM
+        run: |
+          script="$(sed "s/__SHA__/${GITHUB_SHA}/" deploy/remote-deploy.sh)"
+          output="$(az vm run-command invoke \
+            --resource-group "$AZURE_RG" --name "$AZURE_VM" \
+            --command-id RunShellScript --scripts "$script" \
+            --query "value[0].message" -o tsv)"
+          echo "$output"
+          grep -q "DEPLOY-OK" <<<"$output"
