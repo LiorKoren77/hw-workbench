@@ -12,4 +12,43 @@
 		}
 		reverse_proxy app:8000
 	}
+
+	# A 401 used to have an empty body. Browsers that cannot show the login dialog (LinkedIn's
+	# and other apps' built-in browsers) or a cancelled login then showed only
+	# "ERR_HTTP_RESPONSE_CODE_FAILURE". This page says what to do. The login challenge
+	# (WWW-Authenticate) is unchanged, so normal browsers still show the dialog first.
+	handle_errors 401 {
+		header Content-Type "text/html; charset=utf-8"
+		header Cache-Control "no-store"
+		respond <<HTML
+			<!DOCTYPE html>
+			<html lang="en">
+			<head>
+			<meta charset="utf-8">
+			<meta name="viewport" content="width=device-width, initial-scale=1">
+			<title>HW Workbench: login required</title>
+			<style>
+			body { font: 16px/1.5 system-ui, sans-serif; background: #0d1117; color: #e6edf3; margin: 0; padding: 32px 20px; }
+			main { max-width: 520px; margin: 0 auto; }
+			h1 { font-size: 22px; margin: 0 0 12px; }
+			p, li { color: #adbac7; }
+			a { color: #58a6ff; }
+			ol { padding-left: 20px; }
+			</style>
+			</head>
+			<body>
+			<main>
+			<h1>HW Workbench needs a login</h1>
+			<p>This is a private demo: your browser has to ask for a username and password.</p>
+			<ol>
+			<li><strong>Opened from LinkedIn or another app?</strong> Its built-in browser cannot show the login box. Use the menu (&#8942; or &#8230;) and choose <em>Open in browser</em>, or copy this address into Chrome or Safari.</li>
+			<li><strong>Cancelled the login box?</strong> Reload the page to see it again.</li>
+			<li><strong>No login yet?</strong> <a href="https://www.linkedin.com/in/liorkoren77/">Message me on LinkedIn</a> to request access.</li>
+			</ol>
+			<p>About the project: <a href="https://liorkoren77.github.io/hw-workbench/">architecture and write-up</a>.</p>
+			</main>
+			</body>
+			</html>
+			HTML 401
+	}
 }

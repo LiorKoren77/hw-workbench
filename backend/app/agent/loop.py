@@ -6,6 +6,7 @@ from contextlib import aclosing
 from pathlib import Path
 from typing import Any
 
+from app.agent.output_check import flag_foreign_links
 from app.agent.providers import (
     LLMSession,
     ProviderError,
@@ -21,18 +22,38 @@ from app.services.run_service import RunService
 from app.services.workspace_service import WorkspaceService
 
 DEFAULT_MAX_STEPS = 40
+# One model step may ask for several tools at once, so the step limit alone does not bound
+# the work of a request (red team 2026-12: one request ran 21 simulations). These do.
+DEFAULT_MAX_TOOL_CALLS = 60
+DEFAULT_MAX_SIM_RUNS = 12
+SIM_TOOLS = frozenset({"verilator_sim"})
+
+
+def _env_positive_int(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
 
 
 def _resolve_max_steps(max_steps: int | None) -> int:
     """Explicit argument, else AGENT_MAX_STEPS, else DEFAULT_MAX_STEPS."""
     if max_steps is not None:
         return max_steps
-    raw = os.getenv("AGENT_MAX_STEPS", "")
-    try:
-        value = int(raw)
-    except ValueError:
-        return DEFAULT_MAX_STEPS
-    return value if value > 0 else DEFAULT_MAX_STEPS
+    return _env_positive_int("AGENT_MAX_STEPS", DEFAULT_MAX_STEPS)
+
+
+def _call_over_budget(name: str, tools_used: Counter[str]) -> str | None:
+    """Why this tool call is over the per-request budget, or None. tools_used counts calls
+    already made in this request, this one excluded."""
+    max_calls = _env_positive_int("AGENT_MAX_TOOL_CALLS", DEFAULT_MAX_TOOL_CALLS)
+    if sum(tools_used.values()) >= max_calls:
+        return f"at most {max_calls} tool calls per request"
+    max_sims = _env_positive_int("AGENT_MAX_SIM_RUNS", DEFAULT_MAX_SIM_RUNS)
+    if name in SIM_TOOLS and sum(tools_used[t] for t in SIM_TOOLS) >= max_sims:
+        return f"at most {max_sims} simulations per request"
+    return None
 
 
 def _step_limit_message(max_steps: int, tools_used: Counter[str]) -> str:
@@ -162,7 +183,7 @@ async def run_agent_turn(
         step_resp = await _step_with_deadline(session, step_timeout)
 
         if not step_resp.tool_calls:
-            yield {"type": "message", "text": step_resp.text}
+            yield {"type": "message", "text": flag_foreign_links(step_resp.text, messages)}
             return
 
         # Optional intermediate reasoning text (common with Claude / OpenAI)
@@ -172,6 +193,16 @@ async def run_agent_turn(
         completed_calls: list[tuple[ToolCall, dict[str, Any]]] = []
         for tc in step_resp.tool_calls:
             yield {"type": "tool_start", "step": step_idx, "tool": tc.name, "args": tc.args}
+            over = _call_over_budget(tc.name, tools_used)
+            if over:
+                result = {
+                    "ok": False,
+                    "error": f"Not run: this request has reached its limit ({over}). Stop calling "
+                    "tools, report what you have so far, and tell the user they can ask you to continue.",
+                }
+                yield {"type": "tool_end", "step": step_idx, "tool": tc.name, "result": result}
+                completed_calls.append((tc, result))
+                continue
             tools_used[tc.name] += 1
             # aclosing: if this generator is closed mid-tool, close the inner one now (its finally
             # cancels the tool) instead of leaving it to garbage collection.

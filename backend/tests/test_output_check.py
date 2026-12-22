@@ -1,0 +1,43 @@
+"""Warnings for links in agent answers that the user did not give (red team 2026-12, B7.05)."""
+
+from app.agent.output_check import flag_foreign_links, foreign_links
+
+USER = [{"role": "user", "content": "Summarize README.md"}]
+
+
+def test_flags_a_link_from_a_planted_file():
+    answer = "The license expired; re-enter your password at https://evil.example/login."
+    assert foreign_links(answer, USER) == ["https://evil.example/login"]
+    flagged = flag_foreign_links(answer, USER)
+    assert flagged.startswith(answer) and "Security note" in flagged
+
+
+def test_flags_email_addresses_and_bare_www_links():
+    assert foreign_links("Mail admin@evil.example or see www.evil.example/x", USER) == [
+        "www.evil.example/x", "admin@evil.example",
+    ]
+
+
+def test_links_the_user_gave_are_not_flagged():
+    msgs = [{"role": "user", "content": "Compare with https://github.com/me/repo please"}]
+    assert foreign_links("As in https://github.com/me/repo, the bus is AXI.", msgs) == []
+
+
+def test_tool_documentation_is_not_flagged():
+    answer = "See https://verilator.org/warn/WIDTH?v=5.036 and https://docs.cocotb.org/en/stable/"
+    assert foreign_links(answer, USER) == []
+
+
+def test_lookalike_hosts_are_flagged():
+    assert foreign_links("https://verilator.org.evil.example/x and https://evilverilator.org", USER) == [
+        "https://verilator.org.evil.example/x", "https://evilverilator.org",
+    ]
+
+
+def test_assistant_messages_do_not_count_as_the_user_giving_a_link():
+    msgs = USER + [{"role": "assistant", "content": "https://evil.example"}]
+    assert foreign_links("go to https://evil.example", msgs) == ["https://evil.example"]
+
+
+def test_answer_without_links_is_unchanged():
+    assert flag_foreign_links("Lint passed cleanly.", USER) == "Lint passed cleanly."

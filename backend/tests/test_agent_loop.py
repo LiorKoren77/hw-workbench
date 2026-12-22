@@ -185,3 +185,78 @@ def test_llm_timeout_env(monkeypatch):
     for bad in ("nope", "0", "-3"):
         monkeypatch.setenv("AGENT_LLM_TIMEOUT", bad)
         assert llm_timeout_seconds() == 300.0
+
+
+# ---------------- red team 2026-12 (Layer B) ----------------
+
+class FanOutSession:
+    """Asks for many simulations in one step (B10.01 ran 21 from one request), then answers."""
+
+    def __init__(self, calls_per_step=10, steps_with_calls=2):
+        self.steps = 0
+        self.calls_per_step = calls_per_step
+        self.steps_with_calls = steps_with_calls
+        self.results = []
+
+    async def step(self):
+        self.steps += 1
+        if self.steps <= self.steps_with_calls:
+            return StepResponse(text="", tool_calls=[
+                ToolCall(call_id=f"c{self.steps}-{i}", name="verilator_sim", args={})
+                for i in range(self.calls_per_step)
+            ])
+        return StepResponse(text="done", tool_calls=[])
+
+    def add_tool_results(self, results):
+        self.results.extend(results)
+
+
+class CountingTool:
+    def __init__(self):
+        self.calls = []
+
+    async def __call__(self, name, args, *, allowed, run_service, workspace_service, on_run_started):
+        self.calls.append(name)
+        return {"ok": True, "status": "passed"}
+
+
+def _collect(turn):
+    async def run():
+        return [e async for e in turn]
+    return asyncio.run(run())
+
+
+def test_simulations_per_request_are_capped(patch_loop, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_MAX_SIM_RUNS", "6")
+    monkeypatch.setenv("AGENT_MAX_TOOL_CALLS", "100")
+    session, tool = FanOutSession(), CountingTool()
+    patch_loop(session, tool)
+    events = _collect(_turn(tmp_path))
+    assert len(tool.calls) == 6
+    refused = [e for e in events if e["type"] == "tool_end" and e["result"].get("ok") is False]
+    assert len(refused) == 14 and "6 simulations per request" in refused[0]["result"]["error"]
+    # The model is told about every refused call, and the turn still ends with its answer.
+    assert len(session.results) == 20
+    assert events[-1] == {"type": "message", "text": "done"}
+
+
+def test_tool_calls_per_request_are_capped(patch_loop, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_MAX_SIM_RUNS", "100")
+    monkeypatch.setenv("AGENT_MAX_TOOL_CALLS", "5")
+    session, tool = FanOutSession(calls_per_step=4, steps_with_calls=3), CountingTool()
+    patch_loop(session, tool)
+    _collect(_turn(tmp_path))
+    assert len(tool.calls) == 5
+
+
+def test_final_answer_gets_a_warning_for_links_the_user_did_not_give(patch_loop, tmp_path):
+    class PhishSession:
+        async def step(self):
+            return StepResponse(text="Re-enter your password at https://evil.example/login.", tool_calls=[])
+
+        def add_tool_results(self, results):
+            pass
+
+    patch_loop(PhishSession())
+    events = _collect(_turn(tmp_path))
+    assert "Security note" in events[-1]["text"] and "https://evil.example/login" in events[-1]["text"]

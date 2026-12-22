@@ -6,3 +6,5 @@ services:
     environment:
       AGENT_DAILY_LIMIT: "0"
       AGENT_MAX_STEPS: "40"
+      AGENT_MAX_TOOL_CALLS: "120"
+      AGENT_MAX_SIM_RUNS: "30"
