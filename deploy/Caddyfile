@@ -1,6 +1,15 @@
 {$SITE_ADDRESS} {
-	basic_auth * {
-		{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+	# Public health check for uptime monitoring: reaches the app's /api/health, nothing else.
+	handle /healthz {
+		rewrite * /api/health
+		reverse_proxy app:8000
 	}
-	reverse_proxy app:8000
+
+	# Everything else needs the demo login.
+	handle {
+		basic_auth {
+			{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
+		}
+		reverse_proxy app:8000
+	}
 }

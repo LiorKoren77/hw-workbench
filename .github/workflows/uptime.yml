@@ -1,0 +1,45 @@
+name: Uptime check
+
+# Checks the live demo every 15 minutes. A failed run makes GitHub email the person who last changed
+# the schedule below (Settings → Notifications → Actions must allow failed-workflow emails).
+# GitHub may delay scheduled runs, and pauses them after 60 days without repository activity.
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  SITE: hw-workbench-demo.swedencentral.cloudapp.azure.com
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Health, login and certificate
+        run: |
+          check() {
+            # 1. The app answers through Caddy on the only public path.
+            body="$(curl -fsS --max-time 15 "https://$SITE/healthz")" || { echo "healthz: no answer"; return 1; }
+            [[ "$body" == *'"ok"'* ]] || { echo "healthz: unexpected answer: $body"; return 1; }
+            # 2. Everything else still needs the login.
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SITE/")" || true
+            [ "$code" = "401" ] || { echo "GET / without login: $code (expected 401)"; return 1; }
+            # 3. The certificate has at least 14 days left. s_client's output is read in full first, so
+            #    x509 closing the pipe early cannot kill it with SIGPIPE under pipefail.
+            cert="$(timeout 15 openssl s_client -connect "$SITE:443" -servername "$SITE" </dev/null 2>/dev/null)" || true
+            end="$(openssl x509 -noout -enddate <<<"$cert" 2>/dev/null | cut -d= -f2)"
+            [ -n "$end" ] || { echo "certificate: could not read it"; return 1; }
+            days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+            [ "$days" -ge 14 ] || { echo "certificate expires in $days days ($end)"; return 1; }
+            echo "healthy: $body; login required (401); certificate valid $days more days"
+          }
+          # Three tries 30 s apart, so a deploy's few seconds of restart do not raise an alarm.
+          for i in 1 2 3; do
+            if check; then exit 0; fi
+            echo "try $i failed"; [ "$i" -lt 3 ] && sleep 30
+          done
+          exit 1

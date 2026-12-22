@@ -11,6 +11,7 @@ from pydantic import BaseModel, Field
 from starlette.types import Send
 
 from app.agent.loop import run_agent_turn
+from app.agent.usage_cap import daily_cap, limit_reached_message
 from app.dependencies import is_allowed_origin, run_service, workspace_service
 from app.registry import registry
 
@@ -97,8 +98,15 @@ class _ClosingStreamingResponse(StreamingResponse):
                     await aclose()
 
 
+async def _limit_reached_events() -> AsyncIterator[str]:
+    yield _sse({"type": "error", "error": limit_reached_message()})
+
+
 @router.post("/chat")
 async def agent_chat(req: ChatRequest) -> StreamingResponse:
+    if not daily_cap.try_acquire():
+        # Answered as a normal event stream so the chat shows the reason instead of an HTTP error.
+        return StreamingResponse(_limit_reached_events(), media_type="text/event-stream", headers=_SSE_HEADERS)
     return _ClosingStreamingResponse(
         _agent_events(req),
         media_type="text/event-stream",
