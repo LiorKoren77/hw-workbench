@@ -1,5 +1,6 @@
 // src/App.tsx
 import { useCallback, useState } from "react";
+import { TopBar } from "./components/layout/TopBar";
 import { WorkbenchLayout } from "./components/layout/WorkbenchLayout";
 import { ReadOnlyViewsPane } from "./components/views/ReadOnlyViewsPane";
 import { ToolsPane } from "./components/tools/ToolsPane";
@@ -23,15 +24,18 @@ export default function App() {
   }, []);
 
   return (
-    <WorkbenchLayout
-      topLeft={<ReadOnlyViewsPane refreshToken={workspaceVersion} />}
-      bottomLeft={<ToolsPane externalRun={externalRun} />}
-      right={
-        <AgentChatPane
-          onRunStarted={handleRunStarted}
-          onWorkspaceChanged={handleWorkspaceChanged}
-        />
-      }
-    />
+    <div className="app-shell">
+      <TopBar />
+      <WorkbenchLayout
+        topLeft={<ReadOnlyViewsPane refreshToken={workspaceVersion} />}
+        bottomLeft={<ToolsPane externalRun={externalRun} />}
+        right={
+          <AgentChatPane
+            onRunStarted={handleRunStarted}
+            onWorkspaceChanged={handleWorkspaceChanged}
+          />
+        }
+      />
+    </div>
   );
 }
