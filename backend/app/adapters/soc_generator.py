@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field, ValidationError
 
 from app.adapters.base import ToolAdapter
+from app.agent.policy import PolicyError, check_hdl_source
 from app.models import (
     Diagnostic,
     ProtocolSpec,
@@ -16,6 +17,7 @@ from app.models import (
 )
 from app.services.sandbox import SandboxError, resolve_in_workspace
 
+IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
 SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
 
@@ -34,6 +36,8 @@ class SocGeneratorParams(BaseModel):
     )
     top_module: str = Field(
         default="soc_top",
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+        max_length=64,
         description="Name of the generated top-level SystemVerilog module",
     )
 
@@ -95,10 +99,18 @@ class SocGeneratorAdapter(ToolAdapter):
             return
 
         sv_code = self._render_sv(spec, protocols, cfg.top_module)
+        # The spec is validated above; scanning the output too means a gap in that
+        # validation still cannot put $system, $c or DPI into the generated RTL.
+        rel_out = out_path.relative_to(root).as_posix()
+        try:
+            check_hdl_source(rel_out, sv_code)
+        except PolicyError as exc:
+            yield f"[soc-gen] ERROR: {exc}"
+            yield self._failed_result(run_id, str(exc))
+            return
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(sv_code, encoding="utf-8")
 
-        rel_out = out_path.relative_to(root).as_posix()
         yield f"[soc-gen] Generated {rel_out} ({len(sv_code.splitlines())} lines)."
 
         yield ToolRunResult(
@@ -129,6 +141,11 @@ class SocGeneratorAdapter(ToolAdapter):
             raw = json.loads(protocols_path.read_text(encoding="utf-8"))
             if not isinstance(raw, dict):
                 return None, "protocols.json must be a JSON object keyed by protocol name."
+            bad = [k for k in raw if not IDENT_RE.fullmatch(k)]
+            if bad:
+                return None, (
+                    f"Invalid protocols.json: protocol names must be plain identifiers: {bad[:3]}"
+                )
             return {k: ProtocolSpec.model_validate(v) for k, v in raw.items()}, None
         except (json.JSONDecodeError, ValidationError) as exc:
             return None, f"Invalid protocols.json: {exc}"

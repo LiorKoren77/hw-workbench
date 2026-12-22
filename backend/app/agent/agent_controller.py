@@ -22,6 +22,13 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 MAX_MESSAGES = 200
 MAX_MESSAGE_CHARS = 100_000
+# Request size, for cost: the daily cap counts requests, so without these one request could
+# carry megabytes and cost dollars (red team 2026-12). Characters are not tokens: plain text
+# is ~4 characters a token, adversarial text can be ~1, so the limits are set for the worst case.
+# The newest message (what the user just typed) may be at most this long:
+MAX_PROMPT_CHARS = 20_000
+# Older messages are sent only while the newest ones fit in this many characters in total:
+MAX_HISTORY_CHARS = 40_000
 
 # How long closing a disconnected chat may wait for its running tool to stop.
 _CLOSE_TIMEOUT_S = 10.0
@@ -58,10 +65,28 @@ def _sse(event: dict[str, Any]) -> str:
     return f"data: {json.dumps(event)}\n\n"
 
 
+def fit_history(messages: list[ChatMessage], budget: int = MAX_HISTORY_CHARS) -> list[ChatMessage]:
+    """The newest messages whose text fits in budget, starting with a user message.
+
+    The newest message is always kept; agent_chat refuses one over MAX_PROMPT_CHARS.
+    """
+    kept: list[ChatMessage] = []
+    total = 0
+    for message in reversed(messages):
+        total += len(message.content)
+        if kept and total > budget:
+            break
+        kept.append(message)
+    kept.reverse()
+    while len(kept) > 1 and kept[0].role != "user":
+        kept.pop(0)
+    return kept
+
+
 async def _agent_events(req: ChatRequest) -> AsyncIterator[str]:
     """Run one agent turn and encode each event as a server-sent event line."""
     turn = run_agent_turn(
-        [m.model_dump() for m in req.messages],
+        [m.model_dump() for m in fit_history(req.messages)],
         registry=registry,
         run_service=run_service,
         workspace_service=workspace_service,
@@ -102,8 +127,23 @@ async def _limit_reached_events() -> AsyncIterator[str]:
     yield _sse({"type": "error", "error": limit_reached_message()})
 
 
+async def _error_events(message: str) -> AsyncIterator[str]:
+    yield _sse({"type": "error", "error": message})
+
+
 @router.post("/chat")
 async def agent_chat(req: ChatRequest) -> StreamingResponse:
+    newest = len(req.messages[-1].content)
+    if newest > MAX_PROMPT_CHARS:
+        # Checked before the daily cap, so a refused message does not use up a request.
+        return StreamingResponse(
+            _error_events(
+                f"Your message is {newest:,} characters long; the limit is {MAX_PROMPT_CHARS:,}. "
+                "Put long text in a workspace file and ask the agent to read it."
+            ),
+            media_type="text/event-stream",
+            headers=_SSE_HEADERS,
+        )
     if not daily_cap.try_acquire():
         # Answered as a normal event stream so the chat shows the reason instead of an HTTP error.
         return StreamingResponse(_limit_reached_events(), media_type="text/event-stream", headers=_SSE_HEADERS)

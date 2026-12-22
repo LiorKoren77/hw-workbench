@@ -59,7 +59,7 @@ async def _read_tree_pids(proc: asyncio.subprocess.Process) -> list[int]:
 def _unshare_available() -> bool:
     if not shutil.which("unshare"):
         return False
-    return subprocess.run(["unshare", "--net", "--map-root-user", "true"], check=False, capture_output=True).returncode == 0
+    return subprocess.run(["unshare", *sandbox.UNSHARE_ARGS, "true"], check=False, capture_output=True).returncode == 0
 
 
 # ---------------- environment ----------------
@@ -142,29 +142,104 @@ def test_cancelled_scope_kills_process_tree(ignore_term, monkeypatch):
     assert elapsed < 3.0
 
 
-@pytest.mark.skipif(not _unshare_available(), reason="`unshare --net --map-root-user` not usable here")
+def _host_pids_running(marker: str) -> list[int]:
+    """Host PIDs of processes whose command line contains marker (PIDs printed inside a
+    PID namespace are namespace-local, so the test looks from the host side)."""
+    found = []
+    for proc_dir in Path("/proc").iterdir():
+        if not proc_dir.name.isdigit():
+            continue
+        try:
+            cmdline = (proc_dir / "cmdline").read_bytes().replace(b"\0", b" ").decode()
+        except OSError:
+            continue
+        if marker in cmdline and "sh -c" not in cmdline:
+            found.append(int(proc_dir.name))
+    return found
+
+
+def _wait_gone(marker: str, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _host_pids_running(marker):
+            return True
+        time.sleep(0.05)
+    return not _host_pids_running(marker)
+
+
+@pytest.mark.skipif(not _unshare_available(), reason="`unshare` with user/net/pid namespaces not usable here")
 def test_cancel_kills_tree_inside_unshare():
-    pids: list[int] = []
+    marker = "31.4159"  # a sleep argument nothing else uses
 
     async def worker() -> None:
         async with sandbox.process_scope():
             proc = await sandbox.spawn_contained(
-                sandbox.without_network(_tree_cmd()), stdout=asyncio.subprocess.PIPE
+                sandbox.without_network(
+                    ["sh", "-c", f"sleep {marker} & setsid sleep {marker} & echo ready; wait"]
+                ),
+                stdout=asyncio.subprocess.PIPE,
             )
-            pids.extend(await _read_tree_pids(proc))
+            assert proc.stdout is not None
+            assert (await proc.stdout.readline()).strip() == b"ready"
             await proc.wait()
 
     async def main() -> None:
         task = asyncio.create_task(worker())
-        while len(pids) < 3:
+        deadline = time.monotonic() + 5
+        while len(_host_pids_running(marker)) < 2 and time.monotonic() < deadline:
             await asyncio.sleep(0.02)
+        assert len(_host_pids_running(marker)) == 2
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(main())
-    # The background sleeps were started inside the user namespace; they must die too.
-    assert _wait_dead(pids, timeout=3.0), f"still alive: {[p for p in pids if _alive(p)]}"
+    # Both sleeps, including the one that left the process group with setsid, must die.
+    assert _wait_gone(marker, timeout=3.0), f"still alive: {_host_pids_running(marker)}"
+
+
+@pytest.mark.skipif(not _unshare_available(), reason="`unshare` with user/net/pid namespaces not usable here")
+def test_detached_process_dies_when_tool_exits():
+    """A process started with setsid used to outlive a finished simulation (red team A4)."""
+    marker = "27.1828"
+
+    async def main() -> int:
+        proc = await sandbox.spawn_contained(
+            sandbox.without_network(["sh", "-c", f"setsid sleep {marker} & sleep 0.3"]),
+        )
+        return await proc.wait()
+
+    assert asyncio.run(main()) == 0
+    assert _wait_gone(marker, timeout=3.0), f"still alive: {_host_pids_running(marker)}"
+
+
+@pytest.mark.skipif(not _unshare_available(), reason="`unshare` with user/net/pid namespaces not usable here")
+def test_tool_cannot_signal_processes_outside():
+    async def main() -> bytes:
+        proc = await sandbox.spawn_contained(
+            sandbox.without_network(["sh", "-c", f"kill -0 {os.getpid()} && echo REACHED || echo blocked"]),
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        )
+        out, _ = await proc.communicate()
+        return out
+
+    assert asyncio.run(main()).strip() == b"blocked"
+
+
+@pytest.mark.skipif(not shutil.which("prlimit"), reason="prlimit not installed")
+def test_tool_file_size_is_capped(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox, "MAX_FILE_BYTES", 4096)
+    target = tmp_path / "big.bin"
+
+    async def main() -> None:
+        proc = await sandbox.spawn_contained(
+            sandbox._with_limits(["sh", "-c", f"head -c 100000 /dev/zero > {target}"]),
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+
+    asyncio.run(main())
+    assert target.stat().st_size <= 4096
 
 
 # ---------------- run service + agent tool timeout ----------------

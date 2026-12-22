@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.services.hdl_guard import check_design
 from app.services.sandbox import (
     SandboxError,
     resolve_in_workspace,
@@ -66,6 +67,23 @@ class VerilatorSimAdapter(ToolAdapter):
         if cfg.testcase and not cfg.testcase.isidentifier():
             msg = f"Invalid testcase name: {cfg.testcase!r} (must be a Python identifier)"
             yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+
+        # The testbench Makefile compiles $(CURDIR)/../rtl/*.sv: check those files, as
+        # Verilator parses them, before anything is compiled or run.
+        sources = sorted((tb_dir.parent / "rtl").glob("*.sv"))
+        yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
+        try:
+            problems = await check_design(Path(workspace_dir), tb_dir, sources)
+        except SandboxError as exc:
+            problems = [str(exc)]
+        except FileNotFoundError as exc:
+            problems = [f"Executable not found: {exc}"]
+        if problems:
+            msg = "Refused to run the design: " + "; ".join(problems[:8])
+            for problem in problems[:8]:
+                yield f"[verilator] REFUSED: {problem}"
             yield self._failed_result(run_id, msg)
             return
 
