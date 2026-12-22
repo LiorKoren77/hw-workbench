@@ -25,9 +25,11 @@ export interface AgentChatPaneProps {
   onRunStarted?: (runId: string, toolId: string) => void;
   /** Optional hook: re-fetch workspace file tree & open editor file after inline .sv/.py edits */
   onWorkspaceChanged?: () => void;
+  /** Text to place in the input box (e.g. an example picked in the Help splash). */
+  draft?: { text: string; nonce: number } | null;
 }
 
-export function AgentChatPane({ onRunStarted, onWorkspaceChanged }: AgentChatPaneProps = {}) {
+export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: AgentChatPaneProps = {}) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<ChatItem[]>([
@@ -40,6 +42,13 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged }: AgentChatPan
 
   const abortRef = useRef<AbortController | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (!draft) return;
+    setInput(draft.text);
+    inputRef.current?.focus();
+  }, [draft]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -242,6 +251,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged }: AgentChatPan
 
       <div className="chat-input-row">
         <input
+          ref={inputRef}
           value={input}
           disabled={loading}
           onChange={(e) => setInput(e.target.value)}
