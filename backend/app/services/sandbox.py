@@ -2,7 +2,10 @@
 
 - ``resolve_in_workspace`` keeps every path a tool touches inside workspace/.
 - ``without_network`` runs a subprocess in its own empty network namespace, so a
-  simulation (cocotb Python, Verilator ``$system``) cannot upload or download data.
+  simulation (cocotb Python, Verilator ``$system``) cannot upload or download data, and
+  in its own PID namespace, so it cannot signal the server, and nothing it starts
+  outlives it (even a process that left the group with setsid). Each file it writes is
+  capped at MAX_FILE_BYTES.
 - ``tool_env`` is the minimal environment a tool gets: no API keys or other secrets.
 - ``spawn_contained`` starts a tool in its own process group; inside a
   ``process_scope`` every such group is killed when the scope exits or is cancelled.
@@ -38,13 +41,27 @@ def resolve_in_workspace(root: Path, rel_path: str) -> Path:
     return target
 
 
+# --fork makes the tool PID 1 of the new namespace; when it exits (or --kill-child: when
+# unshare is killed) the kernel kills every process left in the namespace.
+UNSHARE_ARGS = ("--net", "--pid", "--fork", "--kill-child", "--map-root-user")
+# Largest file a tool may write (waveforms included); stops one run filling the disk with a
+# single file. prlimit is skipped where it is not installed.
+MAX_FILE_BYTES = 1024**3
+
+
+def _with_limits(cmd: list[str]) -> list[str]:
+    if shutil.which("prlimit"):
+        return ["prlimit", f"--fsize={MAX_FILE_BYTES}", "--core=0", "--", *cmd]
+    return cmd
+
+
 @functools.cache
 def _unshare_works() -> bool:
     unshare = shutil.which("unshare")
     if not unshare:
         return False
     probe = subprocess.run(
-        [unshare, "--net", "--map-root-user", "true"],
+        [unshare, *UNSHARE_ARGS, "true"],
         capture_output=True,
         check=False,
         timeout=10,
@@ -53,13 +70,14 @@ def _unshare_works() -> bool:
 
 
 def without_network(cmd: list[str]) -> list[str]:
-    """Wrap cmd so it runs with no network access (loopback only, and it is down)."""
+    """Wrap cmd so it runs with no network access (loopback only, and it is down), in its
+    own PID namespace, with a per-file size limit."""
     if _unshare_works():
-        return ["unshare", "--net", "--map-root-user", "--", *cmd]
+        return ["unshare", *UNSHARE_ARGS, "--", *_with_limits(cmd)]
     if os.getenv(ALLOW_NETWORK_ENV) == "1":
-        return cmd
+        return _with_limits(cmd)
     raise SandboxError(
-        "Cannot isolate the tool from the network: `unshare --net --map-root-user` is not "
+        f"Cannot isolate the tool from the network: `unshare {' '.join(UNSHARE_ARGS)}` is not "
         f"available. Enable unprivileged user namespaces, or set {ALLOW_NETWORK_ENV}=1 to run "
         "tools with network access."
     )
@@ -113,8 +131,8 @@ _scope: contextvars.ContextVar[set[asyncio.subprocess.Process] | None] = context
 async def spawn_contained(cmd: list[str], **kwargs) -> asyncio.subprocess.Process:
     """create_subprocess_exec in a new session with tool_env(), registered with the current scope.
 
-    The child is a process-group leader (``unshare`` execs the tool, so it keeps the pid),
-    and make, verilator, the sim binary and cocotb's Python all inherit that group.
+    The child (``unshare``) is a process-group leader, and the tool it forks (make,
+    verilator, the sim binary, cocotb's Python) inherits that group.
     """
     kwargs.setdefault("env", tool_env())
     proc = await asyncio.create_subprocess_exec(*cmd, start_new_session=True, **kwargs)

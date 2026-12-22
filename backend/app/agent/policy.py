@@ -62,7 +62,7 @@ def check_readable(rel_path: str) -> None:
 
 # Top-level modules a cocotb testbench may import.
 _ALLOWED_IMPORTS = frozenset({
-    "cocotb", "cocotb_bus", "cocotb_coverage",
+    "cocotb", "cocotb_bus",
     "abc", "bisect", "collections", "copy", "dataclasses", "decimal", "enum", "fractions",
     "functools", "heapq", "itertools", "logging", "math", "numbers", "operator", "random",
     "re", "statistics", "string", "struct", "textwrap", "typing",
@@ -268,6 +268,8 @@ def check_python_source(rel_path: str, source: str) -> None:
 # Verilator compiles the design to C++ and runs it natively, so anything that reaches
 # C++, the shell or host files is refused. Comments are removed first (so
 # `import /* x */ "DPI-C"` is seen as `import "DPI-C"`); string literals are kept.
+# This scan is the fast first check on every write; before a simulation,
+# app.services.hdl_guard also checks the design as Verilator itself parsed it.
 # Preprocessor tricks that could assemble a forbidden token out of harmless pieces
 # (token pasting ``, stringification `", a macro or line break right after `import`)
 # are refused outright rather than expanded: being conservative here costs little,
@@ -295,25 +297,72 @@ _HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"\$(?:readmem[bh]|writemem[bh]|dumpfile)\s*\((?!\s*" + _SAFE_PATH + ")"),
      "$readmem/$writemem/$dumpfile need a relative \"path\" literal inside the workspace", True),
 ]
-_HDL_COMMENT_OR_STRING = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|//[^\n]*|/\*.*?(?:\*/|\Z)", re.DOTALL)
+# Lexing must agree with Verilator about where comments, strings and identifiers start and
+# end: if it does not, code can hide from the rules inside what the scan takes for a comment
+# or a string. Two constructs are read differently by different tools, so they are refused
+# rather than interpreted: escaped identifiers (\\name, which may contain // " or /*) and a
+# // comment that ends in a backslash (is the next line a comment or code?).
+_ESCAPED_IDENTIFIER = "escaped identifiers (\\name): write plain identifiers"
+_COMMENT_CONTINUATION = "a // comment that ends in '\\' (the next line would be hidden from this check)"
 
 
-def _strip_hdl_comments(source: str, *, blank_strings: bool) -> str:
-    """Drop // and /* */ comments (keeping line breaks) and line continuations; string
-    literals are kept, or reduced to "" with blank_strings."""
-    def repl(match: re.Match[str]) -> str:
-        text = match.group(0)
-        if text.startswith('"'):
-            return '""' if blank_strings else text
-        return "\n" * text.count("\n")
-    return _HDL_COMMENT_OR_STRING.sub(repl, re.sub(r"\\\r?\n", " ", source))
+def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
+    """Remove comments in one left-to-right pass, the way the Verilog lexer does.
+
+    Returns (code with string literals kept, code with string literals reduced to "",
+    problems). Line breaks are kept so ^-anchored rules still see line starts; a
+    backslash-newline outside comments and strings (a `define continuation) becomes a space.
+    """
+    keep: list[str] = []
+    blank: list[str] = []
+    problems: list[str] = []
+    i, n = 0, len(source)
+    while i < n:
+        c = source[i]
+        if c == '"':
+            j = i + 1
+            while j < n and source[j] != '"' and source[j] != "\n":
+                j += 2 if source[j] == "\\" else 1
+            j = min(j, n)
+            end = j + 1 if j < n and source[j] == '"' else j
+            literal = source[i:end]
+            keep.append(literal)
+            blank.append('""' + "\n" * literal.count("\n"))
+            i = end
+        elif source.startswith("//", i):
+            j = source.find("\n", i)
+            j = n if j < 0 else j
+            if source[i:j].rstrip("\r").endswith("\\"):
+                problems.append(_COMMENT_CONTINUATION)
+            i = j
+        elif source.startswith("/*", i):
+            j = source.find("*/", i + 2)
+            j = n if j < 0 else j + 2
+            breaks = "\n" * source.count("\n", i, j)
+            keep.append(breaks)
+            blank.append(breaks)
+            i = j
+        elif c == "\\":
+            if source.startswith("\n", i + 1) or source.startswith("\r\n", i + 1):
+                keep.append(" ")
+                blank.append(" ")
+                i += 2 if source[i + 1] == "\n" else 3
+            else:
+                problems.append(_ESCAPED_IDENTIFIER)
+                keep.append(c)
+                blank.append(c)
+                i += 1
+        else:
+            keep.append(c)
+            blank.append(c)
+            i += 1
+    return "".join(keep), "".join(blank), list(dict.fromkeys(problems))
 
 
 def check_hdl_source(rel_path: str, source: str) -> None:
-    views = {
-        keep: _strip_hdl_comments(source, blank_strings=not keep) for keep in (True, False)
-    }
-    problems = [why for pattern, why, keep in _HDL_RULES if pattern.search(views[keep])]
+    kept, blanked, problems = _lex_hdl(source)
+    views = {True: kept, False: blanked}
+    problems += [why for pattern, why, keep in _HDL_RULES if pattern.search(views[keep])]
     if problems:
         raise PolicyError(f"{rel_path}: refused for safety ({'; '.join(problems)}).")
 

@@ -1,7 +1,7 @@
 from enum import Enum
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, StringConstraints
 
 
 class ToolCapability(str, Enum):
@@ -33,12 +33,23 @@ class FileNode(BaseModel):
     kind: Literal["file", "dir"]
     children: list["FileNode"] = []
 
+# The SoC generator copies these names into SystemVerilog, so each one must be a plain
+# identifier: anything else could inject code (a name like `clk; initial $system(...)`).
+Ident = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", max_length=64)]
+# Free text that ends up in a // comment: one line, no backslash.
+CommentText = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_ .,:()+\-]*$", max_length=100)]
+# A parameter value given as a string: a number or identifier such as 8, 32'h1000, WIDTH.
+ParamText = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_']+$", max_length=64)]
+AddressText = Annotated[str, StringConstraints(pattern=r"^[0-9A-Fa-fxX_]+$", max_length=40)]
+SizeText = Annotated[str, StringConstraints(pattern=r"^\s*\d+\s*[A-Za-z]{0,2}\s*$", max_length=20)]
+
+
 class ClockDomain(BaseModel):
-    name: str
+    name: Ident
     freq_mhz: float
 
 class SignalDef(BaseModel):
-    name: str
+    name: Ident
     width: int = 1
     dir: Literal["m2s", "s2m"]
 
@@ -47,35 +58,35 @@ class ProtocolSpec(BaseModel):
     signals: list[SignalDef] = []
 
 class BusInterface(BaseModel):
-    name: str
-    protocol: str = "axi4_lite"
+    name: Ident
+    protocol: Ident = "axi4_lite"
     role: Literal["master", "slave"]
-    prefix: str
+    prefix: Ident
 
 class BusConnection(BaseModel):
-    name: str
-    protocol: str = "axi4_lite"
-    from_block: str
-    from_if: str
-    to_block: str
-    to_if: str
+    name: Ident
+    protocol: Ident = "axi4_lite"
+    from_block: Ident
+    from_if: Ident
+    to_block: Ident
+    to_if: Ident
 
 class SoCBlock(BaseModel):
-    id: str
-    type: str
-    module: str | None = None
-    clock: str
-    clock_port: str = "clk"
-    reset_port: str = "rst_n"
+    id: Ident
+    type: Ident
+    module: Ident | None = None
+    clock: Ident
+    clock_port: Ident = "clk"
+    reset_port: Ident = "rst_n"
     role: Literal["master", "slave", "bridge"]
-    bus: str
-    base_addr: str | None = None
-    size: str | None = None
-    parameters: dict[str, int | str] = {}
+    bus: Ident
+    base_addr: AddressText | None = None
+    size: SizeText | None = None
+    parameters: dict[Ident, int | ParamText] = {}
     interfaces: list[BusInterface] = []
 
 class SoCSpec(BaseModel):
-    name: str
+    name: CommentText
     clocks: list[ClockDomain] = []
     blocks: list[SoCBlock] = []
     connections: list[BusConnection] = []

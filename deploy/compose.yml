@@ -4,6 +4,9 @@ services:
     build: ..
     restart: unless-stopped
     mem_limit: 1500m
+    # Caps processes and threads in the container: a fork bomb in a simulation cannot take
+    # the VM down.
+    pids_limit: 512
     security_opt:
       - seccomp=./seccomp-hw-workbench.json
     env_file:

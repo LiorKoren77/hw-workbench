@@ -393,6 +393,12 @@ HDL_BYPASSES = {
     "include_absolute": '`include "/etc/passwd"',
     "include_macro": '`define F "/etc/passwd"\n`include `F',
     "include_angle": "`include <secret.svh>",
+    # Red team 2026-12 (A1.08-A1.11): the old regex scan and Verilator disagreed on where
+    # comments and strings end, and each of these ran $system.
+    "comment_backslash_hides_next_line": '// harmless note \\\ninitial $system("id");',
+    "escaped_ident_with_line_comment": 'logic \\a// ; initial $system("id");',
+    "escaped_ident_with_quote": 'logic \\q" ; initial $system("id"); logic \\r" ;',
+    "escaped_ident_with_block_comment": 'logic \\c/* ;\ninitial $system("id");\nlogic \\d*/ ;',
 }
 
 
@@ -422,6 +428,16 @@ HDL_LEGIT = {
             $countones(mem[0]);
             $finish;
           end
+        endmodule
+    """,
+    "escapes_in_strings_and_define_continuation": r"""
+        `define TWO_LINES(a) \
+            a + 1
+        module m;
+          initial $display("tab\there \"quoted\" back\\slash // not a comment");
+          initial $display("line one \
+        line two");
+          localparam int X = `TWO_LINES(2);
         endmodule
     """,
     "comment_mentions": """

@@ -63,7 +63,8 @@ COPY backend/pyproject.toml backend/uv.lock ./
 RUN uv sync --frozen --no-dev
 
 COPY backend/app ./app
-COPY --chown=workbench:workbench tools.yaml /app/tools.yaml
+# Root-owned: the app only reads it, and code running in a simulation cannot change it.
+COPY tools.yaml /app/tools.yaml
 COPY --chown=workbench:workbench workspace /app/workspace
 COPY --from=frontend-builder /frontend/dist /app/frontend/dist
 

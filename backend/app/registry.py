@@ -1,5 +1,6 @@
 import importlib
 import inspect
+import logging
 import pkgutil
 from pathlib import Path
 
@@ -7,6 +8,8 @@ import yaml
 
 import app.adapters as adapters_pkg
 from app.adapters.base import ToolAdapter
+
+logger = logging.getLogger(__name__)
 
 # <repo>/tools.yaml, independent of the process working directory.
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "tools.yaml"
@@ -26,10 +29,15 @@ class ToolRegistry:
         """Discover adapters and persist newly found tools to tools.yaml."""
         config, updated = self._load()
         if updated or not self._config_path.is_file():
-            self._config_path.write_text(
-                yaml.safe_dump({"tools": config}, sort_keys=False),
-                encoding="utf-8",
-            )
+            try:
+                self._config_path.write_text(
+                    yaml.safe_dump({"tools": config}, sort_keys=False),
+                    encoding="utf-8",
+                )
+            except OSError as exc:
+                # The deployed image keeps tools.yaml read-only (root-owned) so a tool run
+                # cannot change which tools exist; the in-memory config still applies.
+                logger.warning("Could not update %s: %s", self._config_path, exc)
 
     def _load(self) -> tuple[dict[str, bool], bool]:
         # 1. Auto-discover all concrete ToolAdapter subclasses in app/adapters/
