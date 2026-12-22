@@ -442,7 +442,7 @@
 <!-- ============================ 6. DEPLOYMENT ============================ -->
 <section id="deployment">
   <h2><span class="num" style="background:var(--teal)">6</span>Deployment</h2>
-  <p class="lead">The demo runs on Azure as one Docker image behind a reverse proxy, and every merge to <code>main</code> deploys itself. It lives at <code>hw-workbench-demo.swedencentral.cloudapp.azure.com</code>; a login is required, so ask for access.</p>
+  <p class="lead">The demo runs on Azure as one Docker image behind a reverse proxy, and every merge to <code>main</code> deploys itself. It lives at <code>hw-workbench-demo.swedencentral.cloudapp.azure.com</code> and requires a login: to try it, <a href="https://www.linkedin.com/in/liorkoren77/" target="_blank" rel="noopener noreferrer">message me on LinkedIn</a> for access.</p>
   <div class="grid g4">
     <div class="card accent-blue"><h4>☁️ Hosting</h4><p>An Azure VM (2 vCPUs, 4 GiB, Ubuntu 24.04) in Sweden Central runs one image: the React frontend, the FastAPI backend and agent loop, Verilator 5.036 and cocotb.</p></div>
     <div class="card accent-violet"><h4>🤖 Model</h4><p>gpt-4.1-mini on Microsoft Foundry, in the same Azure subscription: no separate OpenAI account, and the key exists only on the VM.</p></div>
