@@ -19,6 +19,15 @@ const CAPABILITIES: Capability[] = [
     ],
   },
   {
+    title: "Write or change RTL",
+    tool: "write_file · edit_file",
+    text: "Writes new SystemVerilog modules or edits existing ones, then lints them. Constructs that could run code on the server ($system, DPI, file I/O) are refused.",
+    prompts: [
+      "Write a 4-bit up/down counter with synchronous reset in rtl/counter.sv, then lint it.",
+      "Add a parity output to ram_stub that is the XOR of the last written data word, then lint it.",
+    ],
+  },
+  {
     title: "Lint the RTL",
     tool: "verilator_lint",
     text: "Runs Verilator lint over the RTL and explains or fixes the warnings it reports.",
