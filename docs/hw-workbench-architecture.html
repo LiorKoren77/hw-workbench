@@ -108,6 +108,7 @@
   <a href="#agent">3 · The AI agent</a>
   <a href="#llm-verilog">4 · LLMs &amp; Verilog</a>
   <a href="#security">5 · Security review</a>
+  <a href="#deployment">6 · Deployment</a>
   <a href="#appA">A · Value for HW teams</a>
   <a href="#appB">B · Scaling up</a>
   <a href="#appC">C · Design tools</a>
@@ -433,9 +434,22 @@
     <tr><td>S11</td><td><span class="pill p-low">Low</span></td><td>Content policy is a denylist/allowlist scan: a determined attacker could still find a Python escape and read or write files the user can access (no network).</td><td><span class="pill p-open">Open</span></td><td>Next step: run simulations under bubblewrap with a read-only filesystem except <code>workspace/</code>.</td></tr>
     <tr><td>S12</td><td><span class="pill p-low">Low</span></td><td><code>/api/runs</code> and workspace endpoints lack the origin guard.</td><td><span class="pill p-open">Open</span></td><td>Tools are confined and offline now; apply the guard app-wide.</td></tr>
     <tr><td>S13</td><td><span class="pill p-low">Low</span></td><td>When the agent's 300 s wait times out, the simulation process keeps running.</td><td><span class="pill p-open">Open</span></td><td>Kill the process group on timeout.</td></tr>
-    <tr><td>S14</td><td><span class="pill p-low">Low</span></td><td>No authentication. The server binds to 127.0.0.1 (single-user).</td><td><span class="pill p-accept">Accepted</span></td><td>Needed before any shared or remote deployment.</td></tr>
+    <tr><td>S14</td><td><span class="pill p-low">Low</span></td><td>No authentication in the app itself. Locally the server binds to 127.0.0.1 (single-user).</td><td><span class="pill p-mitig">Mitigated</span></td><td>The public demo runs behind HTTPS and a login at the reverse proxy (see <a href="#deployment">Deployment</a>). Per-user accounts are still needed for a shared team server.</td></tr>
     <tr><td>S15</td><td><span class="pill p-low">Low</span></td><td>Everything the agent reads (RTL, logs) is sent to the LLM vendor.</td><td><span class="pill p-accept">Inherent</span></td><td>For proprietary IP: enterprise zero-retention terms, a cloud tenant (Bedrock / Vertex), or a self-hosted model.</td></tr>
   </table>
+</section>
+
+<!-- ============================ 6. DEPLOYMENT ============================ -->
+<section id="deployment">
+  <h2><span class="num" style="background:var(--teal)">6</span>Deployment</h2>
+  <p class="lead">The demo runs on Azure as one Docker image behind a reverse proxy, and every merge to <code>main</code> deploys itself. It lives at <code>hw-workbench-demo.swedencentral.cloudapp.azure.com</code>; a login is required, so ask for access.</p>
+  <div class="grid g4">
+    <div class="card accent-blue"><h4>☁️ Hosting</h4><p>An Azure VM (2 vCPUs, 4 GiB, Ubuntu 24.04) in Sweden Central runs one image: the React frontend, the FastAPI backend and agent loop, Verilator 5.036 and cocotb.</p></div>
+    <div class="card accent-violet"><h4>🤖 Model</h4><p>gpt-4.1-mini on Microsoft Foundry, in the same Azure subscription: no separate OpenAI account, and the key exists only on the VM.</p></div>
+    <div class="card accent-rose"><h4>🛡 Access and safety</h4><p>Caddy serves HTTPS (Let's Encrypt) and asks for a login on every path except a health check. Only ports 80 and 443 are open. The simulation sandbox works in the container through a seccomp profile that adds only <code>unshare</code>. A daily cap (30 agent requests, 15 model calls each) protects the budget.</p></div>
+    <div class="card accent-teal"><h4>🔁 CI/CD and operations</h4><p>GitHub Actions builds the image and pushes it to ghcr.io. It then logs in to Azure with OIDC, so no password is stored, and deploys with <code>az vm run-command</code>, so no SSH is needed. The deploy checks the proxy config first and finishes only when the site answers. An uptime check runs every 15 minutes, and a budget alert emails at $5 and $10.</p></div>
+  </div>
+  <p class="caption">Details and the step-by-step runbook are in the repository: <code>docs/deploy/azure.md</code> and <code>docs/deploy/azure-runbook.md</code>.</p>
 </section>
 
 <!-- ============================ APPENDICES ============================ -->

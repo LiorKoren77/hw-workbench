@@ -3,7 +3,18 @@ body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; 
 
 /* Fixed-height tracks everywhere: the window height is the only thing that sets pane sizes.
    minmax(0, ...) stops content (folder tree, streaming logs) from resizing any pane. */
-.workbench-grid { display: grid; grid-template-columns: 2fr 1fr; grid-template-rows: minmax(0, 1fr); height: 100vh; }
+.app-shell { display: flex; flex-direction: column; height: 100vh; }
+.top-bar {
+  display: flex; justify-content: space-between; align-items: center; flex: none;
+  height: 36px; padding: 0 12px; background: #1c2128; border-bottom: 1px solid #2d333b;
+}
+.top-bar-title { font-weight: 600; font-size: 14px; letter-spacing: 0.02em; }
+.top-bar-link {
+  color: #e6edf3; text-decoration: none; font-size: 13px;
+  padding: 3px 10px; border: 1px solid #2d333b; border-radius: 4px;
+}
+.top-bar-link:hover, .top-bar-link:focus-visible { border-color: #58a6ff; color: #58a6ff; outline: none; }
+.workbench-grid { display: grid; grid-template-columns: 2fr 1fr; grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
 .left-column { display: grid; min-height: 0; border-right: 1px solid #2d333b; }
 .left-top { overflow: hidden; min-height: 0; }
 .splitter { background: #2d333b; cursor: row-resize; touch-action: none; outline: none; }
