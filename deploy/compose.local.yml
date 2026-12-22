@@ -2,3 +2,7 @@ services:
   app:
     ports:
       - "127.0.0.1:8000:8000"
+    # No demo spend guards when testing locally.
+    environment:
+      AGENT_DAILY_LIMIT: "0"
+      AGENT_MAX_STEPS: "40"

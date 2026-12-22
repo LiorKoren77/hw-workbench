@@ -54,8 +54,15 @@ merge to `main`, then its `deploy` job logs in to Azure with OIDC (no stored pas
 the merged commit, pulls the image, restarts the stack and checks `/api/health`. No inbound port
 is opened for it.
 
-The script recreates Caddy when the `Caddyfile` changed, and the app when the seccomp profile changed,
-because a running container keeps seeing the old copy of a replaced mounted file.
+The script:
+
+- checks the new `Caddyfile` with `caddy validate` before using it, so a broken config is refused with
+  nothing changed on the VM;
+- recreates Caddy when the `Caddyfile` changed, and the app when the seccomp profile changed, because a
+  running container keeps the old copy of a replaced mounted file. It compares each file with the
+  version last applied, recorded in `.applied-*.sha256` after success, so a retried deploy still
+  applies it;
+- prints `DEPLOY-OK` only after `/healthz` answers through Caddy on the VM (TLS, Caddy and the app).
 
 ## Spend guards and uptime
 

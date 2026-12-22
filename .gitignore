@@ -27,3 +27,4 @@ workspace/tb/.coverage
 
 # Third-party reference code (fpga4student), not ours to redistribute
 workspace/libraries/
+deploy/.applied-*

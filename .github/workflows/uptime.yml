@@ -19,26 +19,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: App answers through Caddy (/healthz)
+      - name: Health, login and certificate
         run: |
-          # Three tries, so a deploy's few seconds of restart do not raise an alarm.
+          check() {
+            # 1. The app answers through Caddy on the only public path.
+            body="$(curl -fsS --max-time 15 "https://$SITE/healthz")" || { echo "healthz: no answer"; return 1; }
+            [[ "$body" == *'"ok"'* ]] || { echo "healthz: unexpected answer: $body"; return 1; }
+            # 2. Everything else still needs the login.
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SITE/")" || true
+            [ "$code" = "401" ] || { echo "GET / without login: $code (expected 401)"; return 1; }
+            # 3. The certificate has at least 14 days left. s_client's output is read in full first, so
+            #    x509 closing the pipe early cannot kill it with SIGPIPE under pipefail.
+            cert="$(timeout 15 openssl s_client -connect "$SITE:443" -servername "$SITE" </dev/null 2>/dev/null)" || true
+            end="$(openssl x509 -noout -enddate <<<"$cert" 2>/dev/null | cut -d= -f2)"
+            [ -n "$end" ] || { echo "certificate: could not read it"; return 1; }
+            days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+            [ "$days" -ge 14 ] || { echo "certificate expires in $days days ($end)"; return 1; }
+            echo "healthy: $body; login required (401); certificate valid $days more days"
+          }
+          # Three tries 30 s apart, so a deploy's few seconds of restart do not raise an alarm.
           for i in 1 2 3; do
-            body="$(curl -fsS --max-time 15 "https://$SITE/healthz" || true)"
-            if [[ "$body" == *'"ok"'* ]]; then echo "healthy: $body"; exit 0; fi
-            echo "try $i failed: ${body:-no answer}"; sleep 30
+            if check; then exit 0; fi
+            echo "try $i failed"; [ "$i" -lt 3 ] && sleep 30
           done
           exit 1
-
-      - name: Login is still required
-        run: |
-          code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SITE/")"
-          echo "GET / without login: $code"
-          test "$code" = "401"
-
-      - name: Certificate valid for at least 14 more days
-        run: |
-          end="$(echo | openssl s_client -connect "$SITE:443" -servername "$SITE" 2>/dev/null \
-            | openssl x509 -noout -enddate | cut -d= -f2)"
-          days=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
-          echo "certificate expires $end ($days days)"
-          test "$days" -ge 14
