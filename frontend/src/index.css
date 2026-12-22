@@ -13,6 +13,8 @@ body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; 
   color: #e6edf3; text-decoration: none; font-size: 13px;
   padding: 3px 10px; border: 1px solid #2d333b; border-radius: 4px;
 }
+.top-bar-actions { display: flex; gap: 8px; }
+button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: pointer; }
 .top-bar-link:hover, .top-bar-link:focus-visible { border-color: #58a6ff; color: #58a6ff; outline: none; }
 .workbench-grid { display: grid; grid-template-columns: 2fr 1fr; grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
 .left-column { display: grid; min-height: 0; border-right: 1px solid #2d333b; }
@@ -74,3 +76,30 @@ body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; 
   background: #0d1117; color: #e6edf3; border: 1px solid #30363d;
   padding: 3px 8px; border-radius: 4px; font-family: monospace; font-size: 12px;
 }
+
+/* Help splash */
+.help-backdrop {
+  position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center;
+  background: rgba(1, 4, 9, 0.7); padding: 16px;
+}
+.help-dialog {
+  width: min(880px, 100%); max-height: 100%; overflow-y: auto;
+  background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 20px 24px;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+.help-header { display: flex; justify-content: space-between; align-items: center; }
+.help-header h2 { margin: 0; font-size: 18px; }
+.help-close { background: none; border: none; color: #8b949e; font-size: 16px; cursor: pointer; padding: 4px 8px; }
+.help-close:hover, .help-close:focus-visible { color: #e6edf3; outline: none; }
+.help-lead { color: #8b949e; font-size: 13px; margin: 6px 0 16px; }
+.help-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.help-card { background: #0d1117; border: 1px solid #2d333b; border-radius: 6px; padding: 12px; display: flex; flex-direction: column; gap: 6px; }
+.help-card h3 { margin: 0; font-size: 14px; }
+.help-card p { margin: 0; font-size: 12.5px; color: #adbac7; line-height: 1.45; }
+.help-tool { align-self: flex-start; font-size: 11px; color: #58a6ff; background: #1f2937; padding: 1px 6px; border-radius: 4px; }
+.help-prompt {
+  text-align: left; font: inherit; font-size: 12.5px; font-style: italic; color: #e6edf3; cursor: pointer;
+  background: #1c2128; border: 1px solid #30363d; border-radius: 4px; padding: 6px 8px;
+}
+.help-prompt:hover, .help-prompt:focus-visible { border-color: #58a6ff; outline: none; }
+.help-footer { color: #8b949e; font-size: 12px; margin: 16px 0 0; }
