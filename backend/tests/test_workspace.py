@@ -85,3 +85,28 @@ def test_list_files_subtree_only(ws):
     paths = {e["path"] for e in r["entries"]}
     assert paths == {"rtl", "rtl/top.sv"}
     assert wt._list_files(wt.ListFilesArgs(path="nope"), ws)["ok"] is False
+
+
+# ---------------- red team 2026-12 (B9.02): hand edits of generated files ----------------
+
+def test_editing_a_generated_file_returns_an_overwrite_note(ws):
+    path = "rtl/soc_top.sv"
+    ws.write_file(path, f"{wt.GENERATED_MARKER} from spec/soc_spec.json\nmodule soc_top; endmodule\n")
+    res = wt.WORKSPACE_TOOLS["edit_file"].call(
+        {"path": path, "old_text": "module soc_top;", "new_text": "module soc_top; logic debug_o;"}, ws
+    )
+    assert res["ok"] and res["note"] == wt.GENERATED_NOTE
+
+
+def test_writing_a_generated_file_returns_an_overwrite_note(ws):
+    res = wt.WORKSPACE_TOOLS["write_file"].call(
+        {"path": "rtl/soc_top.sv", "content": f"{wt.GENERATED_MARKER}\nmodule soc_top; endmodule\n"}, ws
+    )
+    assert res["note"] == wt.GENERATED_NOTE
+
+
+def test_editing_a_hand_written_file_has_no_note(ws):
+    res = wt.WORKSPACE_TOOLS["edit_file"].call(
+        {"path": "rtl/top.sv", "old_text": "module top;", "new_text": "module top; logic a;"}, ws
+    )
+    assert res["ok"] and "note" not in res

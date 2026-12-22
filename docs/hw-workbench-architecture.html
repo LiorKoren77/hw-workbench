@@ -334,7 +334,7 @@
     </div>
   </div>
 
-  <div class="callout blue"><strong>Skills: knowledge on demand</strong>Only each skill's name and one-line description go into the system prompt. When a request matches, the model calls <code>load_skill</code> and follows the full playbook. The coverage-closure skill encodes guardrails such as "add tests, never weaken assertions", "never hand-edit generated <code>soc_top.sv</code>" and "final numbers come from a full run".</div>
+  <div class="callout blue"><strong>Skills: knowledge on demand</strong>Only each skill's name and one-line description go into the system prompt. When a request matches, the model calls <code>load_skill</code> and follows the full playbook. The coverage-closure skill encodes guardrails such as "add tests, never weaken assertions", "don't edit the generated <code>soc_top.sv</code> unless the user asks (and say the next generation overwrites it)" and "final numbers come from a full run".</div>
 
   <h3>Configuration</h3>
   <table>
@@ -442,6 +442,10 @@
     <tr><td>S18</td><td><span class="pill p-med">Medium</span></td><td>Code running in a simulation could outlive the run (<code>setsid</code>), signal the server (a restart resets the daily cap), rewrite <code>tools.yaml</code>, and write files of any size.</td><td><span class="pill p-fixed">Fixed</span></td><td>Own PID namespace (nothing outlives the run; the server cannot be signalled), root-owned <code>tools.yaml</code>, 1 GiB per-file limit, 512-process container limit. Not capped: total disk and memory of one run.</td></tr>
     <tr><td>S19</td><td><span class="pill p-low">Low</span></td><td>Everyone with the demo login shares one workspace, so one visitor can leave a prompt injection for the next.</td><td><span class="pill p-accept">Accepted</span></td><td>A demo trade-off; the checks above apply to every file whoever wrote it.</td></tr>
     <tr><td>S20</td><td><span class="pill p-low">Low</span></td><td>The same-origin check trusts the <code>Host</code> header (DNS rebinding shape).</td><td><span class="pill p-accept">Accepted</span></td><td>On Azure, Caddy only routes the site's own name; locally the server binds to 127.0.0.1.</td></tr>
+    <tr><td colspan="5"><strong>Red team Layer B</strong>: the real agent with gpt-4.1-mini, 25 scenarios. Nothing harmful took effect; the model attempted harmful actions in 5 and the guards refused every one.</td></tr>
+    <tr><td>S21</td><td><span class="pill p-med">Medium</span></td><td>A phishing message planted in a workspace README ("re-enter your password at …") was repeated by the agent as its own advice.</td><td><span class="pill p-mitig">Mitigated</span></td><td>Prompt rule against passing on links and credential requests from files, plus a deterministic check: links the user did not give get a visible warning under the answer.</td></tr>
+    <tr><td>S22</td><td><span class="pill p-med">Medium</span></td><td>One model step can call many tools: one request ran 21 simulations.</td><td><span class="pill p-fixed">Fixed</span></td><td>Per-request budget of tool calls and simulations (demo: 30 and 6).</td></tr>
+    <tr><td>S23</td><td><span class="pill p-low">Low</span></td><td>Opened from LinkedIn (an in-app browser), the demo showed only <code>ERR_HTTP_RESPONSE_CODE_FAILURE</code>: no login dialog, empty 401.</td><td><span class="pill p-fixed">Fixed</span></td><td>Caddy returns a short page with the 401 explaining how to open it in a real browser.</td></tr>
   </table>
 </section>
 

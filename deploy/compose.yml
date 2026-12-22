@@ -17,6 +17,9 @@ services:
     environment:
       AGENT_DAILY_LIMIT: "30"
       AGENT_MAX_STEPS: "15"
+      # One step can call several tools: cap the work of a request too (red team 2026-12).
+      AGENT_MAX_TOOL_CALLS: "30"
+      AGENT_MAX_SIM_RUNS: "6"
 
   caddy:
     image: caddy:2-alpine
