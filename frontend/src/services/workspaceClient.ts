@@ -1,9 +1,31 @@
 import type { FileNode, SoCSpec } from "../types/workspace";
 import { API_BASE } from "./config";
 
+/** A non-2xx answer, with its status. */
+export class HttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+  }
+}
+
+// The API's own answers that a file or the spec cannot be shown: 400 unreadable, 403
+// refused, 404 / 410 gone, 422 invalid spec.
+const DEFINITIVE_STATUSES = new Set([400, 403, 404, 410, 422]);
+
+/** The server's answer that the thing cannot be shown, as opposed to a network error, a
+ * 5xx, or a transient 4xx from a proxy (401, 408, 429), after which the last good copy is
+ * kept. */
+export function isDefinitive(err: unknown): boolean {
+  return err instanceof HttpError && DEFINITIVE_STATUSES.has(err.status);
+}
+
 export async function fetchWorkspaceTree(): Promise<FileNode> {
   const res = await fetch(`${API_BASE}/api/workspace/tree`);
-  if (!res.ok) throw new Error(`Failed to load workspace tree: ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, `Failed to load workspace tree: ${res.status}`);
   return res.json();
 }
 
@@ -11,13 +33,13 @@ export async function fetchWorkspaceFile(path: string): Promise<string> {
   const res = await fetch(
     `${API_BASE}/api/workspace/file?path=${encodeURIComponent(path)}`
   );
-  if (!res.ok) throw new Error(`Failed to read file: ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, `Failed to read file: ${res.status}`);
   const data = await res.json();
   return data.content;
 }
 
 export async function fetchSocSchema(): Promise<SoCSpec> {
   const res = await fetch(`${API_BASE}/api/workspace/schema`);
-  if (!res.ok) throw new Error(`Failed to load schema: ${res.status}`);
+  if (!res.ok) throw new HttpError(res.status, `Failed to load schema: ${res.status}`);
   return res.json();
 }
