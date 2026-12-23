@@ -92,17 +92,20 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 def _mkdir_beneath(fd: int, rel: str, mode: int, what: str) -> int:
     """Create (if missing) and open each part of rel under the directory fd, never through
-    a link. Returns an fd of the last part; closes the fd passed in."""
-    for part in Path(rel).parts:
-        with contextlib.suppress(FileExistsError):
-            os.mkdir(part, mode, dir_fd=fd)
-        try:
-            nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
-        except OSError as exc:
+    a link. Returns an fd of the last part; the fd passed in is closed, also on an error."""
+    try:
+        for part in Path(rel).parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, mode, dir_fd=fd)
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError(f"{what} must not be a symbolic link ({exc.strerror})") from exc
             os.close(fd)
-            raise ValueError(f"{what} must not be a symbolic link ({exc.strerror})") from exc
+            fd = nxt
+    except BaseException:
         os.close(fd)
-        fd = nxt
+        raise
     return fd
 
 
@@ -137,7 +140,8 @@ def new_run_dir(root: Path, build_dir: str, run_id: str, subdirs: tuple[str, ...
 
 def _unlock_dirs(parent_fd: int, name: str, depth: int = 0) -> None:
     """chmod 0700 the directory name under parent_fd and every directory below it (what a
-    run made unreadable), through fds: a link is never followed."""
+    run made unreadable), through fds: a link is never followed. One fd stays open per
+    level while it recurses."""
     try:
         pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
     except OSError:
@@ -147,19 +151,20 @@ def _unlock_dirs(parent_fd: int, name: str, depth: int = 0) -> None:
             return
         # An O_PATH fd cannot be fchmod-ed; its /proc entry names exactly that directory.
         proc = f"/proc/self/fd/{pfd}"
-        try:
-            os.chmod(proc, 0o700)
-            dfd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-        except OSError:
-            return
-        try:
-            for entry in os.scandir(dfd):
-                if depth < 256 and entry.is_dir(follow_symlinks=False):
-                    _unlock_dirs(dfd, entry.name, depth + 1)
-        finally:
-            os.close(dfd)
+        os.chmod(proc, 0o700)
+        dfd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
     finally:
         os.close(pfd)
+    try:
+        with os.scandir(dfd) as entries:
+            children = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+        if depth < 256:
+            for child in children:
+                _unlock_dirs(dfd, child, depth + 1)
+    finally:
+        os.close(dfd)
 
 
 def remove_tree(path: Path) -> None:

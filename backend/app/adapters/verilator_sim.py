@@ -12,6 +12,7 @@ from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.hdl_guard import check_design
 from app.services.sandbox import (
     SandboxError,
+    kill_process_group,
     resolve_in_workspace,
     spawn_contained,
     without_network,
@@ -125,13 +126,18 @@ class VerilatorSimAdapter(ToolAdapter):
 
         diagnostics: list[Diagnostic] = []
         assert proc.stdout is not None
-        async for raw_line in proc.stdout:
-            line = raw_line.decode("utf-8", errors="replace").rstrip()
-            yield line
-            if diag := self._parse_diagnostic(line):
-                diagnostics.append(diag)
-
-        rc = await proc.wait()
+        try:
+            async for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                yield line
+                if diag := self._parse_diagnostic(line):
+                    diagnostics.append(diag)
+            rc = await proc.wait()
+        finally:
+            # On cancellation or an early close: the build and the simulation are gone
+            # before run() gives up heavy_tool_slot.
+            if proc.returncode is None:
+                await asyncio.shield(kill_process_group(proc))
 
         artifacts: dict[str, str] = {}
         waveform_table = ""

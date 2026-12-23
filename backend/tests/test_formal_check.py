@@ -689,3 +689,77 @@ def test_new_run_dir_refuses_a_link_anywhere_on_the_path(tmp_path):
     run = tool_jail.new_run_dir(ws, "build/bsc", "r/../1", ("src", "out/tmp"))
     assert run.parent == ws / "build" / "bsc" and run.name.startswith("r____1-")
     assert (run / "out" / "tmp").is_dir() and (run.stat().st_mode & 0o777) == 0o700
+
+
+def test_a_closed_simulation_is_killed_before_it_gives_up_the_slot(tmp_path, monkeypatch):
+    """Verify N1: run() holds heavy_tool_slot until the sim's process group is gone."""
+    from app.adapters import verilator_sim
+
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "tb" / "Makefile").write_text("all:\n")
+
+    async def no_problems(*a, **k):
+        return []
+
+    proc = FakeProc([b"compiling\n", None], hang=True)
+    seen = {}
+
+    async def spawn(self, cmd):
+        return proc
+
+    async def killed(p, grace=0):
+        seen["slot_held_at_kill"] = tool_jail.heavy_tool_slot.locked()
+        p.returncode = -9
+
+    monkeypatch.setattr(verilator_sim, "check_design", no_problems)
+    monkeypatch.setattr(verilator_sim.VerilatorSimAdapter, "_spawn_process", spawn)
+    monkeypatch.setattr(verilator_sim, "kill_process_group", killed)
+
+    class _Lines(_FakeStdout):
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            line = await self.read(0)
+            if not line:
+                raise StopAsyncIteration
+            return line
+
+    proc.stdout = _Lines([b"compiling\n", None])
+
+    async def go():
+        agen = verilator_sim.VerilatorSimAdapter().run("r1", str(tmp_path), {"tb_dir": "tb"})
+        async for item in agen:
+            if item == "compiling":
+                break
+        await agen.aclose()
+        return tool_jail.heavy_tool_slot.locked()
+
+    assert not asyncio.run(go())
+    assert seen == {"slot_held_at_kill": True}
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/proc/self/fd"))
+
+
+def test_run_dir_helpers_do_not_leak_fds(tmp_path):
+    """Verify N2: a failing mkdir closes its fd; a deep tree is unlocked one fd per level."""
+    ws = tmp_path / "ws"
+    (ws / "build").mkdir(parents=True)
+    os.chmod(ws / "build", 0o500)
+    before = _open_fds()
+    try:
+        for _ in range(20):
+            with pytest.raises(PermissionError):
+                tool_jail.new_run_dir(ws, "build/formal", "r1", ("src",))
+    finally:
+        os.chmod(ws / "build", 0o700)
+    assert _open_fds() == before
+
+    run = tmp_path / "run"
+    deep = run / Path(*["d"] * 120)
+    deep.mkdir(parents=True)
+    os.chmod(deep, 0)
+    tool_jail.remove_tree(run)
+    assert not run.exists() and _open_fds() == before
