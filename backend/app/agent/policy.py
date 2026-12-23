@@ -371,46 +371,106 @@ def check_hdl_source(rel_path: str, source: str) -> None:
 
 # bsc runs a .bs design as a program while it elaborates it, on this machine, before any
 # Verilog exists, so the checks on generated Verilog come too late for what happens here.
-# What reaches the host from BH source (each tried against bsc 2026.07.1):
-#   - the Prelude's file handles: openFile/hPutStr/hGetLine/... and stdin/stdout/stderr
-#     read and write any host file during elaboration;
-#   - {-# properties m = { options = { ... } } #-} sets compiler flags per module, and
-#     -verilog-filter <cmd> (among others) runs a command on the generated file;
-#   - `foreign` binds a name to any Verilog module or C function, and `primitive` and the
-#     prim* names reach the compiler's internal primitives (primOpenFile, ...);
-#   - $-tasks that open files or run commands end up in the generated Verilog.
-# The scan reads the raw text, comments and strings included, so it never has to agree with
-# bsc's lexer about where those end: a word in a comment is refused too, which costs a
-# rename. Word boundaries are ASCII-only, so a non-ASCII letter next to a name cannot hide
-# it (bsc might treat that letter as a separator). bsc does not run the `define preprocessor on .bs files, so no macro can assemble a
-# word from pieces, and BH has no eval or string-to-name lookup. The generated Verilog still
-# goes through check_hdl_source and hdl_guard (for example a $readmemh path from
-# mkRegFileLoad), and bsc itself runs in the sandbox.
+# Two attacks were confirmed against bsc 2026.07.1 before this check existed:
+#   - openFile/hPutStrLn wrote a host file during elaboration (the Prelude's file handles also
+#     read files, and stdin/stdout/stderr are handles too);
+#   - {-# properties m = { options = { "-verilog-filter", "sh" } } #-} made bsc run `sh` on
+#     its output (options sets compiler flags per module).
+# A third was confirmed in review: a `-- #-}` comment inside a pragma hid CLK = "<string>"
+# from a regex, and bsc spliced that string into the generated Verilog as a port name.
+# Also refused, from the BH reference guide rather than an attack: `foreign` (binds a name to
+# a Verilog module or C function), `module verilog` (instantiates any Verilog module),
+# `primitive` and prim* names (the compiler's internal primitives, primOpenFile among them),
+# and $-tasks that open files, read the environment or run commands.
+#
+# How the scan avoids having to lex BH the way bsc does:
+#   - Pragmas are allowlisted: every "{-#" in the file, wherever it is (code, comment or
+#     string), must start one of the forms in _BH_PRAGMA, which hold no comments or strings.
+#     Each match is anchored at its "{-#", so the check is linear in the file size.
+#   - Everything else is matched as raw text, comments and strings included: a refused name
+#     in a comment costs a rename. A name counts unless a letter or underscore is right before
+#     it (so "1openFile" and "x.openFile" are found) or a letter, digit or underscore right
+#     after it. Only ASCII counts as a letter, so a non-ASCII letter cannot hide a name.
+#   - bsc does not run the `define preprocessor on .bs files (checked), so no macro can
+#     assemble a name from pieces, and BH has no eval or string-to-name lookup.
+# Of bsc's library packages only Prelude and PrintType mention the Prelude's IO, and
+# PrintType only names the Handle type (tests/test_policy.py checks this against the
+# installed bsc). Still to come in PR 3: bsc runs with fixed flags and package path inside the
+# sandbox, and the Verilog it generates goes through check_hdl_source and hdl_guard (for
+# example a $readmemh path from mkRegFileLoad). The sandbox blocks the network only.
+
+
+def _bh_word(alternatives: str) -> re.Pattern[str]:
+    return re.compile(r"(?<![A-Za-z_])(?:" + alternatives + r")(?![A-Za-z0-9_])")
+
+
+_WS = r"[ \t\r\n]*"
+_WS1 = r"[ \t\r\n]+"
+_BH_ID = r"[A-Za-z_][A-Za-z0-9_']*"
+
+
+def _bh_list(item: str) -> str:
+    """Comma-separated items, possibly empty (a trailing comma is accepted; bsc then refuses it)."""
+    return "(?:" + item + _WS + "," + _WS + ")*(?:" + item + _WS + ")?"
+
+
+# In braces: the "{" keeps the blanks before it apart from the blanks before "#-}", so a
+# failing match stays linear.
+_BH_VERIPROPS = r"\{" + _WS + "(?:(?:noReady|alwaysEnabled)" + _WS + "," + _WS + ")*(?:(?:noReady|alwaysEnabled)" + _WS + r")?\}"
+_BH_CGPROP = r"(?:verilog|synthesize|alwaysReady|noReady|alwaysEnabled|bitBlast|scanInsert" + _WS + "=" + _WS + r"[0-9]+)"
+_BH_PRAGMA = re.compile(
+    r"\{-#" + _WS + "(?:"
+    + "verilog" + _WS1 + _BH_ID + "(?:" + _WS + _BH_VERIPROPS + ")?"
+    + "|noinline(?:" + _WS1 + _BH_ID + ")+"
+    + "|properties" + _WS1 + _BH_ID + _WS + "=" + _WS + r"\{" + _WS + _bh_list(_BH_CGPROP) + r"\}"
+    + "|ASSERT" + _WS1 + "fire" + _WS1 + "when" + _WS1 + "enabled"
+    + "|ASSERT" + _WS1 + "no" + _WS1 + "implicit" + _WS1 + "conditions"
+    + ")" + _WS + r"#-\}"
+)
+_BH_PRAGMA_START = re.compile(r"\{-#")
+_BH_BAD_PRAGMA = (
+    "a {-# pragma other than verilog, noinline, ASSERT or properties without options/CLK/RSTN, "
+    "or with a comment or string inside (every '{-#' counts, also in comments and strings)"
+)
 _BH_IO_NAMES = (
     "openFile", "hClose", "hFlush", "hGetBuffering", "hSetBuffering", "hGetChar", "hGetLine",
-    "hIsEOF", "hPutStr", "hPutStrLn", "stdin", "stdout", "stderr", "Handle", "IOMode",
-    "ReadMode", "WriteMode", "AppendMode", "ReadWriteMode",
+    "hIsEOF", "hPutStr", "hPutStrLn", "stdin", "stdout", "stderr",
 )
 _BH_RULES: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\b(?:" + "|".join(_BH_IO_NAMES) + r")\b", re.ASCII),
+    (_bh_word("|".join(_BH_IO_NAMES)),
      "file handles (openFile, hPutStr, stdout, ...) read and write host files during elaboration"),
-    (re.compile(r"\boptions\b", re.IGNORECASE | re.ASCII),
-     "'options' (the properties pragma's options set compiler flags, and some run commands)"),
-    (re.compile(r"\{-#(?:(?!#-\}).)*\"", re.DOTALL),
-     "string literals inside {-# ... #-} pragmas (flags, or port names spliced into Verilog)"),
-    (re.compile(r"\bforeign\b", re.ASCII), "foreign functions (bind to any Verilog module or C code)"),
-    (re.compile(r"\bprimitive\b|\bprim[A-Z]", re.ASCII), "compiler primitives (primitive, prim*)"),
+    (_bh_word("foreign"), "foreign functions (bind to any Verilog module or C code)"),
+    (_bh_word("verilog"), "'verilog' outside a {-# verilog ... #-} pragma ('module verilog' imports any Verilog module)"),
+    (_bh_word(r"primitive|prim[A-Z][A-Za-z0-9_']*"),
+     "compiler primitives ('primitive' and prim* names: rename a signal such as primAddr)"),
     (re.compile(
         r"\$(?:system|getenv|fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fflush"
         r"|fgetc|ungetc|fgets|fscanf|fread|feof|ferror|fseek|ftell|frewind|dumpfile"
-        r"|readmem\w*|writemem\w*)\b",
+        r"|readmem\w*|writemem\w*)(?![A-Za-z0-9_])",
         re.ASCII,
     ), "$-tasks that open files, read the environment or run commands"),
 ]
 
 
+def _bh_without_pragmas(source: str) -> tuple[str, list[str]]:
+    """The source with each allowed pragma replaced by a space; a problem if any '{-#' is not one."""
+    parts: list[str] = []
+    pos = 0
+    for start in _BH_PRAGMA_START.finditer(source):
+        if start.start() < pos:
+            continue
+        pragma = _BH_PRAGMA.match(source, start.start())
+        if not pragma:
+            return source, [_BH_BAD_PRAGMA]
+        parts += [source[pos:start.start()], " "]
+        pos = pragma.end()
+    parts.append(source[pos:])
+    return "".join(parts), []
+
+
 def check_bh_source(rel_path: str, source: str) -> None:
-    problems = [why for pattern, why in _BH_RULES if pattern.search(source)]
+    rest, problems = _bh_without_pragmas(source)
+    problems += [why for pattern, why in _BH_RULES if pattern.search(rest)]
     if problems:
         raise PolicyError(
             f"{rel_path}: refused for safety ({'; '.join(problems)}). The check reads comments "
