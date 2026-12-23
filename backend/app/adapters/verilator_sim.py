@@ -1,6 +1,7 @@
 import asyncio
 import contextlib
 import re
+from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +37,8 @@ ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (As
 def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
     """The sources whose file name occurs once in the workspace, by name. A runtime message
     has only the name, and an `include`d file may share it with a source."""
-    return {p.name: p for p in sources if sum(1 for _ in workspace.rglob(p.name)) == 1}
+    used = Counter(p.name for p in workspace.rglob("*"))
+    return {p.name: p for p in sources if used[p.name] == 1}
 
 
 class VerilatorSimParams(BaseModel):
@@ -142,7 +144,7 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        by_name = unambiguous(Path(workspace_dir), sources)
+        by_name = await asyncio.to_thread(unambiguous, Path(workspace_dir), sources)
         cmd = [
             "make",
             "-C",
