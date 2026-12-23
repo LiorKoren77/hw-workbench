@@ -1,5 +1,6 @@
-"""bsc_compile: the checks before bsc runs, how it runs (flags, Landlock, heap cap), and
-what reaches rtl_gen/. Tests marked needs_bsc / needs_landlock run inside the image in CI."""
+"""bsc_compile: the checks before bsc runs, how it runs (flags, Landlock, heap cap, output
+caps), and what reaches rtl_gen/. Tests marked needs_bsc / needs_landlock run inside the
+image in CI, under production's seccomp profile and limits."""
 
 import asyncio
 import ctypes
@@ -58,6 +59,11 @@ def _write(ws: Path, rel: str, text: str) -> Path:
     return p
 
 
+def _gcd(ws: Path, rel: str = "bh/GCD.bs") -> None:
+    (ws / rel).parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(GCD, ws / rel)
+
+
 @pytest.fixture
 def no_spawn(monkeypatch):
     async def boom(*a, **k):
@@ -66,10 +72,18 @@ def no_spawn(monkeypatch):
     monkeypatch.setattr(bsc_compile, "spawn_contained", boom)
 
 
+@pytest.fixture
+def fake_home(tmp_path, monkeypatch):
+    home = tmp_path.parent / f"{tmp_path.name}-bsc"
+    (home / "bin").mkdir(parents=True)
+    monkeypatch.setattr(bsc_compile, "bsc_home", lambda: home)
+    return home
+
+
 # ---------------- before bsc runs ----------------
 
 def test_sibling_with_file_io_is_refused_before_bsc_runs(tmp_path, no_spawn):
-    shutil.copy(GCD, _write(tmp_path, "bh/GCD.bs", ""))
+    _gcd(tmp_path)
     # Not the top file, but bsc could import it: it is checked too.
     _write(tmp_path, "bh/Evil.bs", 'package Evil where\nx = openFile "/tmp/p" WriteMode\n')
     _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
@@ -80,11 +94,10 @@ def test_sibling_with_file_io_is_refused_before_bsc_runs(tmp_path, no_spawn):
 @pytest.mark.parametrize(("setup", "file", "why"), [
     (lambda ws: None, "../x.bs", "escapes"),
     (lambda ws: _write(ws, "bh/A.sv", "module a; endmodule"), "bh/A.sv", ".bs"),
+    (lambda ws: _write(ws, "bh/-g.bs", "package X where"), "bh/-g.bs", ".bs"),
     (lambda ws: None, "bh/Missing.bs", "not found"),
     (lambda ws: _write(ws, "rtl_gen/A.bs", "package A where"), "rtl_gen/A.bs", "rtl_gen"),
     (lambda ws: _write(ws, "build/bsc/A.bs", "package A where"), "build/bsc/A.bs", "build"),
-    (lambda ws: (_write(ws, "bh/A.bs", "package A where"), _write(ws, "bh/Prelude.bo", "x")),
-     "bh/A.bs", ".bo"),
 ])
 def test_bad_paths_are_refused_before_bsc_runs(tmp_path, no_spawn, setup, file, why):
     setup(tmp_path)
@@ -93,15 +106,42 @@ def test_bad_paths_are_refused_before_bsc_runs(tmp_path, no_spawn, setup, file, 
     assert why in res.summary
 
 
-def test_symlinked_build_dir_is_refused(tmp_path, no_spawn):
-    _write(tmp_path, "bh/A.bs", "package A where")
+def test_only_checked_bs_bytes_are_staged(tmp_path):
+    _gcd(tmp_path)
+    for other in ("Foo.bsv", "Prelude.bo", "Foo.ba", "notes.txt", "a-b.bs"):
+        _write(tmp_path, f"bh/{other}", "anything")
+    top, sources = BscCompileAdapter()._read_sources(tmp_path.resolve(), "bh/GCD.bs")
+    assert top.name == "GCD.bs"
+    assert list(sources) == ["GCD.bs"]  # bsc gets a copy of these only
+    assert sources["GCD.bs"] == GCD.read_text()
+
+
+def test_linked_or_special_sibling_is_refused_without_reading_it(tmp_path, no_spawn):
+    _gcd(tmp_path)
+    (tmp_path / "bh/Zero.bs").symlink_to("/dev/zero")
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed" and "Zero.bs" in res.summary
+    (tmp_path / "bh/Zero.bs").unlink()
+    os.mkfifo(tmp_path / "bh/Pipe.bs")  # would block an ordinary open()
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed" and "Pipe.bs" in res.summary and "regular" in res.summary
+
+
+def test_oversized_source_is_refused(tmp_path, no_spawn):
+    _write(tmp_path, "bh/Big.bs", "-- x\n" * (bsc_compile.MAX_SOURCE_BYTES // 5 + 10))
+    _, res = run_bsc(tmp_path, {"file": "bh/Big.bs"})
+    assert res.status == "failed" and "larger than" in res.summary
+
+
+def test_symlinked_build_dir_is_refused(tmp_path, no_spawn, fake_home):
+    _gcd(tmp_path)
     outside = tmp_path.parent / f"{tmp_path.name}-outside"
     outside.mkdir()
     (outside / "keep").write_text("x")
     (tmp_path / "build").symlink_to(outside)
-    _, res = run_bsc(tmp_path, {"file": "bh/A.bs"})
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
     assert res.status == "failed" and "symbolic link" in res.summary
-    assert (outside / "keep").exists()
+    assert sorted(p.name for p in outside.iterdir()) == ["keep"]
 
 
 def test_top_must_be_an_identifier():
@@ -109,14 +149,14 @@ def test_top_must_be_an_identifier():
         bsc_compile.BscCompileParams(file="a.bs", top="mkX -verilog-filter sh")
 
 
-def test_command_puts_the_library_first_and_writes_only_to_build():
-    cmd = bsc_command("bh", "build/bsc/r1", "bh/GCD.bs", "mkGCD")
-    assert cmd[:3] == ["bsc", "-u", "-verilog"]
-    # The library comes first, so a workspace Prelude.bs cannot replace the real one.
-    assert cmd[cmd.index("-p") + 1] == "%/Libraries:bh"
+def test_command_puts_the_library_first_and_uses_only_the_run_dir():
+    cmd = bsc_command("/opt/bsc/bin/bsc", "build/bsc/r1-x", "GCD.bs", "mkGCD")
+    assert cmd[:3] == ["/opt/bsc/bin/bsc", "-u", "-verilog"]
+    # The library comes first, so a Prelude.bs cannot replace the real one.
+    assert cmd[cmd.index("-p") + 1] == "%/Libraries:build/bsc/r1-x/src"
     for flag in ("-bdir", "-info-dir", "-vdir"):
-        assert cmd[cmd.index(flag) + 1].startswith("build/bsc/r1/")
-    assert cmd[-3:] == ["-g", "mkGCD", "bh/GCD.bs"]
+        assert cmd[cmd.index(flag) + 1].startswith("build/bsc/r1-x/out/")
+    assert cmd[-3:] == ["-g", "mkGCD", "build/bsc/r1-x/src/GCD.bs"]
 
 
 def test_bsc_is_wired_into_the_agent():
@@ -125,61 +165,232 @@ def test_bsc_is_wired_into_the_agent():
     assert "bsc_compile: true" in (REPO / "tools.yaml").read_text()
 
 
+# ---------------- a fake bsc: how the adapter runs it ----------------
+
+class _FakeStdout:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def read(self, n):
+        if not self.chunks:
+            return b""
+        c = self.chunks.pop(0)
+        if c is None:  # never answers
+            await asyncio.sleep(3600)
+        return c
+
+
+class FakeProc:
+    def __init__(self, chunks, rc=0, hang=False):
+        self.stdout = _FakeStdout(chunks)
+        self._rc, self.hang = rc, hang
+        self.returncode = None
+        self.pid = 999999
+
+    async def wait(self):
+        if self.hang:
+            await asyncio.sleep(3600)
+        self.returncode = self._rc
+        return self._rc
+
+
+@pytest.fixture
+def fake_bsc(monkeypatch, fake_home):
+    seen: dict = {}
+
+    def install(proc):
+        async def spawn(cmd, **kw):
+            seen.update(cmd=cmd, env=kw["env"], cwd=kw["cwd"])
+            seen["run_dir"] = Path(kw["cwd"]) / cmd[cmd.index("-p") + 1].split(":")[1].removesuffix("/src")
+            return proc
+
+        async def killed(p, grace=0):
+            seen["killed"] = True
+            p.returncode = -9
+
+        monkeypatch.setattr(bsc_compile, "spawn_contained", spawn)
+        monkeypatch.setattr(bsc_compile, "without_network", lambda c: c)
+        monkeypatch.setattr(bsc_compile, "kill_process_group", killed)
+        return seen
+
+    return install
+
+
+def test_bsc_gets_the_heap_cap_and_a_jail(tmp_path, fake_bsc, fake_home):
+    _gcd(tmp_path)
+    seen = fake_bsc(FakeProc([b"ok\n"]))
+    run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert seen["env"]["GHCRTS"] == f"-M{bsc_compile.HEAP_CAP}" == "-M512m"
+    cmd = seen["cmd"]
+    assert cmd[2] == landlock_exec.__file__
+    jail = cmd[:cmd.index("--")]
+    ro = [jail[i + 1] for i, a in enumerate(jail) if a == "--ro"]
+    rw = [jail[i + 1] for i, a in enumerate(jail) if a == "--rw"]
+    run_dir = seen["run_dir"]
+    assert str(run_dir / "src") in ro and str(tmp_path.resolve()) not in ro
+    assert rw == [str(run_dir / "out"), os.devnull]
+    assert cmd[cmd.index("--") + 1] == str(fake_home / "bin" / "bsc")
+    assert not run_dir.exists()  # removed after the run
+
+
+def test_long_and_endless_output_is_capped(tmp_path, fake_bsc, monkeypatch):
+    _gcd(tmp_path)
+    monkeypatch.setattr(bsc_compile, "MAX_LOG_LINES", 50)
+    chunks = [b"x" * 200_000] + [b"line\n" * 1000] * 3  # no newline for 200 KB, then 3000 lines
+    fake_bsc(FakeProc(chunks, rc=1))
+    out, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    lines = [x for x in out if isinstance(x, str)]
+    assert len(lines) < 60 and all(len(x) <= bsc_compile.MAX_LINE_CHARS + 50 for x in lines)
+    assert any("more output line(s) not shown" in x for x in lines)
+    assert res.status == "failed"
+
+
+def test_bsc_that_never_finishes_is_killed(tmp_path, fake_bsc, monkeypatch):
+    _gcd(tmp_path)
+    monkeypatch.setattr(bsc_compile, "COMPILE_TIMEOUT_S", 0.2)
+    seen = fake_bsc(FakeProc([b"started\n"], hang=True))  # closes its output, keeps running
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed" and "did not finish" in res.summary
+    assert seen.get("killed")
+
+
+def test_no_landlock_is_reported(tmp_path, fake_bsc):
+    _gcd(tmp_path)
+    fake_bsc(FakeProc([b"landlock_exec: Landlock is not available\n"], rc=landlock_exec.LANDLOCK_UNAVAILABLE))
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed" and "no Landlock" in res.diagnostics[0].message
+
+
+def test_a_failure_without_bsc_errors_still_explains_itself(tmp_path, fake_bsc):
+    _gcd(tmp_path)
+    fake_bsc(FakeProc([b"landlock_exec: cannot open a path to allow\n"], rc=1))
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.diagnostics[0].severity == "error"
+    assert "cannot open a path" in res.diagnostics[0].message
+
+
+def test_files_written_by_a_compromised_bsc_never_reach_rtl_gen(tmp_path, fake_bsc):
+    """bsc exits 0 but left a link to the server's environment and a FIFO among its
+    output: nothing is published, nothing is followed, nothing blocks."""
+    _gcd(tmp_path)
+    seen = fake_bsc(FakeProc([b"Verilog file created\n"]))
+
+    async def spawn(cmd, **kw):
+        run_dir = Path(kw["cwd"]) / cmd[cmd.index("-p") + 1].split(":")[1].removesuffix("/src")
+        v = run_dir / "out" / "v"
+        (v / "mkOk.v").write_text("module mkOk(input CLK); endmodule\n")
+        (v / "env.v").symlink_to("/proc/self/environ")
+        os.mkfifo(v / "hang.v")
+        seen["run_dir"] = run_dir
+        return FakeProc([b"done\n"])
+
+    bsc_compile.spawn_contained = spawn  # restored by monkeypatch in fake_bsc
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed"
+    assert not (tmp_path / "rtl_gen").exists()
+    text = " ".join(d.message for d in res.diagnostics)
+    assert "env.v" in text and "hang.v" in text
+
+
 # ---------------- bsc's output ----------------
 
-def test_parse_bsc_output(tmp_path):
+def test_parse_bsc_output():
     lines = [
         "checking package dependencies",
-        "compiling bh/Bad.bs",
-        'Error: "bh/Bad.bs", line 7, column 5: (T0004)',
-        "  Unbound variable `upto'",
-        f'Warning: "{tmp_path}/bh/Bad.bs", line 9, column 1: (G0010)',
+        "compiling build/bsc/r1-x/src/Bad.bs",
+        'Warning: "build/bsc/r1-x/src/Bad.bs", line 9, column 1: (G0010)',
         "  Rule `r' was treated as more urgent than `s'.",
+        "",
         "  Conflicts: ...",
+        'Error: "build/bsc/r1-x/src/Bad.bs", line 7, column 5: (T0004)',
+        "  Unbound variable `upto'",
         "Error: Command line: (S0031)",
         "  Unknown module `mkX'",
     ]
-    d = parse_bsc_output(lines, tmp_path)
+    d = parse_bsc_output(lines, "build/bsc/r1-x/src", "bh")
+    # Errors first; staged paths shown as the workspace file.
     assert [(x.severity, x.file, x.line) for x in d] == [
-        ("error", "bh/Bad.bs", 7), ("warning", "bh/Bad.bs", 9), ("error", None, None),
+        ("error", "bh/Bad.bs", 7), ("error", None, None), ("warning", "bh/Bad.bs", 9),
     ]
     assert d[0].message == "(T0004) Unbound variable `upto'"
-    assert "Conflicts" in d[1].message
-    assert "Unknown module" in d[2].message
+    assert "Unknown module" in d[1].message
+    assert "Conflicts" in d[2].message  # kept across the blank line
 
 
-def test_generated_verilog_is_checked_before_it_reaches_rtl_gen(tmp_path):
-    vdir = tmp_path / "build/bsc/v"
-    vdir.mkdir(parents=True)
+def test_errors_survive_many_warnings():
+    lines = []
+    for i in range(80):
+        lines += [f'Warning: "a.bs", line {i}, column 1: (G0010)', "  w"]
+    lines += ['Error: "a.bs", line 99, column 1: (T0004)', "  e"]
+    d = parse_bsc_output(lines)
+    assert len(d) == bsc_compile.MAX_DIAGNOSTICS and d[0].severity == "error" and d[0].line == 99
+
+
+def test_generated_verilog_is_published_all_or_nothing(tmp_path):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
     (vdir / "mkOk.v").write_text("module mkOk(input CLK); endmodule\n")
     (vdir / "mkBad.v").write_text('module mkBad; initial $system("id"); endmodule\n')
+    generated, refused = BscCompileAdapter()._publish(tmp_path, vdir)
+    assert generated == [] and len(refused) == 1 and "rtl_gen/mkBad.v" in refused[0]
+    assert not (tmp_path / "rtl_gen").exists()
+
+
+def test_published_files_replace_links_and_never_follow_them(tmp_path):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    (vdir / "mkOk.v").write_text("module mkOk(input CLK); endmodule\n")
     outside = tmp_path.parent / f"{tmp_path.name}-target"
     outside.write_text("keep")
     (tmp_path / "rtl_gen").mkdir()
     (tmp_path / "rtl_gen/mkOk.v").symlink_to(outside)
     generated, refused = BscCompileAdapter()._publish(tmp_path, vdir)
-    assert generated == ["rtl_gen/mkOk.v"]
-    assert len(refused) == 1 and "rtl_gen/mkBad.v" in refused[0]
-    assert not (tmp_path / "rtl_gen/mkBad.v").exists()
-    # The link was replaced, not written through.
+    assert (generated, refused) == (["rtl_gen/mkOk.v"], [])
     assert not (tmp_path / "rtl_gen/mkOk.v").is_symlink() and outside.read_text() == "keep"
+    assert sorted(p.name for p in (tmp_path / "rtl_gen").iterdir()) == ["mkOk.v"]  # no temp left
 
 
-def test_hdl_guard_trusts_bsc_verilog_library_only(tmp_path, monkeypatch):
+def test_publish_refuses_odd_names_and_oversized_files(tmp_path, monkeypatch):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    (vdir / ".hidden.v").write_text("module x; endmodule\n")
+    _, refused = BscCompileAdapter()._publish(tmp_path, vdir)
+    assert refused and "unexpected file" in refused[0]
+    (vdir / ".hidden.v").unlink()
+    monkeypatch.setattr(bsc_compile, "MAX_VERILOG_BYTES", 10)
+    (vdir / "mkBig.v").write_text("module mkBig; endmodule\n")
+    _, refused = BscCompileAdapter()._publish(tmp_path, vdir)
+    assert refused and "larger than" in refused[0]
+
+
+def test_run_dir_removal_survives_chmod_000(tmp_path):
+    run = tmp_path / "run"
+    (run / "out" / "locked").mkdir(parents=True)
+    (run / "out" / "locked" / "f").write_text("x")
+    os.chmod(run / "out" / "locked", 0)
+    os.chmod(run / "out", 0o500)
+    bsc_compile._remove_tree(run)
+    assert not run.exists()
+
+
+def test_hdl_guard_trusts_only_bsc_library_modules(tmp_path, monkeypatch):
     monkeypatch.setattr(hdl_guard, "bsc_home", lambda: tmp_path / "bsc")
-    assert hdl_guard._trusted_library(tmp_path / "bsc/lib/Verilog/RegN.v")
+    lib = tmp_path / "bsc/lib/Verilog"
+    assert hdl_guard._trusted_library(lib / "RegN.v")
+    assert not hdl_guard._trusted_library(lib / "main.v")
+    assert not hdl_guard._trusted_library(lib / "sub/RegN.v")
+    assert not hdl_guard._trusted_library(lib / "RegN.sv.inc")
     assert not hdl_guard._trusted_library(tmp_path / "bsc/lib/Libraries/Prelude.bo")
     assert not hdl_guard._trusted_library(tmp_path / "elsewhere/RegN.v")
     monkeypatch.setattr(hdl_guard, "bsc_home", lambda: None)
-    assert not hdl_guard._trusted_library(tmp_path / "bsc/lib/Verilog/RegN.v")
+    assert not hdl_guard._trusted_library(lib / "RegN.v")
 
 
 # ---------------- Landlock ----------------
 
 def _jailed_python(code: str, ro: list[Path], rw: list[Path]) -> subprocess.CompletedProcess:
-    prefix = Path(sys.base_prefix)
-    libs = [prefix, Path(sys.prefix), Path("/usr"), *ro]
-    return subprocess.run(jailed([sys.executable, "-I", "-c", code], libs, rw),
+    libs = [Path(sys.base_prefix), Path(sys.prefix), Path("/usr"), *ro]
+    return subprocess.run(jailed([sys.executable, "-I", "-S", "-c", code], libs, rw),
                           capture_output=True, text=True, check=False, timeout=30)
 
 
@@ -190,6 +401,7 @@ def test_bsc_landlock_jail(tmp_path):
         d.mkdir()
     (ro / "in").write_text("ok")
     (other / "secret").write_text("s")
+    shutil.copy("/bin/true", rw / "prog")
     code = textwrap.dedent(f"""
         import os
         def attempt(f):
@@ -197,21 +409,46 @@ def test_bsc_landlock_jail(tmp_path):
                 f(); return "allowed"
             except OSError:
                 return "denied"
+        rw = {str(rw)!r}
         print(attempt(lambda: open({str(ro / 'in')!r}).read()))
-        print(attempt(lambda: open({str(rw / 'out')!r}, "w").write("x")))
+        print(attempt(lambda: open(rw + "/out", "w").write("x")))
+        print(attempt(lambda: os.mkdir(rw + "/d")))
         print(attempt(lambda: open({str(ro / 'new')!r}, "w")))
         print(attempt(lambda: open({str(other / 'secret')!r}).read()))
         print(attempt(lambda: open({str(other / 'new')!r}, "w")))
         print(attempt(lambda: open("/proc/1/environ", "rb").read()))
         print(attempt(lambda: os.listdir({str(tmp_path)!r})))
+        print(attempt(lambda: os.symlink("/proc/self/environ", rw + "/env.v")))
+        print(attempt(lambda: os.mkfifo(rw + "/f.v")))
+        print(attempt(lambda: os.link({str(other / 'secret')!r}, rw + "/hard")))
+        print(attempt(lambda: os.execv(rw + "/prog", ["prog"])))
     """)
     r = _jailed_python(code, [ro], [rw])
     assert r.returncode == 0, r.stderr
-    assert r.stdout.split() == ["allowed", "allowed", "denied", "denied", "denied", "denied", "denied"]
+    assert r.stdout.split() == ["allowed", "allowed", "allowed"] + ["denied"] * 9
     assert (rw / "out").read_text() == "x"
 
 
-@needs_landlock
+def test_bsc_landlock_wrapper_fails_closed(tmp_path, monkeypatch):
+    """Without Landlock the wrapper exits 97 and never runs the command."""
+    marker = tmp_path / "ran"
+
+    class Fn:
+        def __call__(self, *a):
+            return -1
+
+    class NoLandlock:
+        def __init__(self, *a, **k):
+            self.syscall, self.prctl = Fn(), Fn()
+
+    monkeypatch.setattr(landlock_exec.ctypes, "CDLL", NoLandlock)
+    monkeypatch.setattr(landlock_exec.os, "execvp", lambda *a: marker.write_text("x"))
+    with pytest.raises(SystemExit) as exc:
+        landlock_exec.main(["--rw", str(tmp_path), "--", "touch", str(marker)])
+    assert exc.value.code == landlock_exec.LANDLOCK_UNAVAILABLE
+    assert not marker.exists()
+
+
 def test_bsc_landlock_wrapper_refuses_bad_arguments():
     r = subprocess.run([sys.executable, "-I", landlock_exec.__file__, "--bogus", "x", "--", "true"],
                        capture_output=True, check=False)
@@ -222,17 +459,23 @@ def test_bsc_landlock_wrapper_refuses_bad_arguments():
 
 @needs_bsc
 def test_bsc_compiles_the_gcd_example(tmp_path):
-    shutil.copy(GCD, _write(tmp_path, "bh/GCD.bs", ""))
-    _write(tmp_path, "build/bsc/r1/bo/stale.bo", "planted")  # wiped before bsc runs
+    _gcd(tmp_path)
     _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs", "top": "mkGCD"})
     assert res.status == "passed", res
     assert res.artifacts == {"mkGCD": "rtl_gen/mkGCD.v"}
     text = (tmp_path / "rtl_gen/mkGCD.v").read_text()
     assert "module mkGCD(" in text and "RDY_result" in text and "EN_start" in text
     policy.check_hdl_source("rtl_gen/mkGCD.v", text)
-    assert not (tmp_path / "build/bsc/r1").exists()  # removed after the run
-    # bsc wrote nothing in the source directory.
+    assert list((tmp_path / "build/bsc").iterdir()) == []  # the run directory is gone
     assert sorted(p.name for p in (tmp_path / "bh").iterdir()) == ["GCD.bs"]
+
+
+@needs_bsc
+def test_bsc_compiles_a_top_level_design_without_reading_the_workspace(tmp_path):
+    _gcd(tmp_path, "GCD.bs")
+    _write(tmp_path, "Foo.bsv", "this is not read")  # bsc would import a .bsv it could see
+    _, res = run_bsc(tmp_path, {"file": "GCD.bs"})
+    assert res.status == "passed", res
 
 
 @needs_bsc
@@ -260,6 +503,8 @@ def test_bsc_compile_errors_become_diagnostics(tmp_path):
 
 @needs_bsc
 def test_bsc_heap_is_capped(tmp_path):
+    # foldl keeps the 3M-element list alive without deep recursion: this hits the heap cap
+    # (bsc reports the 512 MB maximum), not the stack limit.
     _write(tmp_path, "bh/Big.bs", """
         package Big where
 
@@ -268,19 +513,20 @@ def test_bsc_heap_is_capped(tmp_path):
         interface Ifc =
             x :: Bit 32
 
-        xs :: List Integer
-        xs = upto 1 3000000
+        xs :: List (Bit 32)
+        xs = map fromInteger (upto 1 3000000)
 
         {-# verilog mkBig #-}
         mkBig :: Module Ifc
         mkBig = module
-            r :: Reg (Bit 32) <- mkReg (fromInteger (foldr (+) 0 xs))
+            r :: Reg (Bit 32) <- mkReg (foldl (+) 0 xs + head (reverse xs))
             interface
                 x = r
     """)
-    _, res = run_bsc(tmp_path, {"file": "bh/Big.bs"})
+    out, res = run_bsc(tmp_path, {"file": "bh/Big.bs"})
     assert res.status == "failed"
-    assert any("ran out of memory" in d.message or "stack" in d.message for d in res.diagnostics), res
+    assert "ran out of memory" in res.diagnostics[0].message, res
+    assert any("512 MB" in str(x) for x in out)
 
 
 @needs_bsc

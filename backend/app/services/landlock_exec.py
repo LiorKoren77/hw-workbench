@@ -3,10 +3,12 @@
     python -I landlock_exec.py [--ro PATH]... [--rw PATH]... -- CMD [ARG]...
 
 Landlock lets an unprivileged process give up filesystem access for itself and every
-process it starts. This wrapper allows reading (and running) files under each --ro path,
-reading and writing under each --rw path, and nothing else: no other file anywhere can
-be read, written, created or deleted, /proc included (so a tool cannot read the server's
-environment through /proc/<pid>/environ). Then it execs CMD.
+process it starts. This wrapper allows reading (and running) files under each --ro path;
+under each --rw path, reading, writing, and creating or removing directories and regular
+files, but not running files nor making links, FIFOs, sockets or devices (a link made
+there could lead an unconfined reader elsewhere); and nothing else: no other file
+anywhere can be read, written, created or deleted, /proc included (so a tool cannot read
+the server's environment through /proc/<pid>/environ). Then it execs CMD.
 
 It needs no privileges and no mount, which the container's seccomp profile refuses. A
 kernel without Landlock makes it exit with LANDLOCK_UNAVAILABLE before CMD runs: it never
@@ -15,6 +17,7 @@ runs CMD unconfined. Standard library only: it runs as a script, before the app'
 
 import ctypes
 import os
+import stat
 import sys
 
 LANDLOCK_UNAVAILABLE = 97
@@ -46,6 +49,9 @@ def _handled(abi: int) -> int:
 # A rule on a file (not a directory) may only carry the rights that apply to files.
 _FILE_RIGHTS = EXECUTE | WRITE_FILE | READ_FILE | TRUNCATE | IOCTL_DEV
 _READ = EXECUTE | READ_FILE | READ_DIR
+# No EXECUTE, MAKE_SYM, MAKE_FIFO, MAKE_SOCK, MAKE_CHAR, MAKE_BLOCK, IOCTL_DEV, and no
+# REFER (so nothing is linked or renamed in from another directory).
+_WRITE = READ_FILE | READ_DIR | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_DIR | MAKE_REG | TRUNCATE
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -70,30 +76,36 @@ def restrict(ro: list[str], rw: list[str]) -> int:
     create, add, restrict_self = nums
     libc = ctypes.CDLL(None, use_errno=True)
     libc.syscall.restype = ctypes.c_long
-    abi = libc.syscall(create, None, ctypes.c_size_t(0), ctypes.c_uint32(_CREATE_RULESET_VERSION))
+    libc.prctl.restype = ctypes.c_int
+    # syscall and prctl are variadic: pass every argument with its C width.
+    abi = libc.syscall(ctypes.c_long(create), ctypes.c_void_p(None), ctypes.c_size_t(0),
+                       ctypes.c_uint32(_CREATE_RULESET_VERSION))
     if abi < 1:
         _fail(f"Landlock is not available on this kernel (errno {ctypes.get_errno()})")
     handled = _handled(abi)
     attr = _RulesetAttr(handled)
-    ruleset = libc.syscall(create, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
+    ruleset = libc.syscall(ctypes.c_long(create), ctypes.byref(attr),
+                           ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
     if ruleset < 0:
         _fail(f"landlock_create_ruleset failed (errno {ctypes.get_errno()})")
     try:
-        for paths, rights in ((ro, _READ), (rw, handled)):
+        for paths, rights in ((ro, _READ), (rw, _WRITE)):
             for path in paths:
                 fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
                 try:
                     allowed = rights & handled
-                    if not os.path.isdir(path):
+                    if not stat.S_ISDIR(os.fstat(fd).st_mode):
                         allowed &= _FILE_RIGHTS
                     rule = _PathBeneath(allowed, fd)
-                    if libc.syscall(add, ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH), ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
+                    if libc.syscall(ctypes.c_long(add), ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH),
+                                    ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
                         _fail(f"landlock_add_rule failed for {path} (errno {ctypes.get_errno()})", 1)
                 finally:
                     os.close(fd)
-        if libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0:
+        if libc.prctl(ctypes.c_int(_PR_SET_NO_NEW_PRIVS), ctypes.c_ulong(1), ctypes.c_ulong(0),
+                      ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
             _fail(f"prctl(NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})", 1)
-        if libc.syscall(restrict_self, ctypes.c_int(ruleset), ctypes.c_uint32(0)) != 0:
+        if libc.syscall(ctypes.c_long(restrict_self), ctypes.c_int(ruleset), ctypes.c_uint32(0)) != 0:
             _fail(f"landlock_restrict_self failed (errno {ctypes.get_errno()})", 1)
     finally:
         os.close(ruleset)

@@ -37,12 +37,15 @@ def bsc_home() -> Path | None:
 
 def _trusted_library(path: Path) -> bool:
     """Files a design may read from outside the workspace: Verilator's include files and
-    bsc's Verilog library (the modules bsc's output instantiates). Both are root-owned
-    parts of the image; bsc's file-loading modules are deleted from it (Dockerfile)."""
+    the .v modules directly in bsc's Verilog library (those bsc's output instantiates).
+    Both are root-owned parts of the image; bsc's file-loading modules and main.v (a
+    testbench top that takes its dump file name from a plusarg) are deleted from it, and
+    the Dockerfile checks the rest for file and command tasks."""
     if "/share/verilator/include/" in path.as_posix():
         return True
     home = bsc_home()
-    return home is not None and path.is_relative_to(home / "lib" / "Verilog")
+    return (home is not None and path.parent == home / "lib" / "Verilog"
+            and path.suffix == ".v" and path.name != "main.v")
 
 # Parsed-design nodes that run native code, a shell command or touch host files.
 _FORBIDDEN = {

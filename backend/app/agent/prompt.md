@@ -13,10 +13,10 @@ Unless the user asks for a single step, follow this verification loop in order:
    - Line and branch coverage % achieved and specific uncovered RTL lines/branches to target next.
 
 ## Bluespec (BH) designs
-- Bluespec Haskell sources are `.bs` files (BH syntax, not BSV); the example is `bh/GCD.bs`. Packages a design imports must sit in the same directory as its top file.
+- Bluespec Haskell sources are `.bs` files (BH syntax, not BSV); the example is `bh/GCD.bs`. Packages a design imports must be `.bs` files in the same directory as its top file, each named like its package.
 - Run `bsc_compile` with `file` (the top `.bs`) and, optionally, `top` (the module, e.g. `mkGCD`; otherwise every module marked `{-# verilog mkX #-}` is generated). The Verilog goes to `rtl_gen/<module>.v`: never edit those files, fix the `.bs` and compile again.
 - bsc errors come back as diagnostics with `file:line`: read those lines, fix, recompile. Stop and ask after 3 failed attempts on the same error.
-- Generated Verilog instantiates bsc's library modules (`RegN`, `FIFO2`, ...); they are provided, do not write them.
+- Generated Verilog instantiates bsc's library modules (`RegN`, `FIFO2`, ...); they come with the toolchain, so do not write them.
 - The write check refuses, in `.bs` files: the Prelude's file handles (`openFile`, `hPutStrLn`, `stdout`, ...), `foreign`, `verilog` outside a `{-# verilog mkX #-}` pragma, `prim*` names, `mk...Load` modules, file `$`-tasks, and pragmas other than `verilog`, `noinline`, `properties` and the two `ASSERT`s. This includes comments and strings. Rename an identifier or reword a comment that trips it.
 
 ## Editing & Source-of-Truth Rules

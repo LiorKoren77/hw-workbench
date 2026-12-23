@@ -113,8 +113,13 @@ RUN test "$(uname -m)" = x86_64 || { echo "bsc: only x86_64 is supported"; exit 
     && rm -rf /tmp/bsc.tgz doc ReleaseNotes.* bin/bluetcl bin/core/bluetcl lib/Bluesim lib/tcllib lib/VPI lib/Verilog.Quartus lib/Verilog.Vivado \
     # The only library modules that $readmem a file named by a parameter (mkRegFileLoad,
     # mkBRAM*Load): with them gone, no design can make the simulator read a host file this way.
-    && rm lib/Verilog/RegFileLoad.v lib/Verilog/BRAM1Load.v lib/Verilog/BRAM1BELoad.v lib/Verilog/BRAM2Load.v lib/Verilog/BRAM2BELoad.v \
-    && ! grep -lE '[$](readmem|writemem|fopen|system|getenv)' lib/Verilog/*.v
+    # main.v is a testbench top that takes its dump file name from a plusarg. hdl_guard trusts
+    # the rest (only .v files directly in lib/Verilog): none may open, read or write a file
+    # other than a fixed, relative $dumpfile name, read plusargs, or run a command.
+    && rm lib/Verilog/RegFileLoad.v lib/Verilog/BRAM1Load.v lib/Verilog/BRAM1BELoad.v lib/Verilog/BRAM2Load.v lib/Verilog/BRAM2BELoad.v lib/Verilog/main.v \
+    && ! grep -lE '[$](readmem|writemem|fopen|fwrite|fdisplay|fscanf|fgets|system|getenv|test[$]plusargs|value[$]plusargs)' lib/Verilog/*.v \
+    && ! grep -nE '[$]dumpfile *[(] *[^" ]' lib/Verilog/*.v \
+    && ! grep -nE '[$]dumpfile *[(] *"[/~.]' lib/Verilog/*.v
 
 # --- Final runtime image ---
 FROM python:3.12-slim-bookworm AS runtime
