@@ -274,6 +274,11 @@ def check_python_source(rel_path: str, source: str) -> None:
 # (token pasting ``, stringification `", a macro or line break right after `import`)
 # are refused outright rather than expanded: being conservative here costs little,
 # because synthesizable RTL and ordinary testbenches do not need them.
+# System tasks that read or write host files or the environment, refused in .sv/.v and .bs alike.
+_FILE_TASKS = (
+    r"fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fscanf|fgets|fgetc|ungetc"
+    r"|fread|fflush|feof|ferror|fseek|ftell|frewind|getenv"
+)
 _SAFE_PATH = r"\"(?![/~$])(?![^\"]*\.\.)[^\"`$%\\]*\""
 # (pattern, reason, needs string literals): rules marked False run on the code with the
 # contents of string literals blanked, so `$display("costs $5 // not a comment")` is fine.
@@ -288,10 +293,7 @@ _HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
      "a '$' that a macro could complete (write system task names out in full)", False),
     (re.compile(r"^[ \t]*`define\b[^\n]*\b(?:import|export)\b", re.MULTILINE),
      "`define bodies containing import/export", False),
-    (re.compile(
-        r"\$(?:fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fscanf|fgets|fgetc|ungetc"
-        r"|fread|fflush|feof|ferror|fseek|ftell|frewind|getenv)\b"
-    ), "file I/O / environment system tasks", False),
+    (re.compile(r"\$(?:" + _FILE_TASKS + r")\b"), "file I/O / environment system tasks", False),
     (re.compile(r"`include\b(?!\s*" + _SAFE_PATH + ")"),
      "`include other than a relative \"path\" inside the workspace", True),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh]|dumpfile)\s*\((?!\s*" + _SAFE_PATH + ")"),
@@ -387,21 +389,25 @@ def check_hdl_source(rel_path: str, source: str) -> None:
 #   - Pragmas are allowlisted: every "{-#" in the file, wherever it is (code, comment or
 #     string), must start one of the forms in _BH_PRAGMA, which hold no comments or strings.
 #     Each match is anchored at its "{-#", so the check is linear in the file size.
+#     A bad "{-#" is reported and the scan goes on, so a later problem is reported too.
 #   - Everything else is matched as raw text, comments and strings included: a refused name
-#     in a comment costs a rename. A name counts unless a letter or underscore is right before
-#     it (so "1openFile" and "x.openFile" are found) or a letter, digit or underscore right
-#     after it. Only ASCII counts as a letter, so a non-ASCII letter cannot hide a name.
+#     in a comment costs a rename. A name counts wherever it starts, also at the end of a
+#     longer word (see _bh_word), unless a letter, digit or underscore follows it.
 #   - bsc does not run the `define preprocessor on .bs files (checked), so no macro can
 #     assemble a name from pieces, and BH has no eval or string-to-name lookup.
 # Of bsc's library packages only Prelude and PrintType mention the Prelude's IO, and
 # PrintType only names the Handle type (tests/test_policy.py checks this against the
-# installed bsc). Still to come in PR 3: bsc runs with fixed flags and package path inside the
-# sandbox, and the Verilog it generates goes through check_hdl_source and hdl_guard (for
-# example a $readmemh path from mkRegFileLoad). The sandbox blocks the network only.
+# installed bsc, in CI too). Still to come in PR 3: bsc runs with fixed flags, package path
+# and a heap cap inside the sandbox, and the Verilog it generates goes through
+# check_hdl_source and hdl_guard. The sandbox blocks the network only.
 
 
 def _bh_word(alternatives: str) -> re.Pattern[str]:
-    return re.compile(r"(?<![A-Za-z_])(?:" + alternatives + r")(?![A-Za-z0-9_])")
+    """A refused name, also inside a longer word on its left: no left boundary is checked,
+    because bsc ends a number literal at the first letter that cannot belong to it, so
+    "0xaopenFile" and "1_openFile" reach openFile (both confirmed). On the right, a letter,
+    digit or underscore makes it another name."""
+    return re.compile(r"(?:" + alternatives + r")(?![A-Za-z0-9_])")
 
 
 _WS = r"[ \t\r\n]*"
@@ -414,9 +420,10 @@ def _bh_list(item: str) -> str:
     return "(?:" + item + _WS + "," + _WS + ")*(?:" + item + _WS + ")?"
 
 
-# In braces: the "{" keeps the blanks before it apart from the blanks before "#-}", so a
-# failing match stays linear.
-_BH_VERIPROPS = r"\{" + _WS + "(?:(?:noReady|alwaysEnabled)" + _WS + "," + _WS + ")*(?:(?:noReady|alwaysEnabled)" + _WS + r")?\}"
+# Every list sits in braces: the "{" keeps the blanks before it apart from the blanks before
+# "#-}", so a failing match stays linear. Only whole-interface properties are allowed (not
+# method lists such as alwaysReady = { result }).
+_BH_VERIPROPS = r"\{" + _WS + _bh_list("(?:noReady|alwaysEnabled)") + r"\}"
 _BH_CGPROP = r"(?:verilog|synthesize|alwaysReady|noReady|alwaysEnabled|bitBlast|scanInsert" + _WS + "=" + _WS + r"[0-9]+)"
 _BH_PRAGMA = re.compile(
     r"\{-#" + _WS + "(?:"
@@ -429,8 +436,10 @@ _BH_PRAGMA = re.compile(
 )
 _BH_PRAGMA_START = re.compile(r"\{-#")
 _BH_BAD_PRAGMA = (
-    "a {-# pragma other than verilog, noinline, ASSERT or properties without options/CLK/RSTN, "
-    "or with a comment or string inside (every '{-#' counts, also in comments and strings)"
+    "a {-# pragma other than verilog m [{ noReady, alwaysEnabled }], noinline, the two ASSERTs, "
+    "or properties m = { verilog, synthesize, alwaysReady, noReady, alwaysEnabled, bitBlast, "
+    "scanInsert = n }; nothing else may be inside, not even a comment or string (every '{-#' "
+    "counts, also in comments and strings)"
 )
 _BH_IO_NAMES = (
     "openFile", "hClose", "hFlush", "hGetBuffering", "hSetBuffering", "hGetChar", "hGetLine",
@@ -440,32 +449,40 @@ _BH_RULES: list[tuple[re.Pattern[str], str]] = [
     (_bh_word("|".join(_BH_IO_NAMES)),
      "file handles (openFile, hPutStr, stdout, ...) read and write host files during elaboration"),
     (_bh_word("foreign"), "foreign functions (bind to any Verilog module or C code)"),
-    (_bh_word("verilog"), "'verilog' outside a {-# verilog ... #-} pragma ('module verilog' imports any Verilog module)"),
+    (_bh_word("verilog"),
+     ("'verilog' outside an allowed {-# verilog ... #-} or {-# properties ... #-} pragma "
+      "('module verilog' imports any Verilog module)")),
     (_bh_word(r"primitive|prim[A-Z][A-Za-z0-9_']*"),
      "compiler primitives ('primitive' and prim* names: rename a signal such as primAddr)"),
+    # mkRegFileLoad "/etc/passwd" compiles to RegFileLoad #(.file("/etc/passwd")): a parameter,
+    # not a $readmemh the Verilog checks would see (confirmed). The image also has no
+    # file-loading Verilog modules (Dockerfile), so this is the first of two locks.
+    (_bh_word(r"[mM]k[A-Za-z0-9_']*Load[A-Za-z0-9_']*|[lL]oadFormat"),
+     "memories loaded from a file (mk...Load, loadFormat): initialise them in the design"),
     (re.compile(
-        r"\$(?:system|getenv|fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fflush"
-        r"|fgetc|ungetc|fgets|fscanf|fread|feof|ferror|fseek|ftell|frewind|dumpfile"
-        r"|readmem\w*|writemem\w*)(?![A-Za-z0-9_])",
+        r"\$(?:system|dumpfile|readmem\w*|writemem\w*|" + _FILE_TASKS + r")(?![A-Za-z0-9_])",
         re.ASCII,
     ), "$-tasks that open files, read the environment or run commands"),
 ]
 
 
 def _bh_without_pragmas(source: str) -> tuple[str, list[str]]:
-    """The source with each allowed pragma replaced by a space; a problem if any '{-#' is not one."""
+    """The source with each allowed pragma replaced by a space, and a problem if any '{-#'
+    does not start one. A bad '{-#' stays in the text, so the rules still read what follows."""
     parts: list[str] = []
     pos = 0
+    bad = False
     for start in _BH_PRAGMA_START.finditer(source):
         if start.start() < pos:
             continue
         pragma = _BH_PRAGMA.match(source, start.start())
         if not pragma:
-            return source, [_BH_BAD_PRAGMA]
+            bad = True
+            continue
         parts += [source[pos:start.start()], " "]
         pos = pragma.end()
     parts.append(source[pos:])
-    return "".join(parts), []
+    return "".join(parts), [_BH_BAD_PRAGMA] if bad else []
 
 
 def check_bh_source(rel_path: str, source: str) -> None:
@@ -474,7 +491,8 @@ def check_bh_source(rel_path: str, source: str) -> None:
     if problems:
         raise PolicyError(
             f"{rel_path}: refused for safety ({'; '.join(problems)}). The check reads comments "
-            "and strings too: rename or reword anything it matched there."
+            "and strings too, and finds a refused name also at the end of a longer word: rename "
+            "or reword anything it matched."
         )
 
 

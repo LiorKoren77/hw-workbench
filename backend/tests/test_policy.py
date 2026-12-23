@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib
+import os
 import pkgutil
 import re
 import shutil
@@ -481,9 +482,9 @@ def _bs(body: str) -> str:
 
 
 # The reason each rule gives, so every case below pins the rule that refuses it.
-_IO, _PRAGMA, _FOREIGN, _VERILOG, _PRIM, _TASK = (
+_IO, _PRAGMA, _FOREIGN, _VERILOG, _PRIM, _LOAD, _TASK = (
     "file handles", "pragma other than", "foreign functions", "'verilog' outside",
-    "compiler primitives", "-tasks that",
+    "compiler primitives", "loaded from a file", "-tasks that",
 )
 
 BH_BYPASSES = {
@@ -522,6 +523,10 @@ BH_BYPASSES = {
         x = P.openFile "/etc/passwd" P.ReadMode
     """),
     "digit_before_name": (_IO, 'h <- 1openFile "/tmp/x" (1WriteMode)'),
+    # Confirmed in the team review: bsc ended the literal 0xa at "o" and wrote a host file.
+    "hex_literal_before_name": (_IO, 'h <- k 0xaopenFile "/tmp/x" WriteMode'),
+    "underscore_literal_before_name": (_IO, 'h <- k 1_openFile "/tmp/x" WriteMode'),
+    "sized_literal_before_name": (_IO, "k 4'hahClose h"),
     "read_stdin_line": (_IO, "x = hGetLine stdin"),
     "write_stderr": (_IO, 'x = hPutStr stderr "leak"'),
     "name_in_comment_still_refused": (_IO, "-- openFile here is refused too\nx = 1"),
@@ -540,6 +545,20 @@ BH_BYPASSES = {
     "getenv_task": (_TASK, 'x = $getenv "ANTHROPIC_API_KEY"'),
     "readmem_task": (_TASK, '$readmemh "/etc/passwd" mem'),
     "dumpfile_task": (_TASK, '$dumpfile "/home/u/.bashrc"'),
+    # Confirmed: compiles to RegFileLoad #(.file("/etc/passwd")), with no $readmemh to see.
+    "regfile_load": (_LOAD, 'rf <- mkRegFileLoad "/etc/passwd" 0 15'),
+    "regfile_full_load_hex": (_LOAD, 'rf <- mkRegFileFullLoadHex "/etc/passwd"'),
+    "regfile_verilog_load": (_LOAD, 'rf <- vMkRegFileLoad "/etc/passwd" 0 15'),
+    "bram_core_load": (_LOAD, 'b <- mkBRAMCore1Load 16 False "/etc/passwd" False'),
+    "bram_load_format": (_LOAD, 'cfg = defaultValue { loadFormat = Hex "/etc/passwd" }'),
+    # A valid pragma becomes a space, so it can neither glue nor hide what is around it.
+    "pragma_adjacent_to_refused": (_FOREIGN, "x = y{-# verilog mkM #-}foreign evil :: Bit 32"),
+    "assert_pragma_then_open_file": (_IO, 'do{-# ASSERT fire when enabled #-}openFile "/tmp/x" WriteMode'),
+    "valid_then_invalid_pragma": (_PRAGMA, "{-# verilog mkM #-}\n{-# properties mkM = { options = { } } #-}"),
+    "valid_pragma_then_module_verilog": (_VERILOG, '{-# verilog mkM #-}\nmkI = module verilog "X" "CLK" { }'),
+    "bad_pragma_then_open_file": (_IO, '{-# synthesize mkM #-}\nx = openFile "/tmp/x"'),
+    "bad_pragma_in_comment": (_PRAGMA, "-- {-# options #-}\nx = 1"),
+    "bad_pragma_in_string": (_PRAGMA, 's = "{-# bad #-}"'),
 }
 
 
@@ -547,6 +566,21 @@ BH_BYPASSES = {
 def test_bh_bypass_refused(reason, src):
     with pytest.raises(PolicyError, match=re.escape(reason)):
         policy.check_write("bh/M.bs", _bs(src))
+
+
+@pytest.mark.parametrize("name", policy._BH_IO_NAMES)
+def test_bh_each_io_name_refused(name):
+    with pytest.raises(PolicyError, match=re.escape(_IO)):
+        check_bh_source("bh/M.bs", _bs(f"x = {name}"))
+
+
+def test_bh_bad_pragma_reports_only_the_pragma():
+    # A bad pragma once made the scan stop and read valid pragmas as code, adding a false
+    # "'verilog' outside" to the message.
+    with pytest.raises(PolicyError) as info:
+        check_bh_source("bh/M.bs", _bs("{-# verilog mkM #-}\n{-# synthesize mkM #-}"))
+    assert _PRAGMA in str(info.value)
+    assert _VERILOG not in str(info.value)
 
 
 @pytest.mark.parametrize(
@@ -664,6 +698,37 @@ BH_LEGIT = {
         mkN :: Module Ifc
         mkN = mkM
     """,
+    # The remaining pragma forms, and names that only look like refused ones.
+    "other_pragma_forms": """
+        data Op = Load | Store
+          deriving (Eq, Bits)
+
+        interface Ifc =
+          x :: Bit 4
+
+        {-# noinline inc dec #-}
+        inc :: Bit 4 -> Bit 4
+        inc v = v + 1
+        dec :: Bit 4 -> Bit 4
+        dec v = v - 1
+
+        {-# properties mkM = { verilog, alwaysEnabled, bitBlast, scanInsert = 1 } #-}
+        mkM :: Module Ifc
+        mkM = module
+          r :: Reg (Bit 4) <- mkReg 0
+          op :: Reg Op <- mkReg Load
+          rules
+            {-# ASSERT no implicit conditions #-}
+            "go": when True ==> do
+              r := if op == Load then inc r else dec r
+              op := if op == Load then Store else Load
+          interface Ifc
+            x = r
+
+        {-# verilog mkN { noReady, alwaysEnabled } #-}
+        mkN :: Module Ifc
+        mkN = mkM
+    """,
 }
 
 
@@ -672,7 +737,13 @@ def test_bh_legit_allowed(src):
     policy.check_write("bh/M.bs", _bs(src))
 
 
-@pytest.mark.skipif(shutil.which("bsc") is None, reason="bsc not installed")
+# CI runs these inside the image with HWWB_REQUIRE_BSC=1, where a missing bsc is a failure.
+needs_bsc = pytest.mark.skipif(
+    shutil.which("bsc") is None and not os.environ.get("HWWB_REQUIRE_BSC"), reason="bsc not installed"
+)
+
+
+@needs_bsc
 @pytest.mark.parametrize("src", BH_LEGIT.values(), ids=BH_LEGIT.keys())
 def test_bh_legit_compiles(src, tmp_path):
     (tmp_path / "M.bs").write_text(_bs(src))
@@ -693,19 +764,36 @@ def test_bs_files_are_writable(tmp_path):
                      check=policy.check_write)
 
 
-@pytest.mark.skipif(shutil.which("bsc") is None, reason="bsc not installed")
+def _bsc_root() -> Path:
+    bsc = shutil.which("bsc")
+    assert bsc, "bsc not on PATH"
+    return Path(bsc).resolve().parent.parent
+
+
+@needs_bsc
 def test_bsc_library_only_prelude_and_printtype_mention_io():
     # check_bh_source refuses the Prelude's IO names, which is enough only while no other
-    # library package wraps them under another name (review F1). PrintType only names the
-    # Handle type. A new bsc release that adds such a wrapper fails here.
-    libs = Path(shutil.which("bsc")).resolve().parent.parent / "lib" / "Libraries"
-    io = re.compile(
-        rb"Prelude\.(?:openFile|hPutStr|hPutStrLn|hClose|hFlush|hGetLine|hGetChar|hIsEOF"
-        rb"|hSetBuffering|hGetBuffering|stdin|stdout|stderr|Handle)\b"
-        rb"|prim\w*(?:Handle|File|Std)\w*"
-    )
+    # library package wraps them under another name. PrintType only names the Handle type.
+    # A new bsc release that adds such a wrapper fails here.
+    libs = _bsc_root() / "lib" / "Libraries"
+    names = "|".join((*policy._BH_IO_NAMES, "Handle")).encode()
+    io = re.compile(rb"Prelude\.(?:" + names + rb")\b|prim\w*(?:Handle|File|Std)\w*")
     users = sorted(
         bo.relative_to(libs).as_posix() for bo in libs.rglob("*.bo") if io.search(bo.read_bytes())
     )
     assert users == ["Prelude.bo", "PrintType.bo"]
     assert set(io.findall((libs / "PrintType.bo").read_bytes())) == {b"Prelude.Handle"}
+
+
+@needs_bsc
+def test_bsc_verilog_library_cannot_read_files():
+    # The Dockerfile deletes RegFileLoad.v and BRAM*Load.v, the only modules that $readmem a
+    # file named by a parameter; the .bs check also refuses mk...Load. Only fixed relative
+    # $dumpfile names in bsc's own test benches remain.
+    lib = _bsc_root() / "lib" / "Verilog"
+    assert (lib / "RegN.v").is_file()
+    readers = sorted(
+        v.name for v in lib.glob("*.v")
+        if re.search(rb"\$(?:readmem|writemem|fopen|system|getenv)", v.read_bytes())
+    )
+    assert readers == []

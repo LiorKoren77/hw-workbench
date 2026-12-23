@@ -30,8 +30,12 @@ mkTop = module
 BS
 bsc -verilog -u -g mkTop Top.bs </dev/null >bsc.log 2>&1 || { cat bsc.log; exit 1; }
 test -s mkTop.v
+# Yosys reads bsc's output with bsc's own Verilog library (mkReg becomes a RegN instance).
+yosys -q -p "read_verilog -I/opt/bsc/lib/Verilog mkTop.v /opt/bsc/lib/Verilog/RegN.v; hierarchy -top mkTop; prep" </dev/null >yosys.log 2>&1 \
+  || { cat yosys.log; exit 1; }
 
-# sby: a 4-bit counter. With depth 5 it reaches 5, so "c < 6" must PASS and "c < 5" must FAIL.
+# sby: a 4-bit counter. depth 6 checks steps 0..5, where c reaches 5: "c < 6" must PASS
+# and "c < 5" must FAIL.
 run_sby() { # $1 = bound, $2 = expected status
   cat > t.sv <<SV
 module t(input clk);
@@ -56,7 +60,7 @@ SBY
   sby -f t.sby </dev/null >sby.log 2>&1 || true
   grep -q "DONE ($2" sby.log || { cat sby.log; echo "expected $2 for bound $1"; exit 1; }
 }
-run_sby 7 PASS
+run_sby 6 PASS
 run_sby 5 FAIL
 echo "SMOKE-OK"
 }
