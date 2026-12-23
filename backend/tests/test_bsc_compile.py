@@ -471,6 +471,85 @@ def test_bsc_compiles_the_gcd_example(tmp_path):
     assert sorted(p.name for p in (tmp_path / "bh").iterdir()) == ["GCD.bs"]
 
 
+needs_cocotb = pytest.mark.skipif(
+    shutil.which("cocotb-config") is None and not os.environ.get("HWWB_REQUIRE_BSC"),
+    reason="cocotb not installed",
+)
+
+
+@needs_bsc
+@needs_cocotb
+def test_bsc_output_simulates_with_cocotb(tmp_path):
+    """bsc's Verilog in rtl_gen/, using a bsc library module (FIFO2), goes through the
+    design guard and builds and runs under verilator_sim, with the workspace's Makefile."""
+    from app.adapters.verilator_sim import VerilatorSimAdapter
+
+    _write(tmp_path, "bh/Q.bs", """
+        package Q where
+
+        import FIFO
+
+        interface Q =
+            put :: Bit 8 -> Action
+            get :: ActionValue (Bit 8)
+
+        {-# verilog mkQ #-}
+        mkQ :: Module Q
+        mkQ =
+          module
+            f :: FIFO (Bit 8) <- mkFIFO
+            interface
+              put v = f.enq v
+              get = do
+                  f.deq
+                  return f.first
+    """)
+    _, res = run_bsc(tmp_path, {"file": "bh/Q.bs"})
+    assert res.status == "passed", res
+    assert "FIFO2" in (tmp_path / "rtl_gen/mkQ.v").read_text()
+
+    tb = tmp_path / "tb_q"
+    tb.mkdir()
+    makefile = (REPO / "workspace/tb/Makefile").read_text()
+    makefile = makefile.replace("TOPLEVEL = soc_top", "TOPLEVEL = mkQ").replace("MODULE = test_soc", "MODULE = test_q")
+    (tb / "Makefile").write_text(makefile)
+    _write(tmp_path, "tb_q/test_q.py", """
+        import cocotb
+        from cocotb.clock import Clock
+        from cocotb.triggers import FallingEdge, RisingEdge
+
+        @cocotb.test()
+        async def fifo_roundtrip(dut):
+            cocotb.start_soon(Clock(dut.CLK, 10, unit="ns").start())
+            dut.RST_N.value = 0
+            dut.EN_put.value = 0
+            dut.EN_get.value = 0
+            for _ in range(3):
+                await RisingEdge(dut.CLK)
+            dut.RST_N.value = 1
+            await FallingEdge(dut.CLK)
+            assert dut.RDY_get.value == 0
+            assert dut.RDY_put.value == 1
+            dut.put_1.value = 0x5A
+            dut.EN_put.value = 1
+            await FallingEdge(dut.CLK)
+            dut.EN_put.value = 0
+            assert dut.RDY_get.value == 1
+            assert dut.get.value == 0x5A
+    """)
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r2", str(tmp_path), {"tb_dir": "tb_q", "coverage": False})]
+
+    out = asyncio.run(go())
+    sim = [x for x in out if isinstance(x, ToolRunResult)][-1]
+    log = "\n".join(str(x) for x in out if isinstance(x, str))
+    assert sim.status == "passed", (sim, log[-3000:])
+    assert sim.metadata["tests"]["passed"] == 1
+    assert "Checking 1 RTL file(s)" in log
+    assert "BSC_VERILOG_LIB=" in log and "VERILOG_SOURCES=" in log
+
+
 @needs_bsc
 def test_bsc_compiles_a_top_level_design_without_reading_the_workspace(tmp_path):
     _gcd(tmp_path, "GCD.bs")

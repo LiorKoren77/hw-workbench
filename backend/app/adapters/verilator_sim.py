@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
-from app.services.hdl_guard import check_design
+from app.services.hdl_guard import bsc_verilog_lib, check_design
 from app.services.sandbox import (
     SandboxError,
     kill_process_group,
@@ -44,6 +44,29 @@ class WaveformPreview:
     error: str = ""  # set when slicing failed
 
 WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
+
+# The RTL every simulation compiles: hand-written SystemVerilog and Verilog, and bsc's
+# output. The adapter checks these files and then gives make this exact list
+# (VERILOG_SOURCES=... on make's command line overrides the Makefile's own wildcard), so
+# the build compiles what the guard parsed, in the same order. Dot files are skipped, as
+# make's $(wildcard) skips them when the Makefile is run by hand.
+SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
+# A path make passes on without splitting or expanding it: no space, $, quote, #, ...
+_MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
+
+
+def sim_sources(tb_dir: Path) -> list[Path]:
+    """The RTL files the testbench build compiles, in order."""
+    return [
+        p for d, pattern in SIM_SOURCE_GLOBS
+        for p in sorted((tb_dir.parent / d).glob(pattern))
+        if not p.name.startswith(".")
+    ]
+
+
+def unsafe_for_make(paths: list[Path]) -> list[str]:
+    """Paths make would split or expand, so the build would not get them as checked."""
+    return [str(p) for p in paths if not _MAKE_SAFE_PATH.fullmatch(str(p))]
 
 
 class VerilatorSimAdapter(ToolAdapter):
@@ -82,12 +105,22 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        # The testbench Makefile compiles $(CURDIR)/../rtl/*.sv: check those files, as
-        # Verilator parses them, before anything is compiled or run.
-        sources = sorted((tb_dir.parent / "rtl").glob("*.sv"))
+        # Check the files the build compiles, as Verilator parses them (with bsc's library
+        # on the search path), before anything is compiled or run.
+        sources = sim_sources(tb_dir)
+        lib = bsc_verilog_lib()
+        unsafe = unsafe_for_make(sources + ([lib] if lib is not None else []))
+        if unsafe:
+            msg = ("Rename these files (letters, digits and _ . + - only), so make gets "
+                   "them as checked: " + ", ".join(unsafe[:8]))
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
         try:
-            problems = await check_design(Path(workspace_dir), tb_dir, sources)
+            problems = await check_design(
+                Path(workspace_dir), tb_dir, sources, [lib] if lib is not None else None
+            )
         except SandboxError as exc:
             problems = [str(exc)]
         except FileNotFoundError as exc:
@@ -106,7 +139,12 @@ class VerilatorSimAdapter(ToolAdapter):
             "SIM=verilator",
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
+            # Exactly the files the guard checked; overrides the Makefile's VERILOG_SOURCES.
+            "VERILOG_SOURCES=" + " ".join(str(p) for p in sources),
         ]
+        if lib is not None:
+            # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
+            cmd.append(f"BSC_VERILOG_LIB={lib}")
         if cfg.testcase:
             cmd.append(f"COCOTB_TESTCASE={cfg.testcase}")  # TESTCASE is deprecated in cocotb 2.x
         yield f"[verilator] Running: {' '.join(cmd)}"

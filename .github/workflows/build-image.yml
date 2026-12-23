@@ -68,8 +68,8 @@ jobs:
             --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -p no:cacheprovider tests/test_bsc_compile.py \
-            tests/test_formal_check.py tests/test_policy.py \
-            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py"
+            tests/test_formal_check.py tests/test_policy.py tests/test_hdl_guard.py \
+            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py"
 
       # Push the very image that passed the smoke test; no second build that could differ from it.
       - name: Push image
