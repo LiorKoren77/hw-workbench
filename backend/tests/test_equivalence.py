@@ -123,7 +123,7 @@ def test_bsc_gcd_injected_bug_is_found(gcd_ws):
 @needs_bsc
 @needs_sby
 def test_bsc_gcd_miter_is_not_vacuous(gcd_ws):
-    _, res = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover"})
+    _, res = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover", "depth": 6})
     assert res.status == "passed", res
     assert res.metadata["unreached_covers"] == []
 
@@ -142,6 +142,6 @@ def test_bsc_gcd_vacuous_miter_passes_bmc_but_fails_cover(gcd_ws):
 
     _, bmc = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "bmc", "depth": 6})
     assert bmc.status == "passed", bmc
-    _, cover = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover"})
+    _, cover = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover", "depth": 6})
     assert cover.status == "failed", cover
     assert len(cover.metadata["unreached_covers"]) == 2, cover.metadata

@@ -38,13 +38,13 @@ Then `verilator_lint` with `files` set to the two designs and the miter, and fix
 
 `formal_check` with `files` (bsc's `.v`, the other design, the miter), `top` (the miter), `mode: "bmc"`, `depth: 6`.
 
-- Keep the depth small. Finding a difference is fast, but showing there is none up to a depth gets much slower as the depth grows with datapaths (on the example: depth 6 ~1 s, 8 ~10 s, 10 ~80 s; the time limit is 230 s). The proof in step 4 covers every depth anyway.
+- Keep the depth small. Finding a difference is fast, but showing there is none up to a depth gets much slower as the depth grows with datapaths (on the example: depth 6 ~1 s, 8 ~10 s, 10 ~80 s; the time limit is 230 s). The proof in step 5 covers every depth anyway.
 - PASS here only means no difference in the first `depth` cycles. Say so if you stop here.
 - FAIL: go to step 6.
 
 ## 4. Not vacuous: cover
 
-`formal_check` with `mode: "cover"` (same files and top). Every cover must be reached. If one is not, the assumptions or the reset rule out real behaviour: fix the miter (never the designs) before trusting any PASS. Run this once per new or changed miter.
+`formal_check` with `mode: "cover"` (same files and top) and a small `depth`: the fewest cycles one call needs to start and finish for some inputs, plus a couple (6 for the example). Not the default 20: a cover that cannot be reached makes the solver search every one of those cycles, which on a datapath runs into the time limit. Every cover must be reached. If one is not, the assumptions or the reset rule out real behaviour: fix the miter (never the designs) before trusting any PASS. Run this once per new or changed miter.
 
 ## 5. The proof: PDR
 
@@ -63,7 +63,7 @@ The result gives the failing assert's `file:line` (which output differs) and `me
 3. If you need internal signals, rerun with `trace_signals` naming them (e.g. `bsv.x`, `hand.y`).
 4. Decide where the bug is: in one of the designs (say which, and the line), or in the miter (a wrong port mapping, or an input the real callers never drive, which needs an assume you can justify). Report before changing anything.
 
-To show that the check has teeth (only when the user asks): never edit the real design for this. Copy it to `formal/<name>_mutant.v` (same module name), change one thing in the copy, and run the BMC of step 3 with the copy in `files` in place of the original. Show the FAIL and the table. The original is never touched, so nothing is left broken if the request stops early; say the mutant file can be deleted.
+To show that the check has teeth (only when the user asks): never edit the real design for this. Copy it to `formal/<name>_mutant.v` or `.sv` (the same extension as the original, which decides how it is parsed; the same module name), change one thing in the copy, and run the BMC of step 3 with the copy in `files` in place of the original. Show the FAIL and the table. The original is never touched, so nothing is left broken if the request stops early; say the mutant file can be deleted.
 
 ## 7. Report
 

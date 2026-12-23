@@ -7,7 +7,7 @@
 //     mode=bmc depth=6                     a quick search for a difference (deeper BMC
 //                                          gets slow fast: depth 8 ~10 s, depth 10 ~80 s)
 //     mode=prove engine=abc_pdr            the proof, for every cycle (~1 s)
-//     mode=cover                           the check is not vacuous: a computation
+//     mode=cover depth=6                   the check is not vacuous: a computation
 //                                          starts and finishes with a non-zero result
 module eq_gcd (
     input wire        clk,
