@@ -18,7 +18,7 @@ import re
 from pathlib import PurePosixPath
 
 # EDA adapters the agent may call (each must also be enabled in tools.yaml).
-AGENT_EDA_TOOLS = frozenset({"soc_generator", "verilator_lint", "verilator_sim"})
+AGENT_EDA_TOOLS = frozenset({"bsc_compile", "soc_generator", "verilator_lint", "verilator_sim"})
 
 
 class PolicyError(PermissionError):
@@ -397,9 +397,10 @@ def check_hdl_source(rel_path: str, source: str) -> None:
 #     assemble a name from pieces, and BH has no eval or string-to-name lookup.
 # Of bsc's library packages only Prelude and PrintType mention the Prelude's IO, and
 # PrintType only names the Handle type (tests/test_policy.py checks this against the
-# installed bsc, in CI too). Still to come in PR 3: bsc runs with fixed flags, package path
-# and a heap cap inside the sandbox, and the Verilog it generates goes through
-# check_hdl_source and hdl_guard. The sandbox blocks the network only.
+# installed bsc, in CI too). The bsc_compile adapter runs this check again on every .bs bsc
+# can import, then runs bsc with fixed flags and package path, a heap cap, no network and
+# (Landlock) no host files beyond the toolchain and the design; its Verilog goes through
+# check_hdl_source before it reaches rtl_gen/.
 
 
 def _bh_word(alternatives: str) -> re.Pattern[str]:

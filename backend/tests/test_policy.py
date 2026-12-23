@@ -790,12 +790,16 @@ def test_bsc_library_only_prelude_and_printtype_mention_io():
 @needs_bsc
 def test_bsc_verilog_library_cannot_read_files():
     # The Dockerfile deletes RegFileLoad.v and BRAM*Load.v, the only modules that $readmem a
-    # file named by a parameter; the .bs check also refuses mk...Load. Only fixed relative
-    # $dumpfile names in bsc's own test benches remain.
+    # file named by a parameter (the .bs check also refuses mk...Load), and main.v, which takes
+    # its dump file name from a plusarg. Only fixed relative $dumpfile names remain.
     lib = _bsc_root() / "lib" / "Verilog"
     assert (lib / "RegN.v").is_file()
+    assert not (lib / "main.v").exists()
     readers = sorted(
         v.name for v in lib.glob("*.v")
-        if re.search(rb"\$(?:readmem|writemem|fopen|system|getenv)", v.read_bytes())
+        if re.search(rb"\$(?:readmem|writemem|fopen|fwrite|fdisplay|fscanf|fgets|system|getenv"
+                     rb"|test\$plusargs|value\$plusargs)", v.read_bytes())
     )
     assert readers == []
+    dumps = {m for v in lib.glob("*.v") for m in re.findall(rb"\$dumpfile\s*\(\s*([^)]*)\)", v.read_bytes())}
+    assert dumps and all(re.fullmatch(rb'"[A-Za-z0-9_]+\.[a-z]+"', d) for d in dumps), dumps
