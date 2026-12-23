@@ -130,15 +130,19 @@ async def check_design(
     workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None
 ) -> list[str]:
     """Parse sources the way the testbench build does (same directory, same language
-    flags, same ``-y`` library directories) and return what makes the design unsafe to
-    run; [] means it may run. A module found in a library directory is read like any
-    other file: outside the workspace, it must be a trusted library file."""
+    flags, same ``-y`` library directories, assertions on) and return what makes the
+    design unsafe to run; [] means it may run. A module found in a library directory is
+    read like any other file: outside the workspace, it must be a trusted library file."""
     if not sources:
         return []
     with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir:
         libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
         cmd = [
             "verilator", "--xml-only", "--sv", "--timing",
+            # Without these two the parse drops assertions and covers, with any $system in
+            # them, that the build compiles (a cover needs both). Always on: a run without
+            # coverage only compiles less than what is checked here.
+            "--assert", "--coverage",
             "-Wno-fatal", "-Wno-lint", "-Wno-style",
             "--Mdir", mdir, *libs, *[str(p) for p in sources],
         ]

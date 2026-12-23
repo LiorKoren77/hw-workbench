@@ -112,3 +112,24 @@ def test_clear_stale_outputs(tmp_path):
     VerilatorSimAdapter()._clear_stale_outputs(tb)
     assert not any(f.exists() for f in stale)
     assert all(f.exists() for f in keep)
+
+
+def test_failed_assertion_is_a_diagnostic():
+    """The line a failed RTL assertion prints while the simulation runs."""
+    sources = [Path("/ws/rtl/ram.sv"), Path("/ws/rtl/two.v"), Path("/ws/rtl_gen/two.v")]
+
+    def parse(line):
+        d = VerilatorSimAdapter()._parse_diagnostic(line, sources)
+        return d and (d.severity, d.file, d.line, d.message)
+
+    assert parse("[144000] %Error: ram.sv:37: Assertion failed in soc_top.u_ram_0.sva: 'assert' failed.") == (
+        "error", "/ws/rtl/ram.sv", 37, "Assertion failed in soc_top.u_ram_0.sva: 'assert' failed.")
+    # $timeformat's units; $fatal; a message with colons
+    assert parse("[35.00 ns] %Fatal: ram.sv:4: Assertion failed in top: a is 3: bad") == (
+        "error", "/ws/rtl/ram.sv", 4, "Assertion failed in top: a is 3: bad")
+    # The line names the file without its directory: left alone unless one source matches.
+    assert parse("[1] %Error: two.v:4: Assertion failed in two: x")[1] == "two.v"
+    assert parse("[1] %Error: inc.svh:4: Assertion failed in top: x")[1] == "inc.svh"
+    # Compile messages are unchanged, and so is a line that only quotes one.
+    assert parse("%Error: /ws/rtl/ram.sv:37: Verilog $stop") == ("error", "/ws/rtl/ram.sv", 37, "Verilog $stop")
+    assert parse("  12.00ns INFO  test  [1] %Error: ram.sv:4: Assertion failed in top: x") is None

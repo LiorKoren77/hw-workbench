@@ -15,6 +15,7 @@ from app.services.sandbox import (
     kill_process_group,
     resolve_in_workspace,
     spawn_contained,
+    tool_env,
     without_network,
 )
 from app.services.tool_jail import heavy_tool_slot
@@ -27,6 +28,8 @@ from app.services.waveform_slicer import slice_waveform_tail
 VERILATOR_DIAG_RE = re.compile(
     r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d+)(?::\d+)?:\s+(.*)$"
 )
+# What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
+ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d+): (Assertion failed in .*)$")
 
 
 class VerilatorSimParams(BaseModel):
@@ -168,7 +171,7 @@ class VerilatorSimAdapter(ToolAdapter):
             async for raw_line in proc.stdout:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 yield line
-                if diag := self._parse_diagnostic(line):
+                if diag := self._parse_diagnostic(line, sources):
                     diagnostics.append(diag)
             rc = await proc.wait()
         finally:
@@ -227,13 +230,27 @@ class VerilatorSimAdapter(ToolAdapter):
         # run cannot be cut off from the network; run() reports both.
         # No network: the testbench is Python the agent may have written.
         # Own process group + minimal env (no API keys); killed by the run's process_scope.
+        # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
+        # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
+        # command line it would replace the Makefile's own flags.
         return await spawn_contained(
             without_network(cmd),
+            env={**tool_env(), "EXTRA_ARGS": "--assert"},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
 
-    def _parse_diagnostic(self, line: str) -> Diagnostic | None:
+    def _parse_diagnostic(self, line: str, sources: list[Path]) -> Diagnostic | None:
+        if match := ASSERTION_RE.match(line):
+            name, line_no, text = match.groups()
+            # Verilator prints the file without its directory here.
+            paths = [str(p) for p in sources if p.name == name]
+            return Diagnostic(
+                severity="error",
+                file=paths[0] if len(paths) == 1 else name,
+                line=int(line_no),
+                message=text,
+            )
         match = VERILATOR_DIAG_RE.match(line)
         if not match:
             return None

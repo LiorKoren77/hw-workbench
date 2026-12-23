@@ -129,6 +129,38 @@ def test_check_design_refuses_system_and_names_the_file(tmp_path):
     assert any("soc_top.sv" in p and "$system" in p for p in problems), problems
 
 
+# Verilator drops an assertion, with its action block, from a design parsed without --assert
+# (a cover: without --coverage too), so the guard must parse with both, as the build does.
+IN_ASSERTIONS = {
+    "assert_else": 'always_ff @(posedge clk) assert (rst_n) else $system("id");',
+    "assert_pass": 'always_ff @(posedge clk) assert (rst_n) $system("id");',
+    "assert_condition": 'always_ff @(posedge clk) assert ($system("id") == 0);',
+    "assert_deferred": 'always_comb assert #0 (rst_n) else $system("id");',
+    "assert_final": 'always_comb assert final (rst_n) else $system("id");',
+    "assert_property": 'assert property (@(posedge clk) rst_n) else $system("id");',
+    "assert_fopen": 'integer fd; always_ff @(posedge clk) assert (rst_n) else fd = $fopen("/tmp/x");',
+    "assert_inline_c": 'always_ff @(posedge clk) assert (rst_n) else $c("system(0);");',
+    "assume_else": 'always_ff @(posedge clk) assume (rst_n) else $system("id");',
+    "assume_property": 'assume property (@(posedge clk) rst_n) else $system("id");',
+    "cover_action": 'always_ff @(posedge clk) cover (rst_n) $system("id");',
+    "cover_condition": 'always_ff @(posedge clk) cover ($system("id") == 0);',
+    "cover_property": 'cover property (@(posedge clk) rst_n) $system("id");',
+    "unique_case": 'always_comb unique case (rst_n) 1\'b1: $system("id"); default: ; endcase',
+}
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize("body", IN_ASSERTIONS.values(), ids=IN_ASSERTIONS.keys())
+def test_check_design_sees_into_assertions(tmp_path, monkeypatch, body):
+    monkeypatch.setattr(hdl_guard, "check_hdl_source", lambda *a: None)  # the parse alone must show it
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "rtl/top.sv").write_text(f"module top(input logic clk, input logic rst_n);\n{body}\nendmodule\n")
+    problems = _check(tmp_path, tmp_path / "tb")
+    assert any("top.sv:2: $" in p for p in problems), problems
+
+
 @needs_verilator
 @pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
 def test_check_design_runs_source_check_on_includes(tmp_path):
@@ -189,6 +221,7 @@ def test_sim_sources_match_the_testbench_makefile():
         + " ".join(f"$(CURDIR)/../{d}/{g}" for d, g in SIM_SOURCE_GLOBS) + ")"
     ]
     assert "EXTRA_ARGS += -y $(BSC_VERILOG_LIB)" in live
+    assert any(ln.startswith("EXTRA_ARGS += --assert ") for ln in live)
 
 
 def test_unsafe_for_make():
@@ -260,6 +293,24 @@ def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
     seen = _capture_sim_cmd(tmp_path, monkeypatch, None)
     assert seen["lib_dirs"] is None
     assert not any(a.startswith("BSC_VERILOG_LIB") for a in seen["cmd"])
+
+
+def test_sim_turns_assertions_on_through_the_environment(monkeypatch):
+    """In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command
+    line it would replace the Makefile's."""
+    from app.adapters import verilator_sim
+
+    seen = {}
+
+    async def spawn(cmd, **kw):
+        seen.update(kw, cmd=cmd)
+
+    monkeypatch.setenv("SOME_API_KEY", "secret")
+    monkeypatch.setattr(verilator_sim, "without_network", lambda c: c)
+    monkeypatch.setattr(verilator_sim, "spawn_contained", spawn)
+    asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(["make", "-C", "tb"]))
+    assert seen["cmd"] == ["make", "-C", "tb"]
+    assert seen["env"] == {**sandbox.tool_env(), "EXTRA_ARGS": "--assert"}  # and still no secrets
 
 
 def test_sim_refuses_a_source_name_make_would_split(tmp_path, monkeypatch):

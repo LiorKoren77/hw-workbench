@@ -1,7 +1,7 @@
 SIM ?= verilator
 TOPLEVEL_LANG ?= verilog
 
-EXTRA_ARGS += --sv --timing -Wall --trace --trace-fst --trace-structs
+EXTRA_ARGS += --assert --sv --timing -Wall --trace --trace-fst --trace-structs
 ifeq ($(RTL_COVERAGE),1)
     EXTRA_ARGS += --coverage
 endif

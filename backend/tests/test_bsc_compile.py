@@ -550,6 +550,48 @@ def test_bsc_output_simulates_with_cocotb(tmp_path):
     assert "BSC_VERILOG_LIB=" in log and "VERILOG_SOURCES=" in log
 
 
+@needs_cocotb
+def test_violated_rtl_assertion_fails_the_simulation(tmp_path):
+    """The cocotb test itself passes; only the RTL's own assertion sees the bad value. The
+    Makefile here lacks --assert: the adapter turns assertions on for any testbench."""
+    from app.adapters.verilator_sim import VerilatorSimAdapter
+
+    _write(tmp_path, "rtl/chk.sv", """
+        module chk(input logic clk, input logic [3:0] a);
+            always_ff @(posedge clk) begin
+                holds: assert (a != 4'd8);
+                no_nine: assert (a != 4'd9) else $error("a is %0d", a);
+            end
+        endmodule
+    """)
+    makefile = (REPO / "workspace/tb/Makefile").read_text().replace("--assert ", "")
+    makefile = makefile.replace("TOPLEVEL = soc_top", "TOPLEVEL = chk").replace("MODULE = test_soc", "MODULE = test_a")
+    _write(tmp_path, "tb/Makefile", makefile)
+    _write(tmp_path, "tb/test_a.py", """
+        import cocotb
+        from cocotb.clock import Clock
+        from cocotb.triggers import ClockCycles
+
+        @cocotb.test()
+        async def drives_nine(dut):
+            dut.a.value = 9
+            cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+            await ClockCycles(dut.clk, 3)
+    """)
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r3", str(tmp_path), {"coverage": False})]
+
+    out = asyncio.run(go())
+    log = "\n".join(str(x) for x in out if isinstance(x, str))
+    assert out[-1].status == "failed", (out[-1], log[-3000:])
+    chk = tmp_path / "rtl/chk.sv"
+    line = 1 + chk.read_text().splitlines().index(next(ln for ln in chk.read_text().splitlines() if "no_nine" in ln))
+    first = out[-1].diagnostics[0]
+    assert (first.severity, first.file, first.line) == ("error", str(chk), line), (out[-1], log[-3000:])
+    assert "no_nine" in first.message and "a is 9" in first.message
+
+
 @needs_bsc
 def test_bsc_compiles_a_top_level_design_without_reading_the_workspace(tmp_path):
     _gcd(tmp_path, "GCD.bs")
