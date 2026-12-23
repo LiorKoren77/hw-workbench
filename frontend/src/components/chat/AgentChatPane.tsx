@@ -3,7 +3,8 @@ import { API_BASE } from "../../services/config";
 
 // Tools that change files in the explorer: the tree is re-fetched as soon as one succeeds.
 // bsc_compile writes rtl_gen/<module>.v. The tree is also re-fetched once when a reply
-// ends, if any tool ran, for files other tools leave (verilator_sim's dump.fst, ...).
+// ends, if a tool started after the last re-fetch: files other tools leave
+// (verilator_sim's dump.fst, ...), failed runs, and runs stopped before their end.
 const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator", "bsc_compile"]);
 
 type ToolStep = {
@@ -57,6 +58,9 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
+  // Leaving the page mid-reply closes the stream.
+  useEffect(() => () => abortRef.current?.abort(), []);
+
   const updateLastAgentMessage = (updater: (msg: ChatItem) => ChatItem) => {
     setMessages((prev) => {
       const next = [...prev];
@@ -70,7 +74,9 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
 
   const send = async () => {
     const prompt = input.trim();
-    if (!prompt || loading) return;
+    // abortRef is set synchronously, so a second Enter before React re-renders with
+    // loading=true cannot start a second stream.
+    if (!prompt || loading || abortRef.current) return;
 
     const userMsg: ChatItem = { role: "user", text: prompt };
     const historyForApi = [...messages, userMsg]
@@ -87,7 +93,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
 
     const controller = new AbortController();
     abortRef.current = controller;
-    let anyToolEnded = false;
+    let refreshDue = false;
 
     try {
       const res = await fetch(`${API_BASE}/api/agent/chat`, {
@@ -122,6 +128,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
           const event = JSON.parse(dataLine.slice(6));
 
           if (event.type === "tool_start") {
+            refreshDue = true;
             const stepId = `${event.step}-${event.tool}-${Date.now()}`;
             updateLastAgentMessage((msg) => ({
               ...msg,
@@ -148,7 +155,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
               return { ...msg, steps };
             });
           } else if (event.type === "tool_end") {
-            anyToolEnded = true;
+            refreshDue = true;
             const ok = Boolean(event.result?.ok);
             const summary =
               event.result?.summary ||
@@ -172,6 +179,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
 
             if (ok && FILE_MUTATING_TOOLS.has(event.tool)) {
               onWorkspaceChanged?.();
+              refreshDue = false;
             }
           } else if (event.type === "thinking") {
             updateLastAgentMessage((msg) => ({
@@ -199,9 +207,12 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
         }));
       }
     } finally {
+      // Closes the stream if we stopped reading early (a malformed frame); a no-op once
+      // it has ended.
+      controller.abort();
+      if (abortRef.current === controller) abortRef.current = null;
       setLoading(false);
-      abortRef.current = null;
-      if (anyToolEnded) {
+      if (refreshDue) {
         onWorkspaceChanged?.();
       }
     }
