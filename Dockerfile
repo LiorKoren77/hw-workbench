@@ -110,7 +110,11 @@ RUN test "$(uname -m)" = x86_64 || { echo "bsc: only x86_64 is supported"; exit 
     && mkdir /opt/bsc && tar xzf /tmp/bsc.tgz -C /opt/bsc --strip-components=1 --no-same-owner \
     && chown -R root:root /opt/bsc \
     && cd /opt/bsc \
-    && rm -rf doc ReleaseNotes.* bin/bluetcl bin/core/bluetcl lib/Bluesim lib/tcllib lib/VPI lib/Verilog.Quartus lib/Verilog.Vivado
+    && rm -rf /tmp/bsc.tgz doc ReleaseNotes.* bin/bluetcl bin/core/bluetcl lib/Bluesim lib/tcllib lib/VPI lib/Verilog.Quartus lib/Verilog.Vivado \
+    # The only library modules that $readmem a file named by a parameter (mkRegFileLoad,
+    # mkBRAM*Load): with them gone, no design can make the simulator read a host file this way.
+    && rm lib/Verilog/RegFileLoad.v lib/Verilog/BRAM1Load.v lib/Verilog/BRAM1BELoad.v lib/Verilog/BRAM2Load.v lib/Verilog/BRAM2BELoad.v \
+    && ! grep -lE '[$](readmem|writemem|fopen|system|getenv)' lib/Verilog/*.v
 
 # --- Final runtime image ---
 FROM python:3.12-slim-bookworm AS runtime
