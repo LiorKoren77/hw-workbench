@@ -702,8 +702,10 @@ def test_bsc_library_only_prelude_and_printtype_mention_io():
     io = re.compile(
         rb"Prelude\.(?:openFile|hPutStr|hPutStrLn|hClose|hFlush|hGetLine|hGetChar|hIsEOF"
         rb"|hSetBuffering|hGetBuffering|stdin|stdout|stderr|Handle)\b"
-        rb"|prim(?:OpenFile|WriteHandle|ReadHandle\w*|CloseHandle|FlushHandle)"
+        rb"|prim\w*(?:Handle|File|Std)\w*"
     )
-    users = sorted(bo.name for bo in libs.glob("*.bo") if io.search(bo.read_bytes()))
+    users = sorted(
+        bo.relative_to(libs).as_posix() for bo in libs.rglob("*.bo") if io.search(bo.read_bytes())
+    )
     assert users == ["Prelude.bo", "PrintType.bo"]
     assert set(io.findall((libs / "PrintType.bo").read_bytes())) == {b"Prelude.Handle"}
