@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "../../services/config";
 
-const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator"]);
+// Tools that change files in the explorer: the tree is re-fetched as soon as one succeeds.
+// bsc_compile writes rtl_gen/<module>.v. The tree is also re-fetched once when a reply
+// ends, if any tool ran, for files other tools leave (verilator_sim's dump.fst, ...).
+const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator", "bsc_compile"]);
 
 type ToolStep = {
   id: string;
@@ -84,6 +87,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
 
     const controller = new AbortController();
     abortRef.current = controller;
+    let anyToolEnded = false;
 
     try {
       const res = await fetch(`${API_BASE}/api/agent/chat`, {
@@ -144,6 +148,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
               return { ...msg, steps };
             });
           } else if (event.type === "tool_end") {
+            anyToolEnded = true;
             const ok = Boolean(event.result?.ok);
             const summary =
               event.result?.summary ||
@@ -196,6 +201,9 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
     } finally {
       setLoading(false);
       abortRef.current = null;
+      if (anyToolEnded) {
+        onWorkspaceChanged?.();
+      }
     }
   };
 
