@@ -234,7 +234,7 @@ def test_simulations_per_request_are_capped(patch_loop, tmp_path, monkeypatch):
     events = _collect(_turn(tmp_path))
     assert len(tool.calls) == 6
     refused = [e for e in events if e["type"] == "tool_end" and e["result"].get("ok") is False]
-    assert len(refused) == 14 and "6 simulations and bsc compiles per request" in refused[0]["result"]["error"]
+    assert len(refused) == 14 and "6 simulations, bsc compiles and formal checks per request" in refused[0]["result"]["error"]
     # The model is told about every refused call, and the turn still ends with its answer.
     assert len(session.results) == 20
     assert events[-1] == {"type": "message", "text": "done"}

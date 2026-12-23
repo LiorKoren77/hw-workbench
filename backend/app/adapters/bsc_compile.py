@@ -26,10 +26,6 @@ import logging
 import os
 import re
 import secrets
-import shutil
-import stat
-import sys
-import tempfile
 import time
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -49,6 +45,15 @@ from app.services.sandbox import (
     tool_env,
     without_network,
 )
+from app.services.tool_jail import (
+    CappedOutput,
+    heavy_tool_slot,
+    jailed,
+    new_run_dir,
+    read_regular,
+    remove_tree,
+)
+from app.services.tool_jail import no_symlink_between as _no_symlink_between
 
 logger = logging.getLogger(__name__)
 
@@ -66,15 +71,17 @@ MAX_VERILOG_FILES = 64
 MAX_VERILOG_TOTAL = 32 * 1024 * 1024  # all generated .v files of one run
 MAX_LOG_LINES = 2000                  # bsc output kept and streamed; the rest is counted
 MAX_LINE_CHARS = 2000
-_READ_CHUNK = 64 * 1024
 
 _PACKAGE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.bs")
 _MODULE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.v")
 _LOC_RE = re.compile(r'^(Error|Warning): "([^"]+)", line (\d+), column (\d+): \((\w+)\)\s*$')
 _BARE_RE = re.compile(r"^(Error|Warning): (.*)$")
 
-# One compile at a time: each bsc may use HEAP_CAP of the container's memory.
-_compile_slots = asyncio.Semaphore(1)
+# One compile (or formal check) at a time: each bsc may use HEAP_CAP of the container's memory.
+_compile_slots = heavy_tool_slot
+# Kept under these names for the tests.
+_read_regular = read_regular
+_remove_tree = remove_tree
 
 
 class BscCompileParams(BaseModel):
@@ -146,62 +153,6 @@ def bsc_command(bsc: str, run: str, file_name: str, top: str | None) -> list[str
     if top:
         cmd += ["-g", top]
     return [*cmd, f"{run}/src/{file_name}"]
-
-
-def jailed(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
-    """cmd under landlock_exec: it can read ro, write rw, and reach nothing else."""
-    args = [sys.executable, "-I", landlock_exec.__file__]
-    for flag, paths in (("--ro", ro), ("--rw", rw)):
-        for p in paths:
-            args += [flag, str(p)]
-    return [*args, "--", *cmd]
-
-
-# ---------------- files ----------------
-
-def _no_symlink_between(root: Path, rel: str) -> bool:
-    p = root
-    for part in Path(rel).parts:
-        p = p / part
-        if p.is_symlink():
-            return False
-    return True
-
-
-def _read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
-    """The bytes of a regular file, not following a link at its last component and never
-    blocking on a FIFO. Raises ValueError for anything else or a file over limit."""
-    shown = os.path.basename(name)
-    try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
-    except OSError as exc:
-        raise ValueError(f"{shown}: cannot be opened as a regular file ({exc.strerror})") from exc
-    with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{shown}: not a regular file")
-        data = f.read(limit + 1)
-    if len(data) > limit:
-        raise ValueError(f"{shown}: larger than {limit // 1024} KiB")
-    return data
-
-
-def _remove_tree(path: Path) -> None:
-    """Remove a run directory, also what the run made unreadable (chmod 000); links are
-    removed, never followed. A failure is logged, not raised."""
-    stack = [str(path)]
-    while stack:
-        d = stack.pop()
-        if os.path.islink(d) or not os.path.isdir(d):
-            continue
-        try:
-            os.chmod(d, 0o700)
-            stack += [e.path for e in os.scandir(d) if e.is_dir(follow_symlinks=False)]
-        except OSError:
-            pass
-    shutil.rmtree(path, ignore_errors=True)
-    if os.path.lexists(path):
-        logger.warning("could not remove bsc run directory %s", path)
 
 
 class BscCompileAdapter(ToolAdapter):
@@ -292,15 +243,7 @@ class BscCompileAdapter(ToolAdapter):
         return top, sources
 
     def _new_run_dir(self, root: Path, run_id: str) -> Path:
-        if not _no_symlink_between(root, BUILD_DIR):
-            raise ValueError(f"{BUILD_DIR} must not be a symbolic link")
-        parent = root / BUILD_DIR
-        parent.mkdir(parents=True, exist_ok=True)
-        safe = re.sub(r"[^A-Za-z0-9_-]", "_", run_id)[:32] or "run"
-        run_dir = Path(tempfile.mkdtemp(prefix=f"{safe}-", dir=parent))
-        for sub in ("src", "out/bo", "out/v", "out/tmp"):
-            (run_dir / sub).mkdir(parents=True)
-        return run_dir
+        return new_run_dir(root, BUILD_DIR, run_id, ("src", "out/bo", "out/v", "out/tmp"))
 
     async def _compile(
         self, run_id: str, root: Path, run_dir: Path, home: Path, cfg: BscCompileParams,
@@ -329,42 +272,22 @@ class BscCompileAdapter(ToolAdapter):
             yield self._failed(run_id, msg)
             return
 
-        lines: list[str] = []
-        dropped = 0
-        timed_out = False
+        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS)
         deadline = time.monotonic() + COMPILE_TIMEOUT_S
         try:
             assert proc.stdout is not None
-            pending = b""
-            while True:
-                try:
-                    chunk = await asyncio.wait_for(proc.stdout.read(_READ_CHUNK), max(0.0, deadline - time.monotonic()))
-                except TimeoutError:
-                    timed_out = True
-                    break
-                if not chunk:
-                    break
-                *complete, pending = (pending + chunk).split(b"\n")
-                if len(pending) > MAX_LINE_CHARS:  # a line with no end yet: cut it here
-                    complete.append(pending)
-                    pending = b""
-                for raw in complete:
-                    if len(lines) >= MAX_LOG_LINES:
-                        dropped += 1
-                        continue
-                    line = raw[:MAX_LINE_CHARS].decode("utf-8", errors="replace").rstrip()
-                    lines.append(line)
+            async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
+                async for line in stream:
                     yield line
-            if pending and len(lines) < MAX_LOG_LINES:
-                lines.append(pending[:MAX_LINE_CHARS].decode("utf-8", errors="replace").rstrip())
-            if not timed_out:
+            if not out.timed_out:
                 try:
                     await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
                 except TimeoutError:
-                    timed_out = True
+                    out.timed_out = True
         finally:
             if proc.returncode is None:
                 await asyncio.shield(kill_process_group(proc))
+        lines, dropped, timed_out = out.lines, out.dropped, out.timed_out
         if dropped:
             yield f"[bsc] ({dropped} more output line(s) not shown)"
         if timed_out:

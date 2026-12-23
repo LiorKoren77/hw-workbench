@@ -1,0 +1,517 @@
+"""formal_check: the job it writes, the files it reads, sby's output, and (with sby
+installed, as in CI inside the image) real checks under the jail."""
+
+import asyncio
+import ctypes
+import os
+import shutil
+import textwrap
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.adapters import formal_check
+from app.adapters.formal_check import (
+    FormalCheckAdapter,
+    FormalCheckParams,
+    parse_sby_output,
+    sby_job,
+)
+from app.agent import loop, policy
+from app.models import ToolRunResult
+from app.services import landlock_exec, tool_jail
+
+
+def _landlock_abi() -> int:
+    try:
+        return ctypes.CDLL(None, use_errno=True).syscall(444, None, 0, 1)
+    except (OSError, AttributeError):
+        return -1
+
+
+needs_sby = pytest.mark.skipif(
+    (shutil.which("sby") is None or _landlock_abi() < 1) and not os.environ.get("HWWB_REQUIRE_BSC"),
+    reason="sby or Landlock not available",
+)
+
+
+def run_formal(ws: Path, params: dict) -> tuple[list, ToolRunResult]:
+    async def go():
+        return [x async for x in FormalCheckAdapter().run("r1", str(ws), params)]
+
+    out = asyncio.run(go())
+    return out, [x for x in out if isinstance(x, ToolRunResult)][-1]
+
+
+def _write(ws: Path, rel: str, text: str) -> Path:
+    p = ws / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+    return p
+
+
+COUNTER = """
+    module counter(input clk, input rst, output reg [3:0] cnt);
+      always @(posedge clk) if (rst) cnt <= 0; else if (cnt == 9) cnt <= 0; else cnt <= cnt + 1;
+    `ifdef FORMAL
+      reg init = 1;
+      always @(posedge clk) begin
+        init <= 0;
+        if (init) assume(rst);
+        if (!init) assert(cnt LIMIT);
+        cover(cnt == 5);
+      end
+    `endif
+    endmodule
+"""
+
+
+def _counter(ws: Path, limit: str = "<= 9", rel: str = "rtl/counter.sv") -> None:
+    _write(ws, rel, COUNTER.replace("LIMIT", limit))
+
+
+# ---------------- parameters and the job ----------------
+
+def test_engine_must_fit_the_mode():
+    FormalCheckParams(files=["a.sv"], top="a", mode="prove", engine="abc_pdr")
+    for mode, engine in (("bmc", "abc_pdr"), ("cover", "abc_pdr"), ("prove", "abc_bmc3"), ("cover", "abc_bmc3")):
+        with pytest.raises(ValidationError, match="cannot run mode"):
+            FormalCheckParams(files=["a.sv"], top="a", mode=mode, engine=engine)
+
+
+@pytest.mark.parametrize("bad", [
+    {"top": "a b"}, {"top": "a;shell"}, {"depth": 0}, {"depth": formal_check.MAX_DEPTH + 1},
+    {"mode": "live"}, {"engine": "smtbmc yices"}, {"files": []},
+    {"files": [f"f{i}.sv" for i in range(formal_check.MAX_FILES + 1)]},
+])
+def test_parameters_are_validated(bad):
+    with pytest.raises(ValidationError):
+        FormalCheckParams.model_validate({"files": ["a.sv"], "top": "a", **bad})
+
+
+def test_the_job_holds_only_checked_names(tmp_path):
+    cfg = FormalCheckParams(files=["rtl/a.sv", "inc/d.vh"], top="a", mode="prove", engine="abc_pdr", depth=7)
+    job = sby_job(cfg, ["rtl/a.sv", "inc/d.vh"], Path("/opt/bsc/lib/Verilog"))
+    assert job.splitlines() == [
+        "[options]", "mode prove", "depth 7", f"timeout {formal_check.SBY_TIMEOUT_S}", "aigsmt z3", "",
+        "[engines]", "abc pdr", "",
+        "[script]", "read -formal rtl/a.sv", "hierarchy -libdir /opt/bsc/lib/Verilog -top a", "prep -top a", "",
+        "[files]", "rtl/a.sv src/rtl/a.sv", "inc/d.vh src/inc/d.vh",
+    ]
+    smt = sby_job(FormalCheckParams(files=["a.sv"], top="a", mode="cover"), ["a.sv"], None)
+    assert "aigsmt" not in smt and "smtbmc z3" in smt and "hierarchy" not in smt
+
+
+@pytest.mark.parametrize("path", [
+    "../x.sv", "/etc/x.sv", "a/../b.sv", ".hidden.sv", "a/.git/x.sv", "x.py", "x.sby", "a b.sv",
+    "a;b.sv", "a#b.sv", "-x.sv", 'a".sv', "a\nread -formal /etc/passwd.sv", "build/formal/x.sv",
+    "build/x.sv", "x.sv/", "",
+])
+def test_unsafe_paths_are_refused_before_anything_runs(tmp_path, path, monkeypatch):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    _, res = run_formal(tmp_path, {"files": [path], "top": "a"})
+    assert res.status == "failed"
+    assert not (tmp_path / "build").exists()
+
+
+async def _boom(*a, **k):
+    raise AssertionError("sby must not run")
+
+
+def test_files_are_read_without_following_links(tmp_path, monkeypatch):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    secret = tmp_path.parent / f"{tmp_path.name}-outside"
+    secret.mkdir()
+    _counter(secret, rel="x.sv")
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl" / "link.sv").symlink_to(secret / "x.sv")
+    (tmp_path / "dirlink").symlink_to(secret, target_is_directory=True)
+    os.mkfifo(tmp_path / "rtl" / "fifo.sv")
+    for rel in ("rtl/link.sv", "dirlink/x.sv", "rtl/fifo.sv", "rtl/missing.sv"):
+        _, res = run_formal(tmp_path, {"files": [rel], "top": "counter"})
+        assert res.status == "failed" and "Cannot read" in res.summary, rel
+
+
+def test_size_caps(tmp_path, monkeypatch):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    _write(tmp_path, "big.sv", "// x\n" * (formal_check.MAX_FILE_BYTES // 5 + 10))
+    _, res = run_formal(tmp_path, {"files": ["big.sv"], "top": "a"})
+    assert res.status == "failed" and "larger than" in res.summary
+    monkeypatch.setattr(formal_check, "MAX_TOTAL_BYTES", 100)
+    _write(tmp_path, "a.sv", "// " + "x" * 60 + "\n")
+    _write(tmp_path, "b.sv", "// " + "x" * 60 + "\n")
+    _, res = run_formal(tmp_path, {"files": ["a.sv", "b.sv"], "top": "a"})
+    assert res.status == "failed" and "in all" in res.summary
+
+
+def test_every_file_passes_the_hdl_write_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    _counter(tmp_path)
+    _write(tmp_path, "rtl/evil.sv", 'module e; initial $system("id"); endmodule\n')
+    _write(tmp_path, "rtl/inc.sv", '`include "/etc/passwd"\nmodule i; endmodule\n')
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv", "rtl/evil.sv", "rtl/inc.sv"], "top": "counter"})
+    assert res.status == "failed" and res.summary.startswith("Refused to check")
+    assert "rtl/evil.sv" in res.summary and "rtl/inc.sv" in res.summary
+
+
+# ---------------- the run, with a fake sby ----------------
+
+class _FakeStdout:
+    def __init__(self, chunks):
+        self.chunks = list(chunks)
+
+    async def read(self, n):
+        if not self.chunks:
+            return b""
+        c = self.chunks.pop(0)
+        if c is None:
+            await asyncio.sleep(3600)
+        return c
+
+
+class FakeProc:
+    def __init__(self, chunks, rc=0, hang=False):
+        self.stdout = _FakeStdout(chunks)
+        self._rc, self.hang = rc, hang
+        self.returncode = None
+        self.pid = 999999
+
+    async def wait(self):
+        if self.hang:
+            await asyncio.sleep(3600)
+        self.returncode = self._rc
+        return self._rc
+
+
+def _sby(*lines: str) -> bytes:
+    return "".join(f"SBY 12:00:00 [out/work] {ln}\n" for ln in lines).encode()
+
+
+@pytest.fixture
+def fake_sby(monkeypatch, tmp_path):
+    seen: dict = {}
+    tools = tmp_path.parent / f"{tmp_path.name}-tools"
+    tools.mkdir()
+    real_which = shutil.which
+    monkeypatch.setattr(formal_check.shutil, "which", lambda name: {
+        "sby": str(tools / "sby"), "prlimit": "/usr/bin/prlimit", "bsc": None}.get(name, real_which(name)))
+
+    def install(proc):
+        async def spawn(cmd, **kw):
+            run_dir = Path(kw["cwd"])
+            seen.update(cmd=cmd, env=kw["env"], run_dir=run_dir,
+                        job=(run_dir / "job.sby").read_text(),
+                        src={p.relative_to(run_dir / "src").as_posix(): p.read_bytes()
+                             for p in (run_dir / "src").rglob("*") if p.is_file()})
+            return proc
+
+        async def killed(p, grace=0):
+            seen["killed"] = True
+            p.returncode = -9
+
+        monkeypatch.setattr(formal_check, "spawn_contained", spawn)
+        monkeypatch.setattr(formal_check, "without_network", lambda c: c)
+        monkeypatch.setattr(formal_check, "kill_process_group", killed)
+        seen["sby"] = str(tools / "sby")
+        return seen
+
+    return install
+
+
+PASS_OUT = _sby("summary: engine_0 (abc pdr) returned PASS", "DONE (PASS, rc=0)")
+
+
+def test_sby_runs_jailed_on_a_copy_with_a_memory_cap(tmp_path, fake_sby):
+    _counter(tmp_path)
+    _write(tmp_path, "inc/defs.vh", "`define X 1\n")
+    seen = fake_sby(FakeProc([PASS_OUT]))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv", "inc/defs.vh"], "top": "counter",
+                                   "mode": "prove", "engine": "abc_pdr"})
+    assert res.status == "passed" and res.summary.startswith("PASS: Proved")
+    cmd, run_dir = seen["cmd"], seen["run_dir"]
+    assert run_dir.parent == tmp_path.resolve() / "build" / "formal"
+    assert cmd[2] == landlock_exec.__file__
+    jail, inner = cmd[:cmd.index("--")], cmd[cmd.index("--") + 1:]
+    ro = [jail[i + 1] for i, a in enumerate(jail) if a == "--ro"]
+    rw = [jail[i + 1] for i, a in enumerate(jail) if a == "--rw"]
+    assert str(run_dir / "src") in ro and str(run_dir / "job.sby") in ro
+    assert str(tmp_path.resolve()) not in ro and rw == [str(run_dir / "out"), os.devnull]
+    assert inner[:3] == ["/usr/bin/prlimit", f"--as={formal_check.MEMORY_CAP_BYTES}", "--"]
+    assert inner[4:] == ["-I", seen["sby"], "-f", "-d", "out/work", "job.sby"]
+    assert seen["src"] == {"rtl/counter.sv": (tmp_path / "rtl/counter.sv").read_bytes(),
+                           "inc/defs.vh": (tmp_path / "inc/defs.vh").read_bytes()}
+    assert "read -formal rtl/counter.sv" in seen["job"] and "read -formal inc/defs.vh" not in seen["job"]
+    env = seen["env"]
+    assert env["PATH"].split(os.pathsep)[0] == str(Path(formal_check.sys.executable).parent)
+    assert env["TMPDIR"] == str(run_dir / "out" / "tmp") and "PYTHONPATH" not in env
+    assert not run_dir.exists()  # removed after the run
+
+
+def test_a_fail_is_reported_at_its_file_line_and_step(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(
+        "engine_0: ##   0:00:00  Assert failed in counter: rtl/counter.sv:8.16-8.34 (_witness_.check_x)",
+        "summary: engine_0 (smtbmc z3) returned FAIL",
+        "summary:   failed assertion counter._witness_.check_rtl_counter_sv_8_assert_7 at rtl/counter.sv:8.16-8.34 step 11",
+        "summary:   failed assertion counter.p_named at rtl/counter.sv:9.3-9.20 step 4",
+        "DONE (FAIL, rc=2)")], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed"
+    assert res.summary == "FAIL: an assertion of counter fails at rtl/counter.sv:8, step 11 (bmc, smtbmc, depth 20)."
+    d0, d1 = res.diagnostics[:2]
+    assert (d0.severity, d0.file, d0.line, d0.message) == ("error", "rtl/counter.sv", 8, "Assertion fails at step 11.")
+    assert (d1.file, d1.line, d1.message) == ("rtl/counter.sv", 9, "Assertion (p_named) fails at step 4.")
+    assert res.metadata["result"] == "FAIL" and res.metadata["failed_assertions"][0]["step"] == 11
+
+
+def test_induction_that_does_not_close_is_unknown_not_fail(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(
+        "summary: engine_0 (smtbmc z3) returned pass for basecase",
+        "summary: engine_0 (smtbmc z3) returned FAIL for induction",
+        "summary:   failed assertion ind2._witness_.check_a at rtl/counter.sv:4.25-4.40",
+        "DONE (UNKNOWN, rc=4)")], rc=4))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove", "depth": 2})
+    assert res.status == "failed" and res.summary.startswith("UNKNOWN") and "induction" in res.summary
+    assert [d.severity for d in res.diagnostics] == ["warning"]
+    assert "abc_pdr" in res.diagnostics[0].message and res.diagnostics[0].line == 4
+
+
+def test_cover_reports_reached_and_unreached(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(
+        "summary: cover trace: out/work/engine_0/trace0.vcd",
+        "summary:   reached cover statement lab.c_seven at rtl/lab.sv:6.5-6.25 step 2",
+        "summary: unreached cover statements:",
+        "summary:   lab.c_never at rtl/lab.sv:7.5-7.50",
+        "DONE (FAIL, rc=2)")], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover", "depth": 5})
+    assert res.summary.startswith("FAIL: 1 cover statement(s)")
+    msgs = [(d.severity, d.line, d.message) for d in res.diagnostics]
+    assert msgs == [("error", 7, "Cover statement (c_never) not reached within 5 steps."),
+                    ("info", 6, "Cover statement (c_seven) reached at step 2.")]
+
+
+@pytest.mark.parametrize("chunks,rc,why", [
+    ([_sby("DONE (PASS, rc=0)")], 2, "exit code disagrees"),
+    ([_sby("summary: all good")], 0, "no DONE line"),
+    ([b"SBY 12:00:00 [out/work] base: DONE (PASS, rc=0)\n"], 0, "yosys output, not sby's"),
+    ([b"DONE (PASS, rc=0)\n"], 0, "no sby prefix"),
+    ([_sby("DONE (PASS, rc=0)").replace(b"out/work", b"other")], 0, "another work directory"),
+])
+def test_pass_needs_sby_own_done_line_and_matching_exit_code(tmp_path, fake_sby, chunks, rc, why):
+    _counter(tmp_path)
+    fake_sby(FakeProc(chunks, rc=rc))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed", why
+    assert any(d.severity == "error" for d in res.diagnostics)
+
+
+def test_the_result_survives_long_output(tmp_path, fake_sby, monkeypatch):
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check, "MAX_LOG_LINES", 50)
+    noise = b"".join(b"SBY 12:00:00 [out/work] base: line %d\n" % i for i in range(5000))
+    fake_sby(FakeProc([noise, b"x" * 100_000, b"\n", PASS_OUT]))
+    out, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "passed"
+    lines = [x for x in out if isinstance(x, str)]
+    assert len(lines) < 60 and any("more output line(s) not shown" in x for x in lines)
+    assert all(len(x) <= formal_check.MAX_LINE_CHARS + 60 for x in lines)
+
+
+def test_out_of_memory_is_explained(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby("base: terminate called after throwing an instance of 'std::bad_alloc'",
+                            "base: task failed. ERROR.", "DONE (ERROR, rc=16)")], rc=16))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "ran out of memory" in res.summary and "768 MB" in res.summary
+
+
+def test_errors_become_diagnostics(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby("base: rtl/counter.sv:3: ERROR: syntax error, unexpected TOK_ID",
+                            "base: ERROR: Module `foo' referenced in module `counter' is not part of the design.",
+                            "DONE (ERROR, rc=16)")], rc=16))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.summary.startswith("sby stopped with an error") and "syntax error" in res.summary
+    assert [(d.file, d.line) for d in res.diagnostics] == [("rtl/counter.sv", 3), (None, None)]
+
+
+def test_sby_that_never_finishes_is_killed(tmp_path, fake_sby, monkeypatch):
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check, "RUN_TIMEOUT_S", 0.2)
+    seen = fake_sby(FakeProc([b"started\n"], hang=True))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "time limit" in res.summary and res.metadata["result"] == "TIMEOUT"
+    assert seen.get("killed") and not seen["run_dir"].exists()
+
+
+def test_no_landlock_is_reported(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([b"landlock_exec: Landlock is not available\n"], rc=landlock_exec.LANDLOCK_UNAVAILABLE))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "no Landlock" in res.summary
+
+
+def test_closing_the_run_early_kills_sby_and_cleans_up(tmp_path, fake_sby):
+    _counter(tmp_path)
+    seen = fake_sby(FakeProc([b"one\n", b"two\n", None], hang=True))
+
+    async def go():
+        agen = FormalCheckAdapter().run("r1", str(tmp_path), {"files": ["rtl/counter.sv"], "top": "counter"})
+        async for item in agen:
+            if item == "one":
+                break
+        await agen.aclose()
+        return tool_jail.heavy_tool_slot.locked()
+
+    assert not asyncio.run(go())
+    assert seen.get("killed") and not seen["run_dir"].exists()
+
+
+def test_a_symlinked_build_dir_is_refused(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([PASS_OUT]))
+    elsewhere = tmp_path.parent / f"{tmp_path.name}-elsewhere"
+    elsewhere.mkdir()
+    (tmp_path / "build").symlink_to(elsewhere, target_is_directory=True)
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "symbolic link" in res.summary
+    assert not any(elsewhere.iterdir())
+
+
+def test_parse_ignores_other_steps_and_keeps_errors_first():
+    res = parse_sby_output([
+        "SBY 1:00:00 [out/work] engine_0: summary:   failed assertion x at a.sv:1.1-1.2 step 1",
+        "SBY 1:00:00 [out/work] summary:   failed assertion t.a at a.sv:2.1-2.2 step 3",
+        "SBY 1:00:00 [out/work] DONE (FAIL, rc=2)",
+    ])
+    assert res["status"] == "FAIL" and [f["where"] for f in res["failed"]] == ["a.sv:2.1-2.2"]
+
+
+def test_formal_check_is_wired_into_the_agent():
+    assert "formal_check" in policy.AGENT_EDA_TOOLS
+    assert "formal_check" in loop.SIM_TOOLS
+    tools_yaml = (Path(__file__).resolve().parents[2] / "tools.yaml").read_text()
+    assert "formal_check: true" in tools_yaml
+    prompt = (Path(formal_check.__file__).resolve().parents[1] / "agent" / "prompt.md").read_text()
+    assert "formal_check" in prompt and ".sby" in prompt
+
+
+# ---------------- real sby, under the jail ----------------
+
+def _real(tmp_path, params):
+    _, res = run_formal(tmp_path, params)
+    assert (tmp_path / "build" / "formal").is_dir(), res.summary  # it ran
+    assert not any((tmp_path / "build" / "formal").iterdir())  # and was cleaned up
+    return res
+
+
+@needs_sby
+def test_real_bmc_finds_the_failing_step(tmp_path):
+    _counter(tmp_path, "< 9")
+    res = _real(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "bmc", "depth": 20})
+    assert res.status == "failed" and res.metadata["result"] == "FAIL", res.summary
+    d = res.diagnostics[0]
+    assert (d.file, d.line, d.message) == ("rtl/counter.sv", 8, "Assertion fails at step 11.")
+
+
+@needs_sby
+@pytest.mark.parametrize("engine", ["smtbmc", "abc_pdr"])
+def test_real_prove_passes(tmp_path, engine):
+    _counter(tmp_path)
+    res = _real(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove", "engine": engine})
+    assert res.status == "passed", (res.summary, res.diagnostics)
+
+
+@needs_sby
+def test_real_pdr_failure_has_a_step(tmp_path):
+    _counter(tmp_path, "< 9")
+    res = _real(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove", "engine": "abc_pdr"})
+    assert res.metadata["result"] == "FAIL" and res.metadata["failed_assertions"][0]["step"] == 11
+
+
+@needs_sby
+def test_real_induction_unknown(tmp_path):
+    _write(tmp_path, "rtl/ind.sv", """
+        module ind(input clk);
+          reg [3:0] a = 0;
+          always @(posedge clk) a <= (a == 9) ? 4'd0 : a + 4'd1;
+          always @(posedge clk) assert(a != 12);
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/ind.sv"], "top": "ind", "mode": "prove", "depth": 2})
+    assert res.metadata["result"] == "UNKNOWN" and res.diagnostics[0].severity == "warning"
+    res = _real(tmp_path, {"files": ["rtl/ind.sv"], "top": "ind", "mode": "prove", "engine": "abc_pdr"})
+    assert res.status == "passed", res.summary
+
+
+@needs_sby
+def test_real_cover_and_includes(tmp_path):
+    _write(tmp_path, "inc/defs.vh", "`define SEVEN 4'd7\n")
+    _write(tmp_path, "rtl/never.vh", "`define NEVER (r == 4'd3 && r != 4'd3)\n")
+    _write(tmp_path, "rtl/lab.sv", """
+        `include "inc/defs.vh"
+        `include "never.vh"
+        module lab(input clk, input [3:0] x);
+          reg [3:0] r = 0;
+          always @(posedge clk) r <= x;
+          always @(posedge clk) begin
+            c_seven: cover(r == `SEVEN);
+            c_never: cover(`NEVER);
+          end
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/lab.sv", "inc/defs.vh", "rtl/never.vh"],
+                                "top": "lab", "mode": "cover", "depth": 5})
+    assert res.metadata["result"] == "FAIL", res.summary
+    assert [(d.severity, d.message.split(" ")[2]) for d in res.diagnostics] == [
+        ("error", "(c_never)"), ("info", "(c_seven)")]
+
+
+@needs_sby
+@pytest.mark.skipif(shutil.which("bsc") is None and not os.environ.get("HWWB_REQUIRE_BSC"), reason="no bsc")
+def test_real_bsc_library_modules_are_found(tmp_path):
+    _write(tmp_path, "rtl/fifo.sv", """
+        module fifo_top(input CLK, input RST, input [7:0] d, input enq, input deq, output [7:0] q);
+          wire full_n, empty_n;
+          FIFO2 #(.width(8), .guarded(1'b1)) f(.CLK(CLK), .RST(RST), .D_IN(d), .ENQ(enq && full_n),
+            .DEQ(deq && empty_n), .CLR(1'b0), .D_OUT(q), .FULL_N(full_n), .EMPTY_N(empty_n));
+          always @(posedge CLK) assert(full_n || empty_n);
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/fifo.sv"], "top": "fifo_top", "mode": "bmc", "depth": 6})
+    assert res.metadata["result"] in ("PASS", "FAIL"), (res.summary, res.diagnostics)
+
+
+@needs_sby
+def test_real_yosys_cannot_read_host_or_workspace_files(tmp_path, monkeypatch):
+    """With the write check switched off, the jail alone keeps yosys from reading a file
+    that was not listed: elsewhere on the host, or in the workspace itself."""
+    monkeypatch.setattr(formal_check, "check_hdl_source", lambda rel, text: None)
+    secret = _write(tmp_path, "secret.vh", "`define S 1\n")
+    for i, (what, line) in enumerate([
+        ("include", f'`include "{secret}"'),
+        ("include", '`include "/etc/hostname"'),
+        ("readmem", f'reg [7:0] m [0:3]; initial $readmemh("{secret}", m);'),
+        ("include", '`include "' + "../" * 6 + 'secret.vh"'),
+        ("include", '`include "' + "../" * 7 + 'secret.vh"'),
+    ]):
+        _write(tmp_path, f"rtl/leak{i}.sv", f"module leak{i}(input clk);\n{line}\nendmodule\n")
+        res = _real(tmp_path, {"files": [f"rtl/leak{i}.sv"], "top": f"leak{i}"})
+        assert res.status == "failed" and res.metadata["result"] == "ERROR", (what, res.summary)
+        assert any("open" in d.message.lower() for d in res.diagnostics), (what, res.diagnostics)
+
+
+@needs_sby
+def test_real_memory_cap_stops_a_runaway(tmp_path, monkeypatch):
+    monkeypatch.setattr(formal_check, "MEMORY_CAP_BYTES", 300 * 1024 * 1024)
+    _write(tmp_path, "rtl/wide.sv", """
+        module wide(input clk, input [8388607:0] a, output reg [8388607:0] y);
+          always @(posedge clk) y <= {a[8388606:0], a[8388607]} ^ y;
+          always @(posedge clk) assert(y != 0);
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/wide.sv"], "top": "wide", "depth": 2})
+    assert res.status == "failed" and "ran out of memory" in res.summary, res.summary
