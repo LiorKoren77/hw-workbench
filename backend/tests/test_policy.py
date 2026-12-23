@@ -3,6 +3,8 @@
 import contextlib
 import importlib
 import pkgutil
+import shutil
+import subprocess
 import sys
 import textwrap
 import types
@@ -463,3 +465,150 @@ def test_hdl_legit_allowed(src):
 )
 def test_workspace_hdl_allowed(path):
     check_hdl_source(path.name, path.read_text())
+
+
+# ---------------- Bluespec Haskell (.bs) ----------------
+
+def _bs(body: str) -> str:
+    return "package M where\n\n" + textwrap.dedent(body).strip() + "\n"
+
+
+BH_BYPASSES = {
+    # Both of these worked against bsc 2026.07.1: the first wrote a host file while bsc
+    # elaborated the design, the second made bsc run `sh` on its generated Verilog.
+    "elaboration_open_file": """
+        mkM :: Module Empty
+        mkM = module
+          h <- openFile "/tmp/x" WriteMode
+          hPutStrLn h "pwned"
+          hClose h
+    """,
+    "options_pragma_verilog_filter": """
+        {-# properties mkM = { verilog, options = { "-verilog-filter", "sh" } } #-}
+        mkM :: Module Empty
+        mkM = module
+          r :: Reg (Bit 4) <- mkReg 0
+    """,
+    "qualified_open_file": """
+        import qualified Prelude as P
+        x = P.openFile "/etc/passwd" P.ReadMode
+    """,
+    "read_stdin_line": "x = hGetLine stdin",
+    "write_stderr": 'x = hPutStr stderr "leak"',
+    "options_uppercase": '{-# properties mkM = { OPTIONS = { "-vdir" } } #-}',
+    "pragma_string_port_name": '{-# properties mkM = { CLK = "c); initial $finish; //" } #-}',
+    "pragma_string_multiline": '{-# properties mkM = {\n  verilog,\n  RSTN = "x"\n} #-}',
+    "foreign_verilog_module": 'foreign countOnes :: Bit n -> Bit 32 = "pop_count"',
+    "foreign_no_name": "foreign evil :: Bit 32 -> Bit 32",
+    "primitive_decl": "primitive primOpenFile :: String -> Bit 32",
+    "prim_name_use": 'x = primOpenFile "/etc/passwd"',
+    "system_task": 'r = $system "id"',
+    "fopen_task": 'f <- $fopen "/etc/passwd" "r"',
+    "fwrite_task": '$fwrite f "x"',
+    "getenv_task": 'x = $getenv "ANTHROPIC_API_KEY"',
+    "readmem_task": '$readmemh "/etc/passwd" mem',
+    "dumpfile_task": '$dumpfile "/home/u/.bashrc"',
+    "name_hidden_in_comment_still_refused": "-- openFile here is refused too\nx = 1",
+    "unicode_letter_before_name": 'x = \u00e9openFile "/etc/passwd"',
+    "prime_after_name": "stdout' = 1",
+}
+
+
+@pytest.mark.parametrize("src", BH_BYPASSES.values(), ids=BH_BYPASSES.keys())
+def test_bh_bypass_refused(src):
+    with pytest.raises(PolicyError):
+        policy.check_write("bh/M.bs", _bs(src))
+
+
+# Real BH that must stay writable. Each compiles with bsc 2026.07.1 (see test_bh_legit_compiles).
+BH_LEGIT = {
+    "gcd": """
+        import FIFO
+        import RegFile
+
+        -- Euclid's GCD, one subtraction per cycle.
+        interface GCD =
+          start  :: Bit 16 -> Bit 16 -> Action
+          result :: Bit 16
+
+        {-# properties mkGCD = { verilog, alwaysReady } #-}
+        mkGCD :: Module GCD
+        mkGCD = module
+          x :: Reg (Bit 16) <- mkReg 0
+          y :: Reg (Bit 16) <- mkReg 0
+          rules
+            "swap": when x > y, y /= 0 ==> do
+              x := y
+              y := x
+            "subtract": when x <= y, y /= 0 ==> do
+              y := y - x
+          interface
+            start a b = do
+              x := a
+              y := b
+            result = x
+    """,
+    "infix_backticks_and_display": """
+        {- A block comment with {- a nested one -} inside. -}
+        interface Ifc =
+          x :: Bit 8
+
+        plus :: Bit 8 -> Bit 8 -> Bit 8
+        plus a b = a + b
+
+        {-# verilog mkM #-}
+        mkM :: Module Ifc
+        mkM = module
+          r :: Reg (Bit 8) <- mkReg 10
+          rules
+            "tick": when True ==> do
+              r := r `plus` 1
+              $display "r = %d (costs $5)" r
+          interface Ifc
+            x = r
+    """,
+    "regfile_and_primes": """
+        import RegFile
+
+        interface Ifc =
+          x :: Bit 8
+
+        {-# verilog mkM #-}
+        mkM :: Module Ifc
+        mkM = module
+          rf :: RegFile (Bit 4) (Bit 8) <- mkRegFileFull
+          r' :: Reg (Bit 4) <- mkReg 0
+          let primary = 1
+              opt = r' + primary
+          rules
+            "step": when True ==> r' := opt
+          interface Ifc
+            x = rf.sub r'
+    """,
+}
+
+
+@pytest.mark.parametrize("src", BH_LEGIT.values(), ids=BH_LEGIT.keys())
+def test_bh_legit_allowed(src):
+    policy.check_write("bh/M.bs", _bs(src))
+
+
+@pytest.mark.skipif(shutil.which("bsc") is None, reason="bsc not installed")
+@pytest.mark.parametrize("src", BH_LEGIT.values(), ids=BH_LEGIT.keys())
+def test_bh_legit_compiles(src, tmp_path):
+    (tmp_path / "M.bs").write_text(_bs(src))
+    out = subprocess.run(
+        ["bsc", "-verilog", "-u", "M.bs"], check=False, cwd=tmp_path, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+def test_bs_files_are_writable(tmp_path):
+    from app.services.workspace_service import WorkspaceService
+
+    ws = WorkspaceService(tmp_path / "workspace")
+    assert ws.write_file("bh/M.bs", _bs(BH_LEGIT["gcd"]), check=policy.check_write)["created"]
+    with pytest.raises(PolicyError):
+        ws.edit_file("bh/M.bs", "import RegFile", "import RegFile\nx = stdout",
+                     check=policy.check_write)

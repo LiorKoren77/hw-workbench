@@ -367,6 +367,57 @@ def check_hdl_source(rel_path: str, source: str) -> None:
         raise PolicyError(f"{rel_path}: refused for safety ({'; '.join(problems)}).")
 
 
+# ---------------- writes: Bluespec Haskell (.bs) ----------------
+
+# bsc runs a .bs design as a program while it elaborates it, on this machine, before any
+# Verilog exists, so the checks on generated Verilog come too late for what happens here.
+# What reaches the host from BH source (each tried against bsc 2026.07.1):
+#   - the Prelude's file handles: openFile/hPutStr/hGetLine/... and stdin/stdout/stderr
+#     read and write any host file during elaboration;
+#   - {-# properties m = { options = { ... } } #-} sets compiler flags per module, and
+#     -verilog-filter <cmd> (among others) runs a command on the generated file;
+#   - `foreign` binds a name to any Verilog module or C function, and `primitive` and the
+#     prim* names reach the compiler's internal primitives (primOpenFile, ...);
+#   - $-tasks that open files or run commands end up in the generated Verilog.
+# The scan reads the raw text, comments and strings included, so it never has to agree with
+# bsc's lexer about where those end: a word in a comment is refused too, which costs a
+# rename. Word boundaries are ASCII-only, so a non-ASCII letter next to a name cannot hide
+# it (bsc might treat that letter as a separator). bsc does not run the `define preprocessor on .bs files, so no macro can assemble a
+# word from pieces, and BH has no eval or string-to-name lookup. The generated Verilog still
+# goes through check_hdl_source and hdl_guard (for example a $readmemh path from
+# mkRegFileLoad), and bsc itself runs in the sandbox.
+_BH_IO_NAMES = (
+    "openFile", "hClose", "hFlush", "hGetBuffering", "hSetBuffering", "hGetChar", "hGetLine",
+    "hIsEOF", "hPutStr", "hPutStrLn", "stdin", "stdout", "stderr", "Handle", "IOMode",
+    "ReadMode", "WriteMode", "AppendMode", "ReadWriteMode",
+)
+_BH_RULES: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\b(?:" + "|".join(_BH_IO_NAMES) + r")\b", re.ASCII),
+     "file handles (openFile, hPutStr, stdout, ...) read and write host files during elaboration"),
+    (re.compile(r"\boptions\b", re.IGNORECASE | re.ASCII),
+     "'options' (the properties pragma's options set compiler flags, and some run commands)"),
+    (re.compile(r"\{-#(?:(?!#-\}).)*\"", re.DOTALL),
+     "string literals inside {-# ... #-} pragmas (flags, or port names spliced into Verilog)"),
+    (re.compile(r"\bforeign\b", re.ASCII), "foreign functions (bind to any Verilog module or C code)"),
+    (re.compile(r"\bprimitive\b|\bprim[A-Z]", re.ASCII), "compiler primitives (primitive, prim*)"),
+    (re.compile(
+        r"\$(?:system|getenv|fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fflush"
+        r"|fgetc|ungetc|fgets|fscanf|fread|feof|ferror|fseek|ftell|frewind|dumpfile"
+        r"|readmem\w*|writemem\w*)\b",
+        re.ASCII,
+    ), "$-tasks that open files, read the environment or run commands"),
+]
+
+
+def check_bh_source(rel_path: str, source: str) -> None:
+    problems = [why for pattern, why in _BH_RULES if pattern.search(source)]
+    if problems:
+        raise PolicyError(
+            f"{rel_path}: refused for safety ({'; '.join(problems)}). The check reads comments "
+            "and strings too: rename or reword anything it matched there."
+        )
+
+
 # ---------------- writes: dispatch by file type ----------------
 
 _CONTENT_CHECKS = {
@@ -375,6 +426,7 @@ _CONTENT_CHECKS = {
     ".svh": check_hdl_source,
     ".v": check_hdl_source,
     ".vh": check_hdl_source,
+    ".bs": check_bh_source,
 }
 
 
