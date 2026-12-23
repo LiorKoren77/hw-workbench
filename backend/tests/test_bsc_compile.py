@@ -554,3 +554,63 @@ def test_bsc_elaboration_cannot_write_host_files(tmp_path, monkeypatch):
     assert not target.exists(), out
     assert res.status == "failed"
     assert any("permission denied" in str(x).lower() for x in out), out
+
+
+# ---------------- verify round 1 ----------------
+
+def test_closing_the_run_early_kills_bsc_and_cleans_up(tmp_path, fake_bsc):
+    _gcd(tmp_path)
+    seen = fake_bsc(FakeProc([b"one\n", b"two\n", None], hang=True))
+
+    async def go():
+        agen = BscCompileAdapter().run("r1", str(tmp_path), {"file": "bh/GCD.bs"})
+        async for item in agen:
+            if item == "one":
+                break
+        await agen.aclose()
+        return bsc_compile._compile_slots.locked()
+
+    still_locked = asyncio.run(go())
+    assert seen.get("killed")  # before the run directory went away
+    assert not seen["run_dir"].exists()
+    assert not still_locked
+
+
+def test_publish_caps_file_count_and_total_size(tmp_path, monkeypatch):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    for i in range(5):
+        (vdir / f"mk{i}.v").write_text(f"module mk{i}; endmodule\n" + "// pad\n" * 20)
+    monkeypatch.setattr(bsc_compile, "MAX_VERILOG_FILES", 4)
+    _, refused = BscCompileAdapter()._publish(tmp_path, vdir)
+    assert refused and "more than 4" in refused[0]
+    monkeypatch.setattr(bsc_compile, "MAX_VERILOG_FILES", 64)
+    monkeypatch.setattr(bsc_compile, "MAX_VERILOG_TOTAL", 300)
+    _, refused = BscCompileAdapter()._publish(tmp_path, vdir)
+    assert refused and "in all" in refused[0]
+    assert not (tmp_path / "rtl_gen").exists()
+
+
+def test_publish_failure_leaves_no_temp_file(tmp_path):
+    vdir = tmp_path / "v"
+    vdir.mkdir()
+    (vdir / "mkOk.v").write_text("module mkOk; endmodule\n")
+    (tmp_path / "rtl_gen/mkOk.v").mkdir(parents=True)  # a directory where the file goes
+    with pytest.raises(OSError):
+        BscCompileAdapter()._publish(tmp_path, vdir)
+    assert sorted(p.name for p in (tmp_path / "rtl_gen").iterdir()) == ["mkOk.v"]
+
+
+def test_a_removed_output_dir_fails_the_run_cleanly(tmp_path, fake_bsc):
+    _gcd(tmp_path)
+    seen = fake_bsc(None)
+
+    async def spawn(cmd, **kw):
+        run_dir = Path(kw["cwd"]) / cmd[cmd.index("-p") + 1].split(":")[1].removesuffix("/src")
+        shutil.rmtree(run_dir / "out" / "v")
+        seen["run_dir"] = run_dir
+        return FakeProc([b"done\n"])
+
+    bsc_compile.spawn_contained = spawn  # restored by monkeypatch in fake_bsc
+    _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
+    assert res.status == "failed" and "Could not publish" in res.diagnostics[0].message

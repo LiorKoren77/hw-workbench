@@ -20,6 +20,8 @@ a simulation, and more:
 """
 
 import asyncio
+import contextlib
+import hashlib
 import logging
 import os
 import re
@@ -60,6 +62,8 @@ MAX_DIAGNOSTICS = 50
 MAX_SOURCE_BYTES = 1024 * 1024        # per .bs file
 MAX_SOURCES = 200                     # .bs files in the design's directory
 MAX_VERILOG_BYTES = 8 * 1024 * 1024   # per generated .v file
+MAX_VERILOG_FILES = 64
+MAX_VERILOG_TOTAL = 32 * 1024 * 1024  # all generated .v files of one run
 MAX_LOG_LINES = 2000                  # bsc output kept and streamed; the rest is counted
 MAX_LINE_CHARS = 2000
 _READ_CHUNK = 64 * 1024
@@ -252,8 +256,13 @@ class BscCompileAdapter(ToolAdapter):
             try:
                 for name, text in sources.items():
                     (run_dir / "src" / name).write_text(text, encoding="utf-8")
-                async for item in self._compile(run_id, root, run_dir, home, cfg, top_file.name, shown_dir):
-                    yield item
+                # aclosing: if this generator is closed early, _compile's finally (which
+                # kills bsc) runs before the run directory is removed and the slot is freed.
+                async with contextlib.aclosing(
+                    self._compile(run_id, root, run_dir, home, cfg, top_file.name, shown_dir)
+                ) as items:
+                    async for item in items:
+                        yield item
             finally:
                 await asyncio.shield(asyncio.to_thread(_remove_tree, run_dir))
 
@@ -384,7 +393,10 @@ class BscCompileAdapter(ToolAdapter):
         errors = [d for d in diagnostics if d.severity == "error"]
         generated: list[str] = []
         if rc == 0 and not errors:
-            generated, refused = await asyncio.to_thread(self._publish, root, run_dir / "out" / "v")
+            try:
+                generated, refused = await asyncio.to_thread(self._publish, root, run_dir / "out" / "v")
+            except OSError as exc:
+                generated, refused = [], [f"Could not publish bsc's Verilog: {exc}"]
             for why in refused:
                 yield f"[bsc] REFUSED: {why}"
                 diagnostics.insert(0, Diagnostic(severity="error", message=why))
@@ -411,40 +423,63 @@ class BscCompileAdapter(ToolAdapter):
     def _publish(self, root: Path, vdir: Path) -> tuple[list[str], list[str]]:
         """Check every file bsc wrote to vdir; if all pass, put them in rtl_gen/, each by an
         atomic rename, never through a link. Returns (published, problems); with any
-        problem nothing is published."""
-        texts: dict[str, str] = {}
+        problem nothing is published. One file is in memory at a time: a first pass checks
+        each and keeps its hash, a second copies it only if the hash still matches (bsc and
+        everything it started are gone by now, so the files should not change)."""
+        names = sorted(os.listdir(vdir))
+        if len(names) > MAX_VERILOG_FILES:
+            return [], [f"bsc wrote {len(names)} files, more than {MAX_VERILOG_FILES}"]
+        digests: dict[str, str] = {}
         refused: list[str] = []
-        for name in sorted(os.listdir(vdir)):
+        total = 0
+        for name in names:
             if not _MODULE_FILE.fullmatch(name):
                 refused.append(f"bsc wrote an unexpected file: {name!r}")
                 continue
             try:
-                text = _read_regular(str(vdir / name), MAX_VERILOG_BYTES).decode("utf-8", errors="replace")
-                check_hdl_source(f"{OUT_DIR}/{name}", text)
+                data = _read_regular(str(vdir / name), MAX_VERILOG_BYTES)
+                total += len(data)
+                if total > MAX_VERILOG_TOTAL:
+                    refused.append(f"bsc's Verilog is larger than {MAX_VERILOG_TOTAL // 2**20} MiB in all")
+                    break
+                check_hdl_source(f"{OUT_DIR}/{name}", data.decode("utf-8", errors="replace"))
             except ValueError as exc:
                 refused.append(f"{OUT_DIR}/{exc}")
                 continue
             except PolicyError as exc:
                 refused.append(str(exc))
                 continue
-            texts[name] = text
-        if refused or not texts:
+            digests[name] = hashlib.sha256(data).hexdigest()
+            del data
+        if refused or not digests:
             return [], refused
         if not _no_symlink_between(root, OUT_DIR):
             return [], [f"{OUT_DIR} must not be a symbolic link"]
         (root / OUT_DIR).mkdir(exist_ok=True)
         dfd = os.open(root / OUT_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        temps: dict[str, str] = {}
         try:
-            for name, text in texts.items():
+            for name, digest in digests.items():
+                data = _read_regular(str(vdir / name), MAX_VERILOG_BYTES)
+                if hashlib.sha256(data).hexdigest() != digest:
+                    return [], [f"{OUT_DIR}/{name} changed while it was checked"]
                 tmp = f".{name}.{secrets.token_hex(6)}.tmp"
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                              0o644, dir_fd=dfd)
-                with os.fdopen(fd, "w", encoding="utf-8") as f:
-                    f.write(text)
+                temps[name] = tmp
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+            for name, tmp in list(temps.items()):
                 os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+                del temps[name]
+        except ValueError as exc:
+            return [], [f"{OUT_DIR}/{exc}"]
         finally:
+            for tmp in temps.values():
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp, dir_fd=dfd)
             os.close(dfd)
-        return [f"{OUT_DIR}/{n}" for n in texts], []
+        return [f"{OUT_DIR}/{n}" for n in digests], []
 
     def _failed(self, run_id: str, msg: str) -> ToolRunResult:
         return ToolRunResult(
