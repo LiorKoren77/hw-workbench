@@ -51,6 +51,14 @@ const CAPABILITIES: Capability[] = [
     text: "Measures a baseline, triages the uncovered lines and branches, adds tests (never weakens existing ones) and reports the final numbers.",
     prompts: ["Close the line and branch coverage gaps in the RTL by adding new cocotb tests."],
   },
+  {
+    title: "Prove two designs equivalent",
+    tool: "formal-equivalence skill · bsc_compile · formal_check",
+    text: "Compiles a Bluespec design with bsc and proves its Verilog behaves like a hand-written one on every cycle (SymbiYosys), or shows the first cycle where they differ.",
+    prompts: [
+      "Compile bh/GCD.bs and prove that bsc's mkGCD is equivalent to the hand-written formal/gcd_hand.v, using formal/eq_gcd.sv.",
+    ],
+  },
 ];
 
 interface HelpSplashProps {
