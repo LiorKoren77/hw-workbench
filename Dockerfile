@@ -42,53 +42,81 @@ RUN git clone --depth 1 --branch "${VERILATOR_VERSION}" https://github.com/veril
 
 # --- Stage C: Build Yosys (pinned) and SymbiYosys for formal checks ---
 FROM debian:bookworm-slim AS yosys-builder
-ARG YOSYS_VERSION=v0.72
-# SymbiYosys has no tags past yosys-0.47, so it is pinned by commit.
+# v0.72, pinned by commit (a tag can move). SymbiYosys has no tags past yosys-0.47, so it is pinned by commit too.
+ARG YOSYS_COMMIT=fef57373cb4dd79fa27f5f4d1e8e0fcbf8502026
 ARG SBY_COMMIT=b21f778333efc1e7c33fe22b56d43f87e4f759d4
+# Yosys needs CMake >= 3.28 and bookworm ships 3.25, so take Kitware's tarball, checked against its sha256.
+ARG CMAKE_VERSION=3.31.6
+ARG CMAKE_SHA256_X86_64=5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf
+ARG CMAKE_SHA256_AARCH64=b4cc788d63112b2749b40627e719eb5d3b8ed8f00c36d77189f4019cfe64bc9e
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bison \
     build-essential \
     ca-certificates \
     clang \
+    curl \
     flex \
     gawk \
     git \
+    libffi-dev \
+    libfl-dev \
+    libreadline-dev \
     lld \
     ninja-build \
-    libfl-dev \
-    libffi-dev \
-    libreadline-dev \
     pkg-config \
     python3 \
-    python3-pip \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Yosys >= 0.7x needs CMake 3.28; bookworm ships 3.25, so take a pinned one from PyPI.
-RUN pip install --break-system-packages cmake==3.31.6
+RUN arch="$(uname -m)" \
+    && case "$arch" in x86_64) sha="${CMAKE_SHA256_X86_64}";; aarch64) sha="${CMAKE_SHA256_AARCH64}";; *) echo "unsupported arch $arch"; exit 1;; esac \
+    && curl -fsSL -o /tmp/cmake.tgz "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-${arch}.tar.gz" \
+    && echo "${sha}  /tmp/cmake.tgz" | sha256sum -c - \
+    && tar xzf /tmp/cmake.tgz -C /usr/local --strip-components=1 --no-same-owner \
+    && rm /tmp/cmake.tgz
 
-RUN git clone --depth 1 --branch "${YOSYS_VERSION}" --recurse-submodules --shallow-submodules \
-    https://github.com/YosysHQ/yosys.git /src/yosys
-RUN cd /src/yosys \
+# One layer: fetch, build, install, delete the sources, so the build tree never lands in the layer cache.
+RUN git init -q /src/yosys && cd /src/yosys \
+    && git fetch -q --depth 1 https://github.com/YosysHQ/yosys.git "${YOSYS_COMMIT}" \
+    && git checkout -q FETCH_HEAD \
+    && git submodule update --init --recursive --depth 1 \
     && cmake --preset release -DCMAKE_INSTALL_PREFIX=/usr/local \
        -DYOSYS_ENABLE_UNIT_TESTS=OFF -DYOSYS_WITHOUT_TCL=ON -DYOSYS_WITHOUT_SLANG=ON \
        -DBUILD_SHARED_LIBS=OFF \
     && cmake --build build-rel --parallel "$(nproc)" \
     && DESTDIR=/opt/yosys-stage cmake --install build-rel --strip \
-    && test -x /opt/yosys-stage/usr/local/bin/yosys
+    && test -x /opt/yosys-stage/usr/local/bin/yosys \
+    && rm -rf /src/yosys /opt/yosys-stage/usr/local/include /opt/yosys-stage/usr/local/share/man
 
-RUN git clone https://github.com/YosysHQ/sby.git /src/sby \
-    && cd /src/sby \
-    && git checkout "${SBY_COMMIT}" \
-    && make DESTDIR=/opt/yosys-stage PREFIX=/usr/local install
+RUN git init -q /src/sby && cd /src/sby \
+    && git fetch -q --depth 1 https://github.com/YosysHQ/sby.git "${SBY_COMMIT}" \
+    && git checkout -q FETCH_HEAD \
+    && make DESTDIR=/opt/yosys-stage PREFIX=/usr/local install \
+    && rm -rf /src/sby
+
+# --- Stage D: Fetch the Bluespec compiler (keeps curl out of the runtime image) ---
+FROM debian:bookworm-slim AS bsc-fetcher
+ARG BSC_VERSION=2026.07.1
+ARG BSC_SHA256=dfbd36259398c65ee397eef2298c52ce0abeabd7ffff1d842ca0a8c05410caec
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# The release has a debian-12 build for x86_64 only, so an ARM build fails here, not at run time.
+RUN test "$(uname -m)" = x86_64 || { echo "bsc: only x86_64 is supported"; exit 1; } \
+    && curl -fsSL -o /tmp/bsc.tgz "https://github.com/B-Lang-org/bsc/releases/download/${BSC_VERSION}/bsc-${BSC_VERSION}-debian-12.15.tar.gz" \
+    && echo "${BSC_SHA256}  /tmp/bsc.tgz" | sha256sum -c - \
+    && mkdir /opt/bsc && tar xzf /tmp/bsc.tgz -C /opt/bsc --strip-components=1 --no-same-owner \
+    && chown -R root:root /opt/bsc \
+    && cd /opt/bsc \
+    && rm -rf doc ReleaseNotes.* bin/bluetcl bin/core/bluetcl lib/Bluesim lib/tcllib lib/VPI lib/Verilog.Quartus lib/Verilog.Vivado
 
 # --- Final runtime image ---
 FROM python:3.12-slim-bookworm AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    curl \
     g++ \
     libffi8 \
     libgmp10 \
@@ -103,14 +131,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=verilator-builder /opt/verilator-stage/usr/local /usr/local
 COPY --from=yosys-builder /opt/yosys-stage/usr/local /usr/local
 
-# Bluespec compiler (bsc), pinned by version and checked against its sha256. Installed under /opt;
 # bsc finds its own libraries relative to /opt/bsc/bin, so that directory goes on PATH (a symlink breaks it).
-ARG BSC_VERSION=2026.07.1
-ARG BSC_SHA256=dfbd36259398c65ee397eef2298c52ce0abeabd7ffff1d842ca0a8c05410caec
-RUN curl -fsSL -o /tmp/bsc.tgz "https://github.com/B-Lang-org/bsc/releases/download/${BSC_VERSION}/bsc-${BSC_VERSION}-debian-12.15.tar.gz" \
-    && echo "${BSC_SHA256}  /tmp/bsc.tgz" | sha256sum -c - \
-    && mkdir /opt/bsc && tar xzf /tmp/bsc.tgz -C /opt/bsc --strip-components=1 \
-    && rm -rf /tmp/bsc.tgz /opt/bsc/doc /opt/bsc/ReleaseNotes.*
+COPY --from=bsc-fetcher /opt/bsc /opt/bsc
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 RUN useradd --create-home --uid 10001 --shell /bin/bash workbench
