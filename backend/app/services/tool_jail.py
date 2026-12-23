@@ -1,0 +1,237 @@
+"""Shared pieces for tools that run on files the agent wrote: bsc and SymbiYosys.
+
+Such a tool never reads the workspace. Its adapter reads the inputs itself (regular
+files, no links, size-capped), checks them, and copies those exact bytes into a new run
+directory under ``build/``; the tool runs on that copy under Landlock (``landlock_exec``),
+with no network and its own PID namespace (``sandbox.without_network``). Its output is
+read in chunks with line and count caps, and the run directory is removed afterwards.
+"""
+
+import asyncio
+import contextlib
+import logging
+import os
+import re
+import secrets
+import shutil
+import stat
+import sys
+import time
+from collections.abc import AsyncIterator, Callable
+from pathlib import Path
+
+from app.services import landlock_exec
+
+logger = logging.getLogger(__name__)
+
+# One heavy tool run at a time (a bsc compile, a formal check or a simulation): each may
+# use most of its memory cap, and the app container has 1500 MB, shared with uvicorn.
+heavy_tool_slot = asyncio.Semaphore(1)
+
+_READ_CHUNK = 64 * 1024
+
+
+def jailed(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
+    """cmd under landlock_exec: it can read ro, write rw, and reach nothing else."""
+    args = [sys.executable, "-I", landlock_exec.__file__]
+    for flag, paths in (("--ro", ro), ("--rw", rw)):
+        for p in paths:
+            args += [flag, str(p)]
+    return [*args, "--", *cmd]
+
+
+def no_symlink_between(root: Path, rel: str) -> bool:
+    p = root
+    for part in Path(rel).parts:
+        p = p / part
+        if p.is_symlink():
+            return False
+    return True
+
+
+def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
+    """The bytes of a regular file, not following a link at its last component and never
+    blocking on a FIFO. Raises ValueError for anything else or a file over limit."""
+    shown = os.path.basename(name)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
+    except OSError as exc:
+        raise ValueError(f"{shown}: cannot be opened as a regular file ({exc.strerror})") from exc
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{shown}: not a regular file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{shown}: larger than {limit // 1024} KiB")
+    return data
+
+
+def read_beneath(root: Path, rel: str, limit: int) -> bytes:
+    """read_regular for root/rel, opening every directory on the way without following a
+    link, so no link (or one swapped in meanwhile) leads the read outside root."""
+    parts = Path(rel).parts
+    if not parts or any(p in ("", ".", "..") for p in parts) or Path(rel).is_absolute():
+        raise ValueError("not a plain relative path")
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError(f"{part} is not a directory ({exc.strerror})") from exc
+            os.close(fd)
+            fd = nxt
+        return read_regular(parts[-1], limit, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _mkdir_beneath(fd: int, rel: str, mode: int, what: str) -> int:
+    """Create (if missing) and open each part of rel under the directory fd, never through
+    a link. Returns an fd of the last part; the fd passed in is closed, also on an error."""
+    try:
+        for part in Path(rel).parts:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(part, mode, dir_fd=fd)
+            try:
+                nxt = os.open(part, _DIR_FLAGS, dir_fd=fd)
+            except OSError as exc:
+                raise ValueError(f"{what} must not be a symbolic link ({exc.strerror})") from exc
+            os.close(fd)
+            fd = nxt
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def new_run_dir(root: Path, build_dir: str, run_id: str, subdirs: tuple[str, ...]) -> Path:
+    """A new, private directory under root/build_dir. Every directory is made and opened
+    from its parent's fd, without following a link, so a link swapped in under build/
+    cannot place the run (and its Landlock write rule) elsewhere."""
+    safe = re.sub(r"[^A-Za-z0-9_-]", "_", run_id)[:32] or "run"
+    fd = _mkdir_beneath(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), build_dir, 0o755, build_dir)
+    try:
+        for _ in range(100):
+            name = f"{safe}-{secrets.token_hex(4)}"
+            try:
+                os.mkdir(name, 0o700, dir_fd=fd)
+                break
+            except FileExistsError:
+                continue
+        else:
+            raise ValueError("could not create a run directory")
+        for sub in subdirs:
+            os.close(_mkdir_beneath(os.open(name, _DIR_FLAGS, dir_fd=fd), sub, 0o700, build_dir))
+        run_dir = root / build_dir / name
+        # The path names the directory just made (nothing was swapped in meanwhile).
+        made = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        seen = os.stat(run_dir, follow_symlinks=False)
+        if (made.st_dev, made.st_ino) != (seen.st_dev, seen.st_ino):
+            raise ValueError(f"{build_dir} changed while the run directory was made")
+    finally:
+        os.close(fd)
+    return run_dir
+
+
+def _unlock_dirs(parent_fd: int, name: str, depth: int = 0) -> None:
+    """chmod 0700 the directory name under parent_fd and every directory below it (what a
+    run made unreadable), through fds: a link is never followed. One fd stays open per
+    level while it recurses."""
+    try:
+        pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISDIR(os.fstat(pfd).st_mode):
+            return
+        # An O_PATH fd cannot be fchmod-ed; its /proc entry names exactly that directory.
+        proc = f"/proc/self/fd/{pfd}"
+        os.chmod(proc, 0o700)
+        dfd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        return
+    finally:
+        os.close(pfd)
+    try:
+        with os.scandir(dfd) as entries:
+            children = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
+        if depth < 256:
+            for child in children:
+                _unlock_dirs(dfd, child, depth + 1)
+    finally:
+        os.close(dfd)
+
+
+def remove_tree(path: Path) -> None:
+    """Remove a run directory, also what the run made unreadable (chmod 000); links are
+    removed, never followed (rmtree works through fds on Linux). A failure is logged,
+    not raised."""
+    try:
+        parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        parent = None
+    if parent is not None:
+        try:
+            _unlock_dirs(parent, path.name)
+        finally:
+            os.close(parent)
+    shutil.rmtree(path, ignore_errors=True)
+    if os.path.lexists(path):
+        logger.warning("could not remove run directory %s", path)
+
+
+class CappedOutput:
+    """A tool's output, read in chunks: lines past max_lines are counted, not kept, and
+    each line (also one with no end yet) is cut at max_chars; the rest of a cut line is
+    dropped, so it never starts a line of its own. on_line sees every line, also those
+    past max_lines, so a tool's final status is not lost when its output is long."""
+
+    def __init__(self, max_lines: int, max_chars: int, on_line: Callable[[str], None] | None = None):
+        self.max_lines, self.max_chars = max_lines, max_chars
+        self.on_line = on_line
+        self.lines: list[str] = []
+        self.dropped = 0
+        self.timed_out = False
+
+    def _keep(self, raw: bytes) -> str | None:
+        line = raw[:self.max_chars].decode("utf-8", errors="replace").rstrip()
+        if self.on_line is not None:
+            self.on_line(line)
+        if len(self.lines) >= self.max_lines:
+            self.dropped += 1
+            return None
+        self.lines.append(line)
+        return line
+
+    async def stream(self, stdout: asyncio.StreamReader, deadline: float) -> AsyncIterator[str]:
+        """Yield each kept line until EOF; on the deadline (time.monotonic()), set timed_out."""
+        pending = b""
+        dropping = False  # inside a line already cut at max_chars: skip to its end
+        while True:
+            try:
+                chunk = await asyncio.wait_for(stdout.read(_READ_CHUNK), max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                self.timed_out = True
+                return
+            if not chunk:
+                break
+            if dropping:
+                end = chunk.find(b"\n")
+                if end < 0:
+                    continue
+                chunk, dropping = chunk[end + 1:], False
+            *complete, pending = (pending + chunk).split(b"\n")
+            if len(pending) > self.max_chars:  # a line with no end yet: cut it here
+                complete.append(pending)
+                pending, dropping = b"", True
+            for raw in complete:
+                line = self._keep(raw)
+                if line is not None:
+                    yield line
+        if pending:
+            self._keep(pending)

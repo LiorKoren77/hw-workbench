@@ -58,16 +58,18 @@ jobs:
             hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
           grep -qx SMOKE-OK smoke.log
 
-      # The policy tests that need the real bsc (its libraries, and that the allowed .bs
-      # samples compile). HWWB_REQUIRE_BSC makes a missing bsc fail them instead of skipping.
-      # Under production's limits: bsc_compile's sandbox (unshare, Landlock) must work there.
-      - name: bsc-gated tests, inside the image
+      # The tests that need the real bsc and sby (bsc's libraries, the allowed .bs samples
+      # compiling, real formal checks). HWWB_REQUIRE_BSC makes a missing tool fail them
+      # instead of skipping. Under production's limits: the sandbox (unshare, Landlock,
+      # prlimit) of bsc_compile and formal_check must work there.
+      - name: bsc- and sby-gated tests, inside the image
         run: |
           docker run --rm --memory 1500m --pids-limit 512 \
             --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -p no:cacheprovider tests/test_bsc_compile.py \
-            tests/test_policy.py -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py"
+            tests/test_formal_check.py tests/test_policy.py \
+            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py"
 
       # Push the very image that passed the smoke test; no second build that could differ from it.
       - name: Push image

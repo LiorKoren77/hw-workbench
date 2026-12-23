@@ -4,3 +4,4 @@ tools:
   verilator_lint: true
   soc_generator: true
   bsc_compile: true
+  formal_check: true

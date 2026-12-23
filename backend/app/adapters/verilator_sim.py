@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -11,10 +12,12 @@ from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.hdl_guard import check_design
 from app.services.sandbox import (
     SandboxError,
+    kill_process_group,
     resolve_in_workspace,
     spawn_contained,
     without_network,
 )
+from app.services.tool_jail import heavy_tool_slot
 from app.services.verilator_reports import (
     collect_verilator_coverage,
     parse_cocotb_results,
@@ -50,6 +53,15 @@ class VerilatorSimAdapter(ToolAdapter):
     params_model = VerilatorSimParams
 
     async def run(
+        self, run_id: str, workspace_dir: str, params: dict
+    ) -> AsyncIterator[str | ToolRunResult]:
+        # One heavy tool at a time: Verilator's C++ build can take hundreds of MB, and so can
+        # bsc and the formal solvers, in a 1500 MB container shared with uvicorn.
+        async with heavy_tool_slot, contextlib.aclosing(self._run(run_id, workspace_dir, params)) as items:
+            async for item in items:
+                yield item
+
+    async def _run(
         self, run_id: str, workspace_dir: str, params: dict
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = VerilatorSimParams.model_validate(params)
@@ -114,13 +126,18 @@ class VerilatorSimAdapter(ToolAdapter):
 
         diagnostics: list[Diagnostic] = []
         assert proc.stdout is not None
-        async for raw_line in proc.stdout:
-            line = raw_line.decode("utf-8", errors="replace").rstrip()
-            yield line
-            if diag := self._parse_diagnostic(line):
-                diagnostics.append(diag)
-
-        rc = await proc.wait()
+        try:
+            async for raw_line in proc.stdout:
+                line = raw_line.decode("utf-8", errors="replace").rstrip()
+                yield line
+                if diag := self._parse_diagnostic(line):
+                    diagnostics.append(diag)
+            rc = await proc.wait()
+        finally:
+            # On cancellation or an early close: the build and the simulation are gone
+            # before run() gives up heavy_tool_slot.
+            if proc.returncode is None:
+                await asyncio.shield(kill_process_group(proc))
 
         artifacts: dict[str, str] = {}
         waveform_table = ""

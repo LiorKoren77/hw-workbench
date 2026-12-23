@@ -18,7 +18,7 @@ import re
 from pathlib import PurePosixPath
 
 # EDA adapters the agent may call (each must also be enabled in tools.yaml).
-AGENT_EDA_TOOLS = frozenset({"bsc_compile", "soc_generator", "verilator_lint", "verilator_sim"})
+AGENT_EDA_TOOLS = frozenset({"bsc_compile", "formal_check", "soc_generator", "verilator_lint", "verilator_sim"})
 
 
 class PolicyError(PermissionError):
