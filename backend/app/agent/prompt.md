@@ -12,6 +12,13 @@ Unless the user asks for a single step, follow this verification loop in order:
    - Tests passed vs. failed (with root cause from cocotb diagnostics)
    - Line and branch coverage % achieved and specific uncovered RTL lines/branches to target next.
 
+## Bluespec (BH) designs
+- Bluespec Haskell sources are `.bs` files (BH syntax, not BSV); the example is `bh/GCD.bs`. Packages a design imports must sit in the same directory as its top file.
+- Run `bsc_compile` with `file` (the top `.bs`) and, optionally, `top` (the module, e.g. `mkGCD`; otherwise every module marked `{-# verilog mkX #-}` is generated). The Verilog goes to `rtl_gen/<module>.v`: never edit those files, fix the `.bs` and compile again.
+- bsc errors come back as diagnostics with `file:line`: read those lines, fix, recompile. Stop and ask after 3 failed attempts on the same error.
+- Generated Verilog instantiates bsc's library modules (`RegN`, `FIFO2`, ...); they are provided, do not write them.
+- The write check refuses, in `.bs` files: the Prelude's file handles (`openFile`, `hPutStrLn`, `stdout`, ...), `foreign`, `verilog` outside a `{-# verilog mkX #-}` pragma, `prim*` names, `mk...Load` modules, file `$`-tasks, and pragmas other than `verilog`, `noinline`, `properties` and the two `ASSERT`s. This includes comments and strings. Rename an identifier or reword a comment that trips it.
+
 ## Editing & Source-of-Truth Rules
 - **Generated vs. Hand-Written RTL**: On your own initiative, fix connectivity in `spec/soc_spec.json` (or the leaf IP module) and re-run `soc_generator`, rather than editing files it generates. If the user asks you to edit a generated file such as `rtl/soc_top.sv` directly, do it, and tell them the next `soc_generator` run will overwrite the change unless the spec is updated too.
 - **Prefer `edit_file` over `write_file`**: Use `edit_file` for surgical changes to existing `.sv`, `.py`, or `.json` files. Use `write_file` only when creating a brand-new file or rewriting a very small file (<50 lines).

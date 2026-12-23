@@ -26,7 +26,7 @@ DEFAULT_MAX_STEPS = 40
 # the work of a request (red team 2026-12: one request ran 21 simulations). These do.
 DEFAULT_MAX_TOOL_CALLS = 60
 DEFAULT_MAX_SIM_RUNS = 12
-SIM_TOOLS = frozenset({"verilator_sim"})
+SIM_TOOLS = frozenset({"bsc_compile", "verilator_sim"})
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -52,7 +52,7 @@ def _call_over_budget(name: str, tools_used: Counter[str]) -> str | None:
         return f"at most {max_calls} tool calls per request"
     max_sims = _env_positive_int("AGENT_MAX_SIM_RUNS", DEFAULT_MAX_SIM_RUNS)
     if name in SIM_TOOLS and sum(tools_used[t] for t in SIM_TOOLS) >= max_sims:
-        return f"at most {max_sims} simulations per request"
+        return f"at most {max_sims} simulations and bsc compiles per request"
     return None
 
 
@@ -85,7 +85,7 @@ def load_system_prompt(app_dir: Path) -> str:
     prompt_path = app_dir / "agent" / "prompt.md"
     prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else (
         "You are an RTL Hardware Design & Verification Agent. "
-        "Inspect workspace files first, then run soc_generator, verilator_lint, and verilator_sim."
+        "Inspect workspace files first, then run soc_generator, verilator_lint, and verilator_sim (bsc_compile first for a .bs design)."
     )
     # Only skill names + descriptions go in the prompt; the model fetches a skill with load_skill.
     index = skills_index(app_dir / "skills")

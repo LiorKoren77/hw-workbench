@@ -1,0 +1,31 @@
+package GCD where
+
+-- Euclid's greatest common divisor, one step per clock cycle.
+-- start is ready only when the unit is idle; result is ready when an answer is waiting.
+
+interface GCD =
+    start  :: Bit 16 -> Bit 16 -> Action
+    result :: Bit 16
+
+{-# verilog mkGCD #-}
+mkGCD :: Module GCD
+mkGCD =
+  module
+    x :: Reg (Bit 16) <- mkReg 0
+    y :: Reg (Bit 16) <- mkReg 0
+
+    rules
+      "swap": when x > y, y /= 0 ==> do
+          x := y
+          y := x
+
+      "subtract": when x <= y, y /= 0 ==> do
+          y := y - x
+
+    interface
+      start a b = do
+          x := a
+          y := b
+        when y == 0
+
+      result = x when y == 0

@@ -32,6 +32,8 @@ workspace/tb/*.fst
 workspace/tb/*.vcd
 workspace/tb/results.xml
 workspace/tb/.coverage
+workspace/build/
+workspace/rtl_gen/
 
 # Backups
 **/*.bak

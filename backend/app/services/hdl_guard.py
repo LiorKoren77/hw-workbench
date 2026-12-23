@@ -18,6 +18,7 @@ and every simulation is refused: the guard fails closed, it never silently skips
 
 import asyncio
 import re
+import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
@@ -26,6 +27,22 @@ from app.agent.policy import PolicyError, check_hdl_source
 from app.services.sandbox import kill_process_group, spawn_contained, without_network
 
 PARSE_TIMEOUT_S = 60.0
+
+
+def bsc_home() -> Path | None:
+    """bsc's install directory (bin/, lib/), or None if bsc is not on PATH."""
+    exe = shutil.which("bsc")
+    return Path(exe).resolve().parent.parent if exe else None
+
+
+def _trusted_library(path: Path) -> bool:
+    """Files a design may read from outside the workspace: Verilator's include files and
+    bsc's Verilog library (the modules bsc's output instantiates). Both are root-owned
+    parts of the image; bsc's file-loading modules are deleted from it (Dockerfile)."""
+    if "/share/verilator/include/" in path.as_posix():
+        return True
+    home = bsc_home()
+    return home is not None and path.is_relative_to(home / "lib" / "Verilog")
 
 # Parsed-design nodes that run native code, a shell command or touch host files.
 _FORBIDDEN = {
@@ -132,9 +149,9 @@ async def check_design(workspace: Path, tb_dir: Path, sources: list[Path]) -> li
         try:
             rel = path.relative_to(root).as_posix()
         except ValueError:
-            if "/share/verilator/include/" not in path.as_posix():
+            if not _trusted_library(path):
                 problems.append(f"The design reads a file outside the workspace: {name}")
-            continue  # Verilator's own include files (verilated_std.sv)
+            continue
         try:
             check_hdl_source(rel, path.read_text(encoding="utf-8", errors="replace"))
         except PolicyError as exc:
