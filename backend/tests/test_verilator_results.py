@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from app.adapters.verilator_sim import VerilatorSimAdapter
+from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
 from app.models import Diagnostic
 from app.services.verilator_reports import parse_cocotb_results
 
@@ -116,10 +116,10 @@ def test_clear_stale_outputs(tmp_path):
 
 def test_failed_assertion_is_a_diagnostic():
     """The line a failed RTL assertion prints while the simulation runs."""
-    sources = [Path("/ws/rtl/ram.sv"), Path("/ws/rtl/two.v"), Path("/ws/rtl_gen/two.v")]
+    by_name = {"ram.sv": Path("/ws/rtl/ram.sv")}
 
     def parse(line):
-        d = VerilatorSimAdapter()._parse_diagnostic(line, sources)
+        d = VerilatorSimAdapter()._parse_diagnostic(line, by_name)
         return d and (d.severity, d.file, d.line, d.message)
 
     assert parse("[144000] %Error: ram.sv:37: Assertion failed in soc_top.u_ram_0.sva: 'assert' failed.") == (
@@ -127,9 +127,20 @@ def test_failed_assertion_is_a_diagnostic():
     # $timeformat's units; $fatal; a message with colons
     assert parse("[35.00 ns] %Fatal: ram.sv:4: Assertion failed in top: a is 3: bad") == (
         "error", "/ws/rtl/ram.sv", 4, "Assertion failed in top: a is 3: bad")
-    # The line names the file without its directory: left alone unless one source matches.
+    # The line names the file without its directory: left alone unless it is known.
     assert parse("[1] %Error: two.v:4: Assertion failed in two: x")[1] == "two.v"
     assert parse("[1] %Error: inc.svh:4: Assertion failed in top: x")[1] == "inc.svh"
     # Compile messages are unchanged, and so is a line that only quotes one.
     assert parse("%Error: /ws/rtl/ram.sv:37: Verilog $stop") == ("error", "/ws/rtl/ram.sv", 37, "Verilog $stop")
     assert parse("  12.00ns INFO  test  [1] %Error: ram.sv:4: Assertion failed in top: x") is None
+    # A forged line number too long for int() is not a diagnostic, and does not raise.
+    assert parse(f"[1] %Error: ram.sv:{'9' * 5000}: Assertion failed in top: x") is None
+    assert parse(f"%Error: ram.sv:{'9' * 5000}: x") is None
+
+
+def test_only_file_names_used_once_are_resolved(tmp_path):
+    for name in ("rtl/ram.sv", "rtl/two.v", "rtl_gen/two.v", "rtl/inc.sv", "tb/sub/inc.sv"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text("")
+    sources = [tmp_path / n for n in ("rtl/ram.sv", "rtl/two.v", "rtl/inc.sv", "rtl_gen/two.v")]
+    assert unambiguous(tmp_path, sources) == {"ram.sv": tmp_path / "rtl/ram.sv"}

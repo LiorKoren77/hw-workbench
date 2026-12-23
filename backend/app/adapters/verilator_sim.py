@@ -26,10 +26,17 @@ from app.services.verilator_reports import (
 from app.services.waveform_slicer import slice_waveform_tail
 
 VERILATOR_DIAG_RE = re.compile(
-    r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d+)(?::\d+)?:\s+(.*)$"
+    r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d{1,9})(?::\d+)?:\s+(.*)$"
 )
 # What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
-ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d+): (Assertion failed in .*)$")
+ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
+
+
+
+def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
+    """The sources whose file name occurs once in the workspace, by name. A runtime message
+    has only the name, and an `include`d file may share it with a source."""
+    return {p.name: p for p in sources if sum(1 for _ in workspace.rglob(p.name)) == 1}
 
 
 class VerilatorSimParams(BaseModel):
@@ -135,6 +142,7 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
+        by_name = unambiguous(Path(workspace_dir), sources)
         cmd = [
             "make",
             "-C",
@@ -171,7 +179,7 @@ class VerilatorSimAdapter(ToolAdapter):
             async for raw_line in proc.stdout:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 yield line
-                if diag := self._parse_diagnostic(line, sources):
+                if diag := self._parse_diagnostic(line, by_name):
                     diagnostics.append(diag)
             rc = await proc.wait()
         finally:
@@ -240,14 +248,13 @@ class VerilatorSimAdapter(ToolAdapter):
             stderr=asyncio.subprocess.STDOUT,
         )
 
-    def _parse_diagnostic(self, line: str, sources: list[Path]) -> Diagnostic | None:
+    def _parse_diagnostic(self, line: str, by_name: dict[str, Path]) -> Diagnostic | None:
         if match := ASSERTION_RE.match(line):
             name, line_no, text = match.groups()
             # Verilator prints the file without its directory here.
-            paths = [str(p) for p in sources if p.name == name]
             return Diagnostic(
                 severity="error",
-                file=paths[0] if len(paths) == 1 else name,
+                file=str(by_name.get(name, name)),
                 line=int(line_no),
                 message=text,
             )
