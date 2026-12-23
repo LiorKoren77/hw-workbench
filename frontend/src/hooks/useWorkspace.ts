@@ -60,9 +60,17 @@ export function useWorkspace() {
       const content = await fetchWorkspaceFile(path);
       if (seq === fileSeqRef.current) show({ path, content });
     } catch (err) {
-      // Deleted or no longer readable: close it. A network error or a 5xx: keep the last
-      // good copy rather than close the user's file.
-      if (seq === fileSeqRef.current && isDefinitive(err)) show(null);
+      if (seq !== fileSeqRef.current) return;
+      if (path !== shownPathRef.current) {
+        // This took over a file the user was opening, and it failed: keep showing the
+        // previous file and say why, as openFile would have.
+        wantedPathRef.current = shownPathRef.current;
+        setError((err as Error).message);
+      } else if (isDefinitive(err)) {
+        // The shown file was deleted or is no longer readable: close it. A network error
+        // or a 5xx keeps the last good copy rather than close the user's file.
+        show(null);
+      }
     }
   }, [show]);
 

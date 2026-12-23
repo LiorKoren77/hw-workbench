@@ -12,10 +12,15 @@ export class HttpError extends Error {
   }
 }
 
-/** The server's own answer that the thing cannot be shown (4xx: gone, invalid, refused),
- * as opposed to a network error or a 5xx, after which the last good copy is kept. */
+// The API's own answers that a file or the spec cannot be shown: 400 unreadable, 403
+// refused, 404 / 410 gone, 422 invalid spec.
+const DEFINITIVE_STATUSES = new Set([400, 403, 404, 410, 422]);
+
+/** The server's answer that the thing cannot be shown, as opposed to a network error, a
+ * 5xx, or a transient 4xx from a proxy (401, 408, 429), after which the last good copy is
+ * kept. */
 export function isDefinitive(err: unknown): boolean {
-  return err instanceof HttpError && err.status >= 400 && err.status < 500;
+  return err instanceof HttpError && DEFINITIVE_STATUSES.has(err.status);
 }
 
 export async function fetchWorkspaceTree(): Promise<FileNode> {
