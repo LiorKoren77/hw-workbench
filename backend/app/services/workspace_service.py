@@ -6,7 +6,7 @@ from pathlib import Path
 from app.models import FileNode, SoCSpec
 
 IGNORED_DIRS = {".git", "__pycache__", "build", "node_modules", ".venv"}
-ALLOWED_WRITE_EXTENSIONS = {".sv", ".svh", ".v", ".vh", ".py", ".json", ".md", ".txt"}
+ALLOWED_WRITE_EXTENSIONS = {".sv", ".svh", ".v", ".vh", ".bs", ".py", ".json", ".md", ".txt"}
 
 # Repo root is four levels up from this file: services -> app -> backend -> repo.
 # Anchoring here keeps the workspace the same no matter which directory the server starts in.

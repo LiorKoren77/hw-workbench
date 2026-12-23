@@ -3,15 +3,24 @@
 import contextlib
 import importlib
 import pkgutil
+import re
+import shutil
+import subprocess
 import sys
 import textwrap
+import time
 import types
 from pathlib import Path
 
 import pytest
 
 from app.agent import policy
-from app.agent.policy import PolicyError, check_hdl_source, check_python_source
+from app.agent.policy import (
+    PolicyError,
+    check_bh_source,
+    check_hdl_source,
+    check_python_source,
+)
 
 WORKSPACE = Path(__file__).resolve().parents[2] / "workspace"
 
@@ -463,3 +472,240 @@ def test_hdl_legit_allowed(src):
 )
 def test_workspace_hdl_allowed(path):
     check_hdl_source(path.name, path.read_text())
+
+
+# ---------------- Bluespec Haskell (.bs) ----------------
+
+def _bs(body: str) -> str:
+    return "package M where\n\n" + textwrap.dedent(body).strip() + "\n"
+
+
+# The reason each rule gives, so every case below pins the rule that refuses it.
+_IO, _PRAGMA, _FOREIGN, _VERILOG, _PRIM, _TASK = (
+    "file handles", "pragma other than", "foreign functions", "'verilog' outside",
+    "compiler primitives", "-tasks that",
+)
+
+BH_BYPASSES = {
+    # Confirmed against bsc 2026.07.1: wrote a host file while bsc elaborated the design.
+    "elaboration_open_file": (_IO, """
+        mkM :: Module Empty
+        mkM = module
+          h <- openFile "/tmp/x" WriteMode
+          hPutStrLn h "pwned"
+          hClose h
+    """),
+    # Confirmed: made bsc run `sh` on its generated Verilog.
+    "options_pragma_verilog_filter": (_PRAGMA, """
+        {-# properties mkM = { verilog, options = { "-verilog-filter", "sh" } } #-}
+        mkM :: Module Empty
+        mkM = module
+          r :: Reg (Bit 4) <- mkReg 0
+    """),
+    # Confirmed in review: the comment hid the string from a regex; bsc made it a port name.
+    "comment_inside_pragma_hides_string": (_PRAGMA, """
+        {-# properties mkM = {
+          -- #-}
+          verilog,
+          CLK = "c); initial $finish; //"
+        } #-}
+    """),
+    "nested_comment_inside_pragma": (_PRAGMA, '{-# properties mkM = { {- {- #-} -} -} verilog } #-}'),
+    "options_uppercase_no_string": (_PRAGMA, "{-# properties mkM = { OPTIONS = { } } #-}"),
+    "options_lowercase_no_string": (_PRAGMA, "{-# properties mkM = { options = { } } #-}"),
+    "pragma_clk_identifier": (_PRAGMA, "{-# properties mkM = { CLK = myClk } #-}"),
+    "pragma_string_multiline": (_PRAGMA, '{-# properties mkM = {\n  verilog,\n  RSTN = "x"\n} #-}'),
+    "unknown_pragma": (_PRAGMA, "{-# synthesize mkM #-}"),
+    "unclosed_pragma": (_PRAGMA, "{-# verilog mkM"),
+    "qualified_open_file": (_IO, """
+        import qualified Prelude as P
+        x = P.openFile "/etc/passwd" P.ReadMode
+    """),
+    "digit_before_name": (_IO, 'h <- 1openFile "/tmp/x" (1WriteMode)'),
+    "read_stdin_line": (_IO, "x = hGetLine stdin"),
+    "write_stderr": (_IO, 'x = hPutStr stderr "leak"'),
+    "name_in_comment_still_refused": (_IO, "-- openFile here is refused too\nx = 1"),
+    "unicode_letter_before_name": (_IO, 'x = \u00e9openFile "/etc/passwd"'),
+    # Conservative: stdout' is a different name in BH, refused anyway.
+    "prime_after_name": (_IO, "stdout' = 1"),
+    "foreign_verilog_module": (_FOREIGN, 'foreign countOnes :: Bit n -> Bit 32 = "pop_count"'),
+    "foreign_no_name": (_FOREIGN, "foreign evil :: Bit 32 -> Bit 32"),
+    "module_verilog_import": (_VERILOG, 'mkI = module verilog "SomeMod" "CLK" { x = "OUT_X"; }'),
+    "module_comment_verilog": (_VERILOG, 'mkI = module {- x -} verilog "SomeMod" "CLK" { }'),
+    "primitive_decl_plain_name": (_PRIM, "primitive myOp :: Bit 32 -> Bit 32"),
+    "prim_name_use": (_PRIM, 'x = primOpenFile "/etc/passwd"'),
+    "system_task": (_TASK, 'r = $system "id"'),
+    "fopen_task": (_TASK, 'f <- $fopen "/etc/passwd" "r"'),
+    "fwrite_task": (_TASK, '$fwrite f "x"'),
+    "getenv_task": (_TASK, 'x = $getenv "ANTHROPIC_API_KEY"'),
+    "readmem_task": (_TASK, '$readmemh "/etc/passwd" mem'),
+    "dumpfile_task": (_TASK, '$dumpfile "/home/u/.bashrc"'),
+}
+
+
+@pytest.mark.parametrize(("reason", "src"), BH_BYPASSES.values(), ids=BH_BYPASSES.keys())
+def test_bh_bypass_refused(reason, src):
+    with pytest.raises(PolicyError, match=re.escape(reason)):
+        policy.check_write("bh/M.bs", _bs(src))
+
+
+@pytest.mark.parametrize(
+    "src",
+    [
+        "{-#" * 200_000,
+        "{-# verilog mkM" + " " * 200_000 + "x",
+        "{-# noinline f" + " " * 200_000 + "1",
+        "{-# properties m = { verilog" + " " * 200_000 + "x",
+        "{-# verilog mkM #-}\n" * 30_000,
+    ],
+    ids=["many_unclosed", "verilog_blanks", "noinline_blanks", "properties_blanks", "many_valid"],
+)
+def test_bh_check_is_linear(src):
+    # 600 KB took 0.06 s; a quadratic pattern took 22 s on 96 KB.
+    start = time.perf_counter()
+    with contextlib.suppress(PolicyError):
+        check_bh_source("bh/M.bs", src)
+    assert time.perf_counter() - start < 2
+
+
+# Real BH that must stay writable. Each compiles with bsc 2026.07.1 (see test_bh_legit_compiles).
+BH_LEGIT = {
+    "gcd": """
+        import FIFO
+        import RegFile
+
+        -- Euclid's GCD, one subtraction per cycle.
+        interface GCD =
+          start  :: Bit 16 -> Bit 16 -> Action
+          result :: Bit 16
+
+        {-# properties mkGCD = { verilog, alwaysReady } #-}
+        mkGCD :: Module GCD
+        mkGCD = module
+          x :: Reg (Bit 16) <- mkReg 0
+          y :: Reg (Bit 16) <- mkReg 0
+          rules
+            "swap": when x > y, y /= 0 ==> do
+              x := y
+              y := x
+            "subtract": when x <= y, y /= 0 ==> do
+              y := y - x
+          interface
+            start a b = do
+              x := a
+              y := b
+            result = x
+    """,
+    "infix_backticks_and_display": """
+        {- A block comment with {- a nested one -} inside. -}
+        interface Ifc =
+          x :: Bit 8
+
+        plus :: Bit 8 -> Bit 8 -> Bit 8
+        plus a b = a + b
+
+        {-# verilog mkM #-}
+        mkM :: Module Ifc
+        mkM = module
+          r :: Reg (Bit 8) <- mkReg 10
+          rules
+            "tick": when True ==> do
+              r := r `plus` 1
+              $display "r = %d (costs $5)" r
+          interface Ifc
+            x = r
+    """,
+    "regfile_and_primes": """
+        import RegFile
+
+        interface Ifc =
+          x :: Bit 8
+
+        {-# verilog mkM #-}
+        mkM :: Module Ifc
+        mkM = module
+          rf :: RegFile (Bit 4) (Bit 8) <- mkRegFileFull
+          r' :: Reg (Bit 4) <- mkReg 0
+          let primary = 1
+              opt = r' + primary
+          rules
+            "step": when True ==> r' := opt
+          interface Ifc
+            x = rf.sub r'
+    """,
+    # Words the first version refused (review F6), and every allowed pragma form.
+    "former_false_positives_and_pragmas": """
+        -- Bus options: Handle wraparound when the FIFO is full; the Verilog output is small.
+        data Dir = ReadMode | WriteMode
+          deriving (Eq, Bits)
+
+        interface Ifc =
+          x :: Bit 4
+
+        {-# noinline inc #-}
+        inc :: Bit 4 -> Bit 4
+        inc v = v + 1
+
+        {-# properties mkM = { verilog, alwaysReady, synthesize } #-}
+        mkM :: Module Ifc
+        mkM = module
+          r :: Reg (Bit 4) <- mkReg 0
+          d :: Reg Dir <- mkReg ReadMode
+          let options = 3
+          rules
+            {-# ASSERT fire when enabled #-}
+            "go": when True ==> do
+              r := inc r + options
+              d := if d == ReadMode then WriteMode else ReadMode
+          interface Ifc
+            x = r
+
+        {-# verilog mkN { noReady } #-}
+        mkN :: Module Ifc
+        mkN = mkM
+    """,
+}
+
+
+@pytest.mark.parametrize("src", BH_LEGIT.values(), ids=BH_LEGIT.keys())
+def test_bh_legit_allowed(src):
+    policy.check_write("bh/M.bs", _bs(src))
+
+
+@pytest.mark.skipif(shutil.which("bsc") is None, reason="bsc not installed")
+@pytest.mark.parametrize("src", BH_LEGIT.values(), ids=BH_LEGIT.keys())
+def test_bh_legit_compiles(src, tmp_path):
+    (tmp_path / "M.bs").write_text(_bs(src))
+    out = subprocess.run(
+        ["bsc", "-verilog", "-u", "M.bs"], check=False, cwd=tmp_path, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=120,
+    )
+    assert out.returncode == 0, out.stdout + out.stderr
+
+
+def test_bs_files_are_writable(tmp_path):
+    from app.services.workspace_service import WorkspaceService
+
+    ws = WorkspaceService(tmp_path / "workspace")
+    assert ws.write_file("bh/M.bs", _bs(BH_LEGIT["gcd"]), check=policy.check_write)["created"]
+    with pytest.raises(PolicyError):
+        ws.edit_file("bh/M.bs", "import RegFile", "import RegFile\nx = stdout",
+                     check=policy.check_write)
+
+
+@pytest.mark.skipif(shutil.which("bsc") is None, reason="bsc not installed")
+def test_bsc_library_only_prelude_and_printtype_mention_io():
+    # check_bh_source refuses the Prelude's IO names, which is enough only while no other
+    # library package wraps them under another name (review F1). PrintType only names the
+    # Handle type. A new bsc release that adds such a wrapper fails here.
+    libs = Path(shutil.which("bsc")).resolve().parent.parent / "lib" / "Libraries"
+    io = re.compile(
+        rb"Prelude\.(?:openFile|hPutStr|hPutStrLn|hClose|hFlush|hGetLine|hGetChar|hIsEOF"
+        rb"|hSetBuffering|hGetBuffering|stdin|stdout|stderr|Handle)\b"
+        rb"|prim\w*(?:Handle|File|Std)\w*"
+    )
+    users = sorted(
+        bo.relative_to(libs).as_posix() for bo in libs.rglob("*.bo") if io.search(bo.read_bytes())
+    )
+    assert users == ["Prelude.bo", "PrintType.bo"]
+    assert set(io.findall((libs / "PrintType.bo").read_bytes())) == {b"Prelude.Handle"}
