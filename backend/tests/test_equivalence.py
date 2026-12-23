@@ -67,7 +67,7 @@ def test_skill_is_listed_and_loads():
     assert "`formal-equivalence`" in index
     body = skills.load_skill("formal-equivalence").body
     for needle in ("miter", "assume", "EN_", "RDY_", "bmc", "abc_pdr", "formal/eq_gcd.sv",
-                   "counterexample"):
+                   "counterexample", '"cover"', "_mutant.v"):
         assert needle in body, needle
 
 
@@ -118,3 +118,30 @@ def test_bsc_gcd_injected_bug_is_found(gcd_ws):
     _, proof = _run(FormalCheckAdapter(), gcd_ws,
                     {"files": FILES, "top": "eq_gcd", "mode": "prove", "engine": "abc_pdr"})
     assert proof.metadata["result"] == "FAIL", proof
+
+
+@needs_bsc
+@needs_sby
+def test_bsc_gcd_miter_is_not_vacuous(gcd_ws):
+    _, res = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover"})
+    assert res.status == "passed", res
+    assert res.metadata["unreached_covers"] == []
+
+
+@needs_bsc
+@needs_sby
+def test_bsc_gcd_vacuous_miter_passes_bmc_but_fails_cover(gcd_ws):
+    """Why the skill runs cover: an assume that rules out every call makes BMC pass even
+    against a broken design, and only the covers show it."""
+    hand = gcd_ws / "formal/gcd_hand.v"
+    hand.write_text(hand.read_text().replace("if (x > y) begin", "if (x >= y) begin"))
+    miter = gcd_ws / "formal/eq_gcd.sv"
+    text = miter.read_text()
+    assert text.count("assume (!go || bsv_rdy_start);") == 1
+    miter.write_text(text.replace("assume (!go || bsv_rdy_start);", "assume (!go);"))
+
+    _, bmc = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "bmc", "depth": 6})
+    assert bmc.status == "passed", bmc
+    _, cover = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover"})
+    assert cover.status == "failed", cover
+    assert len(cover.metadata["unreached_covers"]) == 2, cover.metadata

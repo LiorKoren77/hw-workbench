@@ -1,6 +1,8 @@
 // Hand-written GCD: the same algorithm as bh/GCD.bs (Euclid by subtraction, one step per
-// clock cycle), written directly in Verilog. formal/eq_gcd.sv checks that it behaves
-// exactly like bsc's mkGCD (rtl_gen/mkGCD.v) on every cycle.
+// clock cycle), written directly in Verilog. formal/eq_gcd.sv checks that it behaves like
+// bsc's mkGCD (rtl_gen/mkGCD.v) on every cycle after reset, for callers that keep bsc's
+// contract (start only while ready): the same ready and done, and the same result while
+// done (result is not compared while busy).
 //
 // It lives in formal/, not rtl/: everything in rtl/ is compiled into every simulation and
 // linted together, where a second top-level module would fail lint (MULTITOP).

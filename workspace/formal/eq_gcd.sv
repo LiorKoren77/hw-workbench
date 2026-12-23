@@ -7,6 +7,8 @@
 //     mode=bmc depth=6                     a quick search for a difference (deeper BMC
 //                                          gets slow fast: depth 8 ~10 s, depth 10 ~80 s)
 //     mode=prove engine=abc_pdr            the proof, for every cycle (~1 s)
+//     mode=cover                           the check is not vacuous: a computation
+//                                          starts and finishes with a non-zero result
 module eq_gcd (
     input wire        clk,
     input wire        rst_n_in,  // the solver may also reset both at any later cycle
@@ -42,6 +44,17 @@ module eq_gcd (
     // bsc's contract: an Action method is enabled only while it is ready. Without this the
     // solver would call start on a busy mkGCD, which bsc's own callers never do.
     always @(*) assume (!go || bsv_rdy_start);
+
+    // Not vacuous: the assumptions and the reset still let a computation start and
+    // finish (a mistake in them could make every check PASS without testing anything).
+    reg was_busy = 1'b0;
+    always @(posedge clk) if (!init && !bsv_rdy_start) was_busy <= 1'b1;
+    always @(*) begin
+        if (!init) begin
+            cover (!bsv_rdy_start);                                  // a computation runs
+            cover (was_busy && bsv_rdy_result && bsv_result != 16'd0); // and finishes
+        end
+    end
 
     // The outputs agree on every cycle after the first reset. A value method's result is
     // compared only while it is ready (otherwise it is undefined).
