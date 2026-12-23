@@ -591,8 +591,10 @@ def test_bh_bad_pragma_reports_only_the_pragma():
         "{-# noinline f" + " " * 200_000 + "1",
         "{-# properties m = { verilog" + " " * 200_000 + "x",
         "{-# verilog mkM #-}\n" * 30_000,
+        "-- " + "mk" * 300_000,
     ],
-    ids=["many_unclosed", "verilog_blanks", "noinline_blanks", "properties_blanks", "many_valid"],
+    ids=["many_unclosed", "verilog_blanks", "noinline_blanks", "properties_blanks", "many_valid",
+         "mk_without_load"],
 )
 def test_bh_check_is_linear(src):
     # 600 KB took 0.06 s; a quadratic pattern took 22 s on 96 KB.

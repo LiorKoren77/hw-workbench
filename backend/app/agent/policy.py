@@ -457,7 +457,8 @@ _BH_RULES: list[tuple[re.Pattern[str], str]] = [
     # mkRegFileLoad "/etc/passwd" compiles to RegFileLoad #(.file("/etc/passwd")): a parameter,
     # not a $readmemh the Verilog checks would see (confirmed). The image also has no
     # file-loading Verilog modules (Dockerfile), so this is the first of two locks.
-    (_bh_word(r"[mM]k[A-Za-z0-9_']*Load[A-Za-z0-9_']*|[lL]oadFormat"),
+    # The gap may not cross another "mk", or a long run of "mk" without "Load" is quadratic.
+    (re.compile(r"[mM]k(?:(?![mM]k)[A-Za-z0-9_'])*Load|[lL]oadFormat(?![A-Za-z0-9_])"),
      "memories loaded from a file (mk...Load, loadFormat): initialise them in the design"),
     (re.compile(
         r"\$(?:system|dumpfile|readmem\w*|writemem\w*|" + _FILE_TASKS + r")(?![A-Za-z0-9_])",
