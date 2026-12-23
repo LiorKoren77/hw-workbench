@@ -4,9 +4,12 @@
 #   docker run --rm -i <image> bash -s < scripts/smoke-formal.sh
 set -euo pipefail
 
+# Everything runs inside main(), called on the last line: bash has read the whole script before any
+# command starts, so a tool that reads stdin cannot eat the rest of it. Tools also get /dev/null.
+main() {
 [ "$(id -u)" = 10001 ] || { echo "not running as the workbench user"; exit 1; }
-yosys -V
-z3 --version
+yosys -V </dev/null
+z3 --version </dev/null
 
 dir="$(mktemp -d)"
 trap 'rm -rf "$dir"' EXIT
@@ -25,7 +28,7 @@ mkTop = module
   interface Ifc
     x = r
 BS
-bsc -verilog -u -g mkTop Top.bs >bsc.log 2>&1 || { cat bsc.log; exit 1; }
+bsc -verilog -u -g mkTop Top.bs </dev/null >bsc.log 2>&1 || { cat bsc.log; exit 1; }
 test -s mkTop.v
 
 # sby: a 4-bit counter. With depth 5 it reaches 5, so "c < 6" must PASS and "c < 5" must FAIL.
@@ -50,9 +53,11 @@ prep -top t
 t.sv
 SBY
   rm -rf t
-  sby -f t.sby >sby.log 2>&1 || true
+  sby -f t.sby </dev/null >sby.log 2>&1 || true
   grep -q "DONE ($2" sby.log || { cat sby.log; echo "expected $2 for bound $1"; exit 1; }
 }
 run_sby 7 PASS
 run_sby 5 FAIL
 echo "SMOKE-OK"
+}
+main "$@"

@@ -47,19 +47,20 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Smoke-test the formal toolchain (bsc, yosys, z3, sby)
-        run: docker run --rm -i hw-workbench:ci bash -s < scripts/smoke-formal.sh
+        # The exit code alone is not enough: the step also needs the script's last line.
+        run: |
+          set -o pipefail
+          docker run --rm -i hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
+          grep -qx SMOKE-OK smoke.log
 
-      # Same build again, served from the cache above, now pushed.
+      # Push the very image that passed the smoke test; no second build that could differ from it.
       - name: Push image
         if: github.event_name != 'pull_request'
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: |
-            ghcr.io/liorkoren77/hw-workbench:latest
-            ghcr.io/liorkoren77/hw-workbench:${{ github.sha }}
-          cache-from: type=gha
+        run: |
+          for tag in latest "${GITHUB_SHA}"; do
+            docker tag hw-workbench:ci "ghcr.io/liorkoren77/hw-workbench:${tag}"
+            docker push "ghcr.io/liorkoren77/hw-workbench:${tag}"
+          done
 
   # Deploys to the Azure VM with `az vm run-command`: Azure login is OIDC (no stored password),
   # and nothing inbound is opened on the VM. Skipped until the AZURE_* repository variables exist.
