@@ -45,15 +45,28 @@ class WaveformPreview:
 
 WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
 
-# What the testbench Makefile compiles: VERILOG_SOURCES += $(wildcard $(CURDIR)/../rtl/*.sv
-# $(CURDIR)/../rtl/*.v $(CURDIR)/../rtl_gen/*.v). Hand-written SystemVerilog and Verilog,
-# and bsc's output.
+# The RTL every simulation compiles: hand-written SystemVerilog and Verilog, and bsc's
+# output. The adapter checks these files and then gives make this exact list
+# (VERILOG_SOURCES=... on make's command line overrides the Makefile's own wildcard), so
+# the build compiles what the guard parsed, in the same order. Dot files are skipped, as
+# make's $(wildcard) skips them when the Makefile is run by hand.
 SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
+# A path make passes on without splitting or expanding it: no space, $, quote, #, ...
+_MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
 def sim_sources(tb_dir: Path) -> list[Path]:
-    """The RTL files the testbench build reads, in the Makefile's order."""
-    return [p for d, pattern in SIM_SOURCE_GLOBS for p in sorted((tb_dir.parent / d).glob(pattern))]
+    """The RTL files the testbench build compiles, in order."""
+    return [
+        p for d, pattern in SIM_SOURCE_GLOBS
+        for p in sorted((tb_dir.parent / d).glob(pattern))
+        if not p.name.startswith(".")
+    ]
+
+
+def unsafe_for_make(paths: list[Path]) -> list[str]:
+    """Paths make would split or expand, so the build would not get them as checked."""
+    return [str(p) for p in paths if not _MAKE_SAFE_PATH.fullmatch(str(p))]
 
 
 class VerilatorSimAdapter(ToolAdapter):
@@ -92,10 +105,17 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        # Check the files the testbench Makefile compiles, as Verilator parses them (with
-        # bsc's library on the search path), before anything is compiled or run.
+        # Check the files the build compiles, as Verilator parses them (with bsc's library
+        # on the search path), before anything is compiled or run.
         sources = sim_sources(tb_dir)
         lib = bsc_verilog_lib()
+        unsafe = unsafe_for_make(sources + ([lib] if lib is not None else []))
+        if unsafe:
+            msg = ("Rename these files (letters, digits and _ . + - only), so make gets "
+                   "them as checked: " + ", ".join(unsafe[:8]))
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
         try:
             problems = await check_design(
@@ -119,6 +139,8 @@ class VerilatorSimAdapter(ToolAdapter):
             "SIM=verilator",
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
+            # Exactly the files the guard checked; overrides the Makefile's VERILOG_SOURCES.
+            "VERILOG_SOURCES=" + " ".join(str(p) for p in sources),
         ]
         if lib is not None:
             # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.

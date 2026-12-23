@@ -547,7 +547,7 @@ def test_bsc_output_simulates_with_cocotb(tmp_path):
     assert sim.status == "passed", (sim, log[-3000:])
     assert sim.metadata["tests"]["passed"] == 1
     assert "Checking 1 RTL file(s)" in log
-    assert "BSC_VERILOG_LIB=" in log
+    assert "BSC_VERILOG_LIB=" in log and "VERILOG_SOURCES=" in log
 
 
 @needs_bsc

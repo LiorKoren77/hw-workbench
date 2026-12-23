@@ -60,10 +60,13 @@ class VerilatorLintAdapter(ToolAdapter):
             return
 
         rel_sources = [_rel(root, p) for p in sources]
-        # bsc's library on the search path, so rtl_gen/*.v (which instantiates FIFO2,
-        # RegN, ...) lints like any other Verilog.
+        # Module search path: rtl_gen/, so hand-written RTL that instantiates a bsc module
+        # (mkGCD) finds it, and bsc's library, so rtl_gen/*.v (which instantiates FIFO2,
+        # RegN, ...) lints like any other Verilog. Lint runs nothing.
+        libs = ["-y", "rtl_gen"] if (root / "rtl_gen").is_dir() else []
         lib = bsc_verilog_lib()
-        libs = ["-y", str(lib)] if lib is not None else []
+        if lib is not None:
+            libs += ["-y", str(lib)]
         cmd = ["verilator", "--lint-only", "-Wall", "--sv", *libs, *rel_sources]
         yield f"[verilator-lint] Running: {' '.join(cmd)}"
 
