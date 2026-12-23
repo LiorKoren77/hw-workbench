@@ -41,6 +41,10 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      # A failure here stops the deploy job below (it needs this one).
+      - name: Smoke-test the formal toolchain (bsc, yosys, z3, sby)
+        run: docker run --rm -i --user 10001 ghcr.io/liorkoren77/hw-workbench:${{ github.sha }} bash -s < scripts/smoke-formal.sh
+
   # Deploys to the Azure VM with `az vm run-command`: Azure login is OIDC (no stored password),
   # and nothing inbound is opened on the VM. Skipped until the AZURE_* repository variables exist.
   deploy:
