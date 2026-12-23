@@ -261,4 +261,6 @@ class CappedOutput:
                 if line is not None:
                     yield line
         if pending:
-            self._keep(pending)
+            line = self._keep(pending)
+            if line is not None:
+                yield line

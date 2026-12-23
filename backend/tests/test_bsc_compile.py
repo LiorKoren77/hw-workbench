@@ -204,9 +204,10 @@ def fake_bsc(monkeypatch, fake_home):
             seen["run_dir"] = Path(kw["cwd"]) / cmd[cmd.index("-p") + 1].split(":")[1].removesuffix("/src")
             return proc
 
-        async def killed(p, grace=0):
+        async def killed(p, grace=0):  # like kill_process_group: an exit code stays
             seen["killed"] = True
-            p.returncode = -9
+            if p.returncode is None:
+                p.returncode = -9
 
         monkeypatch.setattr(bsc_compile, "spawn_contained", spawn)
         monkeypatch.setattr(bsc_compile, "without_network", lambda c: c)

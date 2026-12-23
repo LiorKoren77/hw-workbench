@@ -202,7 +202,7 @@ def fake_sby(monkeypatch, tmp_path):
         when it starts. The trace slicer runs for real, outside the jail."""
         async def spawn(cmd, **kw):
             if str(Path(waveform_slicer.__file__).resolve()) in cmd:
-                seen["slicer_cmd"] = cmd
+                seen["slicer_cmd"], seen["slicer_env"] = cmd, kw["env"]
                 return await asyncio.create_subprocess_exec(*cmd[cmd.index("--") + 1:], **kw)
             run_dir = Path(kw["cwd"])
             for rel, content in (writes or {}).items():
@@ -221,10 +221,16 @@ def fake_sby(monkeypatch, tmp_path):
 
         async def killed(p, grace=0):
             seen["killed"] = True
-            p.returncode = -9
+            seen.setdefault("swept", []).append(p.returncode)
+            if p.returncode is None:
+                p.returncode = -9
+
+        def no_network(cmd):
+            seen.setdefault("no_network", []).append(cmd)
+            return cmd
 
         monkeypatch.setattr(formal_check, "spawn_contained", spawn)
-        monkeypatch.setattr(formal_check, "without_network", lambda c: c)
+        monkeypatch.setattr(formal_check, "without_network", no_network)
         monkeypatch.setattr(formal_check, "kill_process_group", killed)
         seen["sby"] = str(tools / "sby")
         return seen
@@ -561,8 +567,7 @@ def test_capped_output_drops_the_rest_of_a_cut_line():
         return kept, seen, out.lines
 
     kept, seen, lines = asyncio.run(go())
-    assert kept == ["abcde", "klm", "nnnnn"]
-    assert seen == lines == ["abcde", "klm", "nnnnn", "pq"]
+    assert kept == seen == lines == ["abcde", "klm", "nnnnn", "pq"]  # the last line too
 
 
 def test_memory_words_in_the_design_do_not_hide_a_verdict(tmp_path, fake_sby):
@@ -828,6 +833,8 @@ def test_a_fail_shows_the_counterexample_from_a_jailed_slicer(tmp_path, fake_sby
     assert rw == [os.devnull]
     assert inner[:3] == ["/usr/bin/prlimit", f"--as={formal_check.TRACE_MEMORY_CAP_BYTES}", "--"]
     assert inner[-5:] == ["formal", trace, "counter", "10", "rst"]
+    assert cmd in seen["no_network"]
+    assert not {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} & set(seen["slicer_env"])
     assert not seen["run_dir"].exists()
 
 
@@ -957,7 +964,7 @@ def test_slicer_picks_signals_and_formats_values(tmp_path):
     path.write_text(text)
     table = waveform_slicer.slice_formal_trace(path, "top", ["u.deep", "missing"], mark_step=29)
     lines = table.splitlines()
-    assert lines[0] == "(steps 0-9 not shown)"
+    assert lines[0] == "(10 earlier step(s) not shown)"
     header = [c.strip() for c in lines[1].split("|")]
     assert header[:5] == ["", "step", "u.deep", "wide", "s00"] and len(header) == 2 + 16 and "clk" not in header
     assert [c.strip() for c in lines[3].split("|")][:4] == ["", "10", "5", "0xdeadbeef"]
@@ -1003,3 +1010,101 @@ def test_real_pdr_counterexample_and_induction_trace(tmp_path):
     assert cex["induction"] is True and cex["trace"] == "engine_0/trace_induct.vcd", cex
     values = [int(r.split("|")[1]) for r in cex["table"].splitlines()[2:]]
     assert values and values[0] > 9, cex["table"]  # starts where reset never goes
+
+
+# ---------------- review fixes (PR 5) ----------------
+
+def nested_vcd(steps: int, with_step: bool = True) -> str:
+    """top with its own signals, a submodule scope, Yosys-internal and witness names, and
+    an x value; with_step=False drops smt_step (the fallback counts time // 10)."""
+    lines = ["$timescale 1ns $end"]
+    if with_step:
+        lines.append("$var integer 32 t smt_step $end")
+    lines += ["$scope module top $end", "$var wire 1 c clk $end", "$var wire 4 a q $end",
+              "$var wire 1 d $auto$x $end", "$scope module u $end", "$var wire 2 b cnt $end",
+              "$upscope $end", "$scope module _witness_ $end", "$var wire 1 w anyinit $end", "$upscope $end",
+              "$var wire 200 v big $end", "$upscope $end", "$enddefinitions $end"]
+    for s in range(steps):
+        lines += [f"#{10 * s}"] + ([f"b{s:032b} t"] if with_step else [])
+        lines += ["b1 c", f"b{s % 16:04b} a", "b1 d", "bx1 b" if s == 2 else f"b{s % 4:02b} b", "b0 w",
+                  f"b{(1 << 199) | 0xABC:0200b} v", f"#{10 * s + 5}", "b0 c"]
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("with_step", [True, False])
+def test_slicer_orders_by_depth_and_skips_internal_names(tmp_path, with_step):
+    path = tmp_path / "n.vcd"
+    path.write_text(nested_vcd(4, with_step))
+    rows = [[c.strip() for c in r.split("|")] for r in
+            waveform_slicer.slice_formal_trace(path, "top", mark_step=None).splitlines()]
+    assert rows[0] == ["step", "q", "big", "u.cnt"], rows  # top level first; clk, $, _witness_ left out
+    assert [r[0] for r in rows[2:]] == ["0", "1", "2", "3"]
+    assert rows[2][2] == "0x80000000..00000abc" and len(rows[2][2]) <= 20  # 200 bits, capped
+    assert rows[4][3] == "x1"
+
+
+def test_formal_value_formats():
+    f = waveform_slicer._formal_value
+    assert (f(None, 4), f(5, None), f(255, 8), f(0xBEEF, 16)) == ("-", "5", "255", "0xbeef")
+    assert f(1 << 16383, 16384) == "0x80000000..00000000"
+
+
+def test_an_smtbmc_proof_fail_shows_the_base_case_trace(tmp_path, fake_sby):
+    """F1: sby tags the base case's trace [basecase]; the induction one is not shown, and
+    the step is the base case's, whichever order the summary lines come in."""
+    _counter(tmp_path)
+    induct = vcd("counter", {"cnt": (4, [7] * 4), "rst": (1, [0] * 4)}, 4)
+    fake_sby(FakeProc([_sby(
+        "summary: engine_0 (smtbmc z3) returned FAIL for induction",
+        "summary: engine_0 (smtbmc z3) returned FAIL for basecase",
+        "summary: counterexample trace [induction]: out/work/engine_0/trace_induct.vcd",
+        "summary:   failed assertion counter.lim at rtl/counter.sv:8.16-8.34",
+        "summary: counterexample trace [basecase]: out/work/engine_0/trace.vcd",
+        "summary:   failed assertion counter.lim at rtl/counter.sv:8.16-8.34 step 10",
+        "DONE (FAIL, rc=2)")], rc=2), {TRACE: CEX_VCD, "out/work/engine_0/trace_induct.vcd": induct})
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove"})
+    cex = res.metadata["counterexample"]
+    assert cex["trace"] == "engine_0/trace.vcd" and cex["induction"] is False, cex
+    assert "fails" in cex["table"] and res.summary.endswith("rtl/counter.sv:8, step 10 (prove, smtbmc, depth 20).")
+
+
+def test_sby_and_slicer_together_fit_in_the_agent_timeout():
+    from app.agent import tools
+    assert formal_check.RUN_TIMEOUT_S + formal_check.TRACE_TIMEOUT_S < tools.EDA_TIMEOUT_SEC
+    assert formal_check.SBY_TIMEOUT_S < formal_check.RUN_TIMEOUT_S
+
+
+def test_the_process_group_is_swept_after_a_normal_exit(tmp_path, fake_sby):
+    _counter(tmp_path)
+    seen = fake_sby(FakeProc([PASS_OUT]))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "passed" and seen["swept"] == [0]
+
+
+def test_a_last_line_without_a_newline_is_yielded():
+    async def go():
+        out = tool_jail.CappedOutput(10, 100)
+        return [x async for x in out.stream(_FakeStdout([b"one\ntwo"]), formal_check.time.monotonic() + 5)]
+
+    assert asyncio.run(go()) == ["one", "two"]
+
+
+@needs_sby
+def test_real_smtbmc_proof_fail_has_a_marked_base_case_table(tmp_path):
+    _write(tmp_path, "rtl/deep.sv", """
+        module deep(input clk, input rst, output reg [5:0] a);
+          always @(posedge clk) if (rst) a <= 0; else a <= a + 6'd1;
+        `ifdef FORMAL
+          reg init = 1;
+          always @(posedge clk) init <= 0;
+          always @(*) if (init) assume(rst);
+          always @(*) if (!init) lim: assert(a != 6'd15);
+        `endif
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/deep.sv"], "top": "deep", "mode": "prove", "depth": 20})
+    cex = res.metadata["counterexample"]
+    assert res.metadata["result"] == "FAIL" and cex["trace"] == "engine_0/trace.vcd", (res.summary, cex)
+    rows = [[c.strip() for c in r.split("|")] for r in cex["table"].splitlines()]
+    marked = [r for r in rows if r[0] == "fails"]
+    assert marked and marked[0][1] == "16" and "step 16" in res.summary, cex["table"]

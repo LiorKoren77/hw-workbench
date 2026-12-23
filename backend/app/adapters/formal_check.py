@@ -67,8 +67,9 @@ WORK = "out/work"  # sby's work directory, relative to the run directory
 # Nothing else heavy runs meanwhile: bsc, verilator_sim and this share heavy_tool_slot.
 MEMORY_CAP_BYTES = 768 * 1024 * 1024
 MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
-RUN_TIMEOUT_S = 300.0
-SBY_TIMEOUT_S = 270  # sby stops its engines first and reports TIMEOUT
+# The agent waits EDA_TIMEOUT_SEC (300 s) for a run: sby and then reading its trace fit in it.
+RUN_TIMEOUT_S = 250.0
+SBY_TIMEOUT_S = 230  # sby stops its engines first and reports TIMEOUT
 MAX_DEPTH = 200
 MAX_FILES = 64
 MAX_FILE_BYTES = 1024 * 1024
@@ -99,8 +100,9 @@ _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
 _OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
 _NOISE = re.compile(r"Checking (?:assumptions|assertions) in step|Trying induction in step")
 _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
-# "counterexample trace: out/work/engine_0/trace.vcd", "... [induction]: .../trace_induct.vcd"
-_TRACE_RE = re.compile(r"counterexample trace( \[induction\])?: "
+# "counterexample trace: out/work/engine_0/trace.vcd" (bmc, abc), "counterexample trace
+# [basecase]: .../trace.vcd" and "... [induction]: .../trace_induct.vcd" (an smtbmc proof)
+_TRACE_RE = re.compile(r"counterexample trace(?: \[(basecase|induction)\])?: "
                        + re.escape(WORK) + r"/(engine_\d+/trace(?:_induct)?\.vcd)")
 
 # Counterexample tables: the slicer runs as its own jailed process (waveform_slicer.__main__).
@@ -108,7 +110,7 @@ MAX_TRACE_SIGNALS = 16
 _SIGNAL_PATTERN = r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$"
 MAX_TRACE_BYTES = 64 * 1024 * 1024  # larger traces are not shown
 TRACE_MEMORY_CAP_BYTES = 512 * 1024 * 1024
-TRACE_TIMEOUT_S = 30.0
+TRACE_TIMEOUT_S = 30.0  # after sby; RUN_TIMEOUT_S + this stays under EDA_TIMEOUT_SEC
 MAX_TABLE_LINES = 40
 MAX_TABLE_CHARS = 4000
 
@@ -204,7 +206,7 @@ class SbyParser:
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
                           "errors": [], "basecase_passed": False, "induction_failed": False,
-                          "out_of_memory": False, "trace": None}
+                          "out_of_memory": False, "trace": None, "induction_trace": None}
         self._in_unreached = False
 
     def _add(self, key: str, item: dict) -> None:
@@ -235,8 +237,10 @@ class SbyParser:
                 res["induction_failed"] = True
             elif text.endswith("returned pass for basecase"):
                 res["basecase_passed"] = True
-            elif (t := _TRACE_RE.fullmatch(text)) and res["trace"] is None:
-                res["trace"] = {"path": t.group(2), "induction": bool(t.group(1))}
+            elif t := _TRACE_RE.fullmatch(text):
+                key = "induction_trace" if t.group(1) == "induction" else "trace"
+                if res[key] is None:
+                    res[key] = t.group(2)
             return
         self._in_unreached = False
         if any(s in line for s in _OUT_OF_MEMORY):
@@ -262,6 +266,11 @@ def memory_cap(cfg: "FormalCheckParams") -> int:
 def verdict_is(res: dict, rc: int, status: str) -> bool:
     """sby's last line says status, and its exit code agrees."""
     return res["status"] == status and res["rc"] == _RC[status] and rc == _RC[status]
+
+
+def first_fail_step(res: dict) -> int | None:
+    """The step of the first assertion that fails from reset (an induction failure has none)."""
+    return next((f["step"] for f in res["failed"] if f["step"] is not None), None)
 
 
 def _induction_unknown(res: dict) -> bool:
@@ -332,7 +341,8 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool) -> 
         if cfg.mode == "cover":
             n = len(res["unreached"]) or "a"
             return False, f"FAIL: {n} cover statement(s) of {cfg.top} not reached ({how})."
-        first = res["failed"][0] if res["failed"] else None
+        stepped = [f for f in res["failed"] if f["step"] is not None]
+        first = (stepped or res["failed"] or [None])[0]
         where = f" at {_where(first['where'])}" + (f", step {first['step']}" if first["step"] is not None else "") if first else ""
         return False, f"FAIL: an assertion of {cfg.top} fails{where} ({how})."
     if status == "UNKNOWN":
@@ -488,8 +498,9 @@ class FormalCheckAdapter(ToolAdapter):
                 except TimeoutError:
                     out.timed_out = True
         finally:
-            if proc.returncode is None:
-                await asyncio.shield(kill_process_group(proc))
+            # Also after a normal exit: without a PID namespace (HW_SANDBOX_ALLOW_NETWORK=1)
+            # a child sby left behind could still be writing in the run directory.
+            await asyncio.shield(kill_process_group(proc))
         if out.dropped:
             yield f"[sby] ({out.dropped} more output line(s) not shown)"
         rc = proc.returncode if proc.returncode is not None else -1
@@ -504,15 +515,17 @@ class FormalCheckAdapter(ToolAdapter):
             tail = " | ".join(last) or "no output"
             diagnostics.insert(0, Diagnostic(severity="error", message=f"{summary} Last output: {tail}"))
 
-        counterexample = None
-        trace = res["trace"]
-        shown = (verdict_is(res, rc, "FAIL") and cfg.mode != "cover") or (
-            verdict_is(res, rc, "UNKNOWN") and _induction_unknown(res))
-        if trace is not None and shown and not out.timed_out:
-            induction = trace["induction"]
-            mark = None if induction or not res["failed"] else res["failed"][0]["step"]
-            table, error = await self._slice_trace(run_dir, trace["path"], cfg, mark, prlimit)
-            counterexample = {"trace": trace["path"], "induction": induction}
+        # A FAIL shows the trace from reset (in a proof, the base case's; its induction
+        # trace may also be there, and is not shown); an UNKNOWN, the induction step's.
+        counterexample, trace, induction = None, None, False
+        if verdict_is(res, rc, "FAIL") and cfg.mode != "cover":
+            trace = res["trace"]
+        elif verdict_is(res, rc, "UNKNOWN") and _induction_unknown(res):
+            trace, induction = res["induction_trace"], True
+        if trace is not None and not out.timed_out:
+            mark = None if induction else first_fail_step(res)
+            table, error = await self._slice_trace(run_dir, trace, cfg, mark, prlimit)
+            counterexample = {"trace": trace, "induction": induction}
             yield ""
             if induction:
                 about = ("Induction counterexample: it may start from a state reset never reaches; "
@@ -587,8 +600,7 @@ class FormalCheckAdapter(ToolAdapter):
                 except TimeoutError:
                     out.timed_out = True
         finally:
-            if proc.returncode is None:
-                await asyncio.shield(kill_process_group(proc))
+            await asyncio.shield(kill_process_group(proc))
         if out.timed_out:
             return None, f"reading the trace took longer than {TRACE_TIMEOUT_S:g} s"
         if proc.returncode != 0:

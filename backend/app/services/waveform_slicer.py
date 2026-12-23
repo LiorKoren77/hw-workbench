@@ -82,6 +82,7 @@ def slice_waveform_tail(
 
 _CLOCK_NAMES = {"clk", "clock", "CLK"}
 _MAX_NAME = 48
+_MAX_HEX_DIGITS = 16  # wider values show their first and last 8 hex digits
 
 
 def _shown(name: str) -> str:
@@ -89,28 +90,38 @@ def _shown(name: str) -> str:
     return clean if len(clean) <= _MAX_NAME else clean[: _MAX_NAME - 3] + "..."
 
 
-def _formal_value(val, width: int) -> str:
+def _formal_value(val, width: int | None) -> str:
     if val is None:
         return "-"
     if isinstance(val, int):
-        return str(val) if width <= 8 else f"0x{val:0{(width + 3) // 4}x}"
+        if width is None or width <= 8:
+            return _shown(str(val))
+        digits = (width + 3) // 4
+        if digits <= _MAX_HEX_DIGITS:
+            return f"0x{val:0{digits}x}"
+        top = val >> (4 * (digits - 8))
+        return f"0x{top:08x}..{val & 0xFFFFFFFF:08x}"
     return _shown(str(val))
 
 
-def _step_times(wave: Waveform, step_var) -> list[tuple[int, int]]:
-    """(step, time) for each step, from smt_step (or time // 10 without it)."""
-    out: list[tuple[int, int]] = []
+def _step_times(wave: Waveform, step_var, keep: int) -> tuple[list[tuple[int, int]], int]:
+    """((step, time) of the last `keep` steps, from smt_step, or time // 10 without it;
+    how many earlier steps there were). Memory stays O(keep)."""
+    out: deque[tuple[int, int]] = deque(maxlen=max(keep, 1))
+    total = 0
     last = None
+    signal = step_var.signal if step_var is not None else None
 
     def seen(t: int, _values, _ids) -> None:
-        nonlocal last
-        step = step_var.signal.value_at(t) if step_var is not None else t // 10
-        if isinstance(step, int) and step != last and (step_var is not None or t % 10 == 0):
+        nonlocal last, total
+        step = signal.value_at(t) if signal is not None else (t // 10 if t % 10 == 0 else None)
+        if isinstance(step, int) and step != last:
             out.append((step, t))
             last = step
+            total += 1
 
     wave.stream_time_steps(seen, None)
-    return out
+    return list(out), total - len(out)
 
 
 def slice_formal_trace(
@@ -158,11 +169,9 @@ def slice_formal_trace(
     if not chosen:
         return "No signals of the top module in the trace."
 
-    steps = _step_times(wave, step_var)
+    steps, skipped = _step_times(wave, step_var, last_n_steps)
     if not steps:
         return "The trace has no steps."
-    skipped = max(len(steps) - last_n_steps, 0)
-    steps = steps[skipped:]
 
     marked = any(step == mark_step for step, _ in steps)
     headers = ["", "step", *(_shown(n) for n in chosen)] if marked else ["step", *(_shown(n) for n in chosen)]
@@ -180,7 +189,7 @@ def slice_formal_trace(
 
     lines = []
     if skipped:
-        lines.append(f"(steps 0-{skipped - 1} not shown)")
+        lines.append(f"({skipped} earlier step(s) not shown)")
     lines += [fmt(headers), "-+-".join("-" * w for w in widths), *(fmt(r) for r in rows)]
     lines += [f"({n})" for n in notes]
     return "\n".join(lines)
