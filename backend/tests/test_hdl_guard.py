@@ -158,3 +158,124 @@ def test_guard_is_wired_into_the_simulator():
 
     assert "check_design" in inspect.getsource(verilator_sim.VerilatorSimAdapter._run)
     assert hdl_guard.PARSE_TIMEOUT_S <= 120
+
+
+# --- What the simulator compiles: rtl/*.sv, rtl/*.v and bsc's rtl_gen/*.v ---
+
+
+def test_sim_sources_take_sv_and_v_and_bsc_output(tmp_path):
+    from app.adapters.verilator_sim import sim_sources
+
+    for rel in ("rtl/b.sv", "rtl/a.v", "rtl/inc.vh", "rtl/sub/deep.sv", "rtl_gen/mkGCD.v",
+                "rtl_gen/notes.txt", "rtl_gen/x.sv", "tb/test.v"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+    got = [p.relative_to(tmp_path).as_posix() for p in sim_sources(tmp_path / "tb")]
+    assert got == ["rtl/b.sv", "rtl/a.v", "rtl_gen/mkGCD.v"]
+
+
+def test_sim_sources_match_the_testbench_makefile():
+    """The guard checks sim_sources(); the build compiles the Makefile's wildcard. They
+    must name the same files, or the build would compile something the guard never saw."""
+    import re
+
+    from app.adapters.verilator_sim import SIM_SOURCE_GLOBS
+
+    text = (REPO / "workspace" / "tb" / "Makefile").read_text()
+    lines = [ln for ln in text.splitlines() if ln.startswith("VERILOG_SOURCES")]
+    assert len(lines) == 1, lines
+    globs = re.findall(r"\$\(CURDIR\)/\.\./(\w+)/(\*\.\w+)", lines[0])
+    assert tuple(globs) == SIM_SOURCE_GLOBS
+    assert "-y $(BSC_VERILOG_LIB)" in text
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+def test_check_design_searches_lib_dirs_and_refuses_an_untrusted_one(tmp_path):
+    ws, tb = _workspace(tmp_path, "Lib0 u_lib ();")
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    (lib / "Lib0.v").write_text("module Lib0; endmodule\n")
+    # Without the library the module is missing: the design does not parse.
+    assert "does not parse" in _check(ws, tb)[0]
+    # With it, the module is found, and read from outside the workspace: refused, since
+    # only bsc's own library directory is trusted.
+    sources = sorted((ws / "rtl").glob("*.sv"))
+    problems = asyncio.run(check_design(ws, tb, sources, [lib]))
+    assert any("outside the workspace" in p and "Lib0.v" in p for p in problems), problems
+
+
+def _capture_sim_cmd(tmp_path, monkeypatch, lib):
+    from app.adapters import verilator_sim
+
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "tb" / "Makefile").write_text("")
+    (tmp_path / "rtl_gen").mkdir()
+    (tmp_path / "rtl_gen" / "mkQ.v").write_text("module mkQ; endmodule\n")
+    seen = {}
+
+    async def guard(ws, tb, sources, lib_dirs=None):
+        seen["sources"] = [p.name for p in sources]
+        seen["lib_dirs"] = lib_dirs
+        return []
+
+    async def spawn(self, cmd):
+        seen["cmd"] = cmd
+        raise FileNotFoundError("make")
+
+    monkeypatch.setattr(verilator_sim, "bsc_verilog_lib", lambda: lib)
+    monkeypatch.setattr(verilator_sim, "check_design", guard)
+    monkeypatch.setattr(verilator_sim.VerilatorSimAdapter, "_spawn_process", spawn)
+
+    async def go():
+        return [x async for x in verilator_sim.VerilatorSimAdapter().run("r1", str(tmp_path), {})]
+
+    asyncio.run(go())
+    return seen
+
+
+def test_sim_passes_bsc_library_to_guard_and_build(tmp_path, monkeypatch):
+    lib = Path("/opt/bsc/lib/Verilog")
+    seen = _capture_sim_cmd(tmp_path, monkeypatch, lib)
+    assert seen["sources"] == ["mkQ.v"]
+    assert seen["lib_dirs"] == [lib]
+    assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
+
+
+def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
+    seen = _capture_sim_cmd(tmp_path, monkeypatch, None)
+    assert seen["lib_dirs"] is None
+    assert not any(a.startswith("BSC_VERILOG_LIB") for a in seen["cmd"])
+
+
+def test_lint_searches_bsc_library(tmp_path, monkeypatch):
+    from app.adapters import verilator_lint
+
+    (tmp_path / "rtl_gen").mkdir()
+    (tmp_path / "rtl_gen" / "mkQ.v").write_text("module mkQ; endmodule\n")
+    seen = {}
+
+    async def spawn(cmd, **kw):
+        seen["cmd"] = cmd
+        raise FileNotFoundError("verilator")
+
+    monkeypatch.setattr(verilator_lint, "bsc_verilog_lib", lambda: Path("/opt/bsc/lib/Verilog"))
+    monkeypatch.setattr(verilator_lint, "without_network", lambda c: c)
+    monkeypatch.setattr(verilator_lint, "spawn_contained", spawn)
+
+    async def go():
+        return [x async for x in verilator_lint.VerilatorLintAdapter().run(
+            "r1", str(tmp_path), {"files": ["rtl_gen/mkQ.v"]})]
+
+    asyncio.run(go())
+    assert seen["cmd"][:6] == ["verilator", "--lint-only", "-Wall", "--sv", "-y", "/opt/bsc/lib/Verilog"]
+    assert seen["cmd"][-1] == "rtl_gen/mkQ.v"
+
+
+def test_bsc_verilog_lib(tmp_path, monkeypatch):
+    monkeypatch.setattr(hdl_guard, "bsc_home", lambda: None)
+    assert hdl_guard.bsc_verilog_lib() is None
+    monkeypatch.setattr(hdl_guard, "bsc_home", lambda: tmp_path)
+    assert hdl_guard.bsc_verilog_lib() is None  # no lib/Verilog
+    (tmp_path / "lib" / "Verilog").mkdir(parents=True)
+    assert hdl_guard.bsc_verilog_lib() == tmp_path / "lib" / "Verilog"

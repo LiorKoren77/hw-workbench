@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
-from app.services.hdl_guard import check_design
+from app.services.hdl_guard import bsc_verilog_lib, check_design
 from app.services.sandbox import (
     SandboxError,
     kill_process_group,
@@ -44,6 +44,16 @@ class WaveformPreview:
     error: str = ""  # set when slicing failed
 
 WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
+
+# What the testbench Makefile compiles: VERILOG_SOURCES += $(wildcard $(CURDIR)/../rtl/*.sv
+# $(CURDIR)/../rtl/*.v $(CURDIR)/../rtl_gen/*.v). Hand-written SystemVerilog and Verilog,
+# and bsc's output.
+SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
+
+
+def sim_sources(tb_dir: Path) -> list[Path]:
+    """The RTL files the testbench build reads, in the Makefile's order."""
+    return [p for d, pattern in SIM_SOURCE_GLOBS for p in sorted((tb_dir.parent / d).glob(pattern))]
 
 
 class VerilatorSimAdapter(ToolAdapter):
@@ -82,12 +92,15 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        # The testbench Makefile compiles $(CURDIR)/../rtl/*.sv: check those files, as
-        # Verilator parses them, before anything is compiled or run.
-        sources = sorted((tb_dir.parent / "rtl").glob("*.sv"))
+        # Check the files the testbench Makefile compiles, as Verilator parses them (with
+        # bsc's library on the search path), before anything is compiled or run.
+        sources = sim_sources(tb_dir)
+        lib = bsc_verilog_lib()
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
         try:
-            problems = await check_design(Path(workspace_dir), tb_dir, sources)
+            problems = await check_design(
+                Path(workspace_dir), tb_dir, sources, [lib] if lib is not None else None
+            )
         except SandboxError as exc:
             problems = [str(exc)]
         except FileNotFoundError as exc:
@@ -107,6 +120,9 @@ class VerilatorSimAdapter(ToolAdapter):
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
         ]
+        if lib is not None:
+            # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
+            cmd.append(f"BSC_VERILOG_LIB={lib}")
         if cfg.testcase:
             cmd.append(f"COCOTB_TESTCASE={cfg.testcase}")  # TESTCASE is deprecated in cocotb 2.x
         yield f"[verilator] Running: {' '.join(cmd)}"

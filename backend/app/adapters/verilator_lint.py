@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.services.hdl_guard import bsc_verilog_lib
 from app.services.sandbox import (
     SandboxError,
     resolve_in_workspace,
@@ -59,7 +60,11 @@ class VerilatorLintAdapter(ToolAdapter):
             return
 
         rel_sources = [_rel(root, p) for p in sources]
-        cmd = ["verilator", "--lint-only", "-Wall", "--sv", *rel_sources]
+        # bsc's library on the search path, so rtl_gen/*.v (which instantiates FIFO2,
+        # RegN, ...) lints like any other Verilog.
+        lib = bsc_verilog_lib()
+        libs = ["-y", str(lib)] if lib is not None else []
+        cmd = ["verilator", "--lint-only", "-Wall", "--sv", *libs, *rel_sources]
         yield f"[verilator-lint] Running: {' '.join(cmd)}"
 
         try:

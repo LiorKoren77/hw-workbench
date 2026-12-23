@@ -35,6 +35,14 @@ def bsc_home() -> Path | None:
     return Path(exe).resolve().parent.parent if exe else None
 
 
+def bsc_verilog_lib() -> Path | None:
+    """bsc's Verilog library (FIFO2, RegN, ...: the modules its output instantiates), or
+    None without bsc. Verilator finds them there with ``-y``."""
+    home = bsc_home()
+    lib = home / "lib" / "Verilog" if home is not None else None
+    return lib if lib is not None and lib.is_dir() else None
+
+
 def _trusted_library(path: Path) -> bool:
     """Files a design may read from outside the workspace: Verilator's include files and
     the .v modules directly in bsc's Verilog library (those bsc's output instantiates).
@@ -118,16 +126,21 @@ def problems_in_xml(xml_text: str) -> tuple[list[str], list[str]]:
     return list(dict.fromkeys(problems)), read
 
 
-async def check_design(workspace: Path, tb_dir: Path, sources: list[Path]) -> list[str]:
+async def check_design(
+    workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None
+) -> list[str]:
     """Parse sources the way the testbench build does (same directory, same language
-    flags) and return what makes the design unsafe to run; [] means it may run."""
+    flags, same ``-y`` library directories) and return what makes the design unsafe to
+    run; [] means it may run. A module found in a library directory is read like any
+    other file: outside the workspace, it must be a trusted library file."""
     if not sources:
         return []
     with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir:
+        libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
         cmd = [
             "verilator", "--xml-only", "--sv", "--timing",
             "-Wno-fatal", "-Wno-lint", "-Wno-style",
-            "--Mdir", mdir, *[str(p) for p in sources],
+            "--Mdir", mdir, *libs, *[str(p) for p in sources],
         ]
         proc = await spawn_contained(
             without_network(cmd),
