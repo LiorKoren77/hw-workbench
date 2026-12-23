@@ -298,8 +298,9 @@ class BscCompileAdapter(ToolAdapter):
                 except TimeoutError:
                     out.timed_out = True
         finally:
-            if proc.returncode is None:
-                await asyncio.shield(kill_process_group(proc))
+            # Also after a normal exit: without a PID namespace a child left behind could
+            # still be writing in <run>/out while it is published.
+            await asyncio.shield(kill_process_group(proc))
         lines, dropped, timed_out = out.lines, out.dropped, out.timed_out
         if dropped:
             yield f"[bsc] ({dropped} more output line(s) not shown)"

@@ -67,9 +67,9 @@ def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
     return data
 
 
-def read_beneath(root: Path, rel: str, limit: int) -> bytes:
-    """read_regular for root/rel, opening every directory on the way without following a
-    link, so no link (or one swapped in meanwhile) leads the read outside root."""
+def _parent_beneath(root: Path, rel: str) -> tuple[int, str]:
+    """(an fd of rel's directory, opened from root without following a link on the way;
+    rel's last part). The caller closes the fd."""
     parts = Path(rel).parts
     if not parts or any(p in ("", ".", "..") for p in parts) or Path(rel).is_absolute():
         raise ValueError("not a plain relative path")
@@ -82,7 +82,34 @@ def read_beneath(root: Path, rel: str, limit: int) -> bytes:
                 raise ValueError(f"{part} is not a directory ({exc.strerror})") from exc
             os.close(fd)
             fd = nxt
-        return read_regular(parts[-1], limit, dir_fd=fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, parts[-1]
+
+
+def read_beneath(root: Path, rel: str, limit: int) -> bytes:
+    """read_regular for root/rel, opening every directory on the way without following a
+    link, so no link (or one swapped in meanwhile) leads the read outside root."""
+    fd, name = _parent_beneath(root, rel)
+    try:
+        return read_regular(name, limit, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def regular_size_beneath(root: Path, rel: str) -> int:
+    """The size of root/rel, reached as read_beneath does; ValueError unless it is a
+    regular file."""
+    fd, name = _parent_beneath(root, rel)
+    try:
+        try:
+            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        except OSError as exc:
+            raise ValueError(f"{name}: cannot be read ({exc.strerror})") from exc
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"{name}: not a regular file")
+        return st.st_size
     finally:
         os.close(fd)
 
@@ -234,4 +261,6 @@ class CappedOutput:
                 if line is not None:
                     yield line
         if pending:
-            self._keep(pending)
+            line = self._keep(pending)
+            if line is not None:
+                yield line
