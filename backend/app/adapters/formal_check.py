@@ -18,7 +18,9 @@ Yosys reads the design the way bsc does (see ``bsc_compile``): ``$readmem`` and
   kept here is capped, and one heavy tool (this, bsc or a simulation) runs at a time.
 
 The result is PASS/FAIL (or why there is neither), with the failing assertion or the
-unreached cover statement as a diagnostic at its file and line.
+unreached cover statement as a diagnostic at its file and line. A failing assertion's
+trace (and a failed induction step's) is shown as a table, one row per step: sby has
+exited by then, and the trace is read by ``waveform_slicer`` in its own jailed process.
 """
 
 import asyncio
@@ -31,14 +33,14 @@ import time
 from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
 from app.adapters.base import ToolAdapter
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
-from app.services import landlock_exec
+from app.services import landlock_exec, waveform_slicer
 from app.services.hdl_guard import bsc_home
 from app.services.sandbox import (
     SandboxError,
@@ -53,6 +55,7 @@ from app.services.tool_jail import (
     jailed,
     new_run_dir,
     read_beneath,
+    regular_size_beneath,
     remove_tree,
 )
 
@@ -96,6 +99,18 @@ _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
 _OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
 _NOISE = re.compile(r"Checking (?:assumptions|assertions) in step|Trying induction in step")
 _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
+# "counterexample trace: out/work/engine_0/trace.vcd", "... [induction]: .../trace_induct.vcd"
+_TRACE_RE = re.compile(r"counterexample trace( \[induction\])?: "
+                       + re.escape(WORK) + r"/(engine_\d+/trace(?:_induct)?\.vcd)")
+
+# Counterexample tables: the slicer runs as its own jailed process (waveform_slicer.__main__).
+MAX_TRACE_SIGNALS = 16
+_SIGNAL_PATTERN = r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$"
+MAX_TRACE_BYTES = 64 * 1024 * 1024  # larger traces are not shown
+TRACE_MEMORY_CAP_BYTES = 512 * 1024 * 1024
+TRACE_TIMEOUT_S = 30.0
+MAX_TABLE_LINES = 40
+MAX_TABLE_CHARS = 4000
 
 
 class FormalCheckParams(BaseModel):
@@ -117,6 +132,11 @@ class FormalCheckParams(BaseModel):
         default="smtbmc",
         description="smtbmc (z3): any mode; prove uses k-induction. abc_pdr: prove only, "
         "usually better at proofs that k-induction cannot close. abc_bmc3: bmc only.",
+    )
+    trace_signals: list[Annotated[str, Field(pattern=_SIGNAL_PATTERN, max_length=200)]] = Field(
+        default_factory=list, max_length=MAX_TRACE_SIGNALS,
+        description="Signals to show first in the counterexample table, named below the top "
+        "module (e.g. q, u_fifo.count). Without them it shows the top module's own signals.",
     )
 
     @model_validator(mode="after")
@@ -184,7 +204,7 @@ class SbyParser:
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
                           "errors": [], "basecase_passed": False, "induction_failed": False,
-                          "out_of_memory": False}
+                          "out_of_memory": False, "trace": None}
         self._in_unreached = False
 
     def _add(self, key: str, item: dict) -> None:
@@ -215,6 +235,8 @@ class SbyParser:
                 res["induction_failed"] = True
             elif text.endswith("returned pass for basecase"):
                 res["basecase_passed"] = True
+            elif (t := _TRACE_RE.fullmatch(text)) and res["trace"] is None:
+                res["trace"] = {"path": t.group(2), "induction": bool(t.group(1))}
             return
         self._in_unreached = False
         if any(s in line for s in _OUT_OF_MEMORY):
@@ -235,6 +257,11 @@ def memory_cap(cfg: "FormalCheckParams") -> int:
     """Bytes of address space per process. An smtbmc proof runs its base case and its
     induction step at once: two solvers, each beside its own smtbmc Python."""
     return MEMORY_CAP_TWO_SOLVERS if (cfg.mode, cfg.engine) == ("prove", "smtbmc") else MEMORY_CAP_BYTES
+
+
+def verdict_is(res: dict, rc: int, status: str) -> bool:
+    """sby's last line says status, and its exit code agrees."""
+    return res["status"] == status and res["rc"] == _RC[status] and rc == _RC[status]
 
 
 def _induction_unknown(res: dict) -> bool:
@@ -324,7 +351,8 @@ class FormalCheckAdapter(ToolAdapter):
     params_model = FormalCheckParams
     description = (
         "Formal check with SymbiYosys: BMC, a proof, or cover, of the assertions in a top "
-        "module. PASS, or FAIL with the failing assertion's file, line and step."
+        "module. PASS, or FAIL with the failing assertion's file, line and step, and the "
+        "counterexample as a table of signal values per step."
     )
 
     async def run(
@@ -475,6 +503,30 @@ class FormalCheckAdapter(ToolAdapter):
         if not passed and not any(d.severity in ("error", "warning") for d in diagnostics):
             tail = " | ".join(last) or "no output"
             diagnostics.insert(0, Diagnostic(severity="error", message=f"{summary} Last output: {tail}"))
+
+        counterexample = None
+        trace = res["trace"]
+        shown = (verdict_is(res, rc, "FAIL") and cfg.mode != "cover") or (
+            verdict_is(res, rc, "UNKNOWN") and _induction_unknown(res))
+        if trace is not None and shown and not out.timed_out:
+            induction = trace["induction"]
+            mark = None if induction or not res["failed"] else res["failed"][0]["step"]
+            table, error = await self._slice_trace(run_dir, trace["path"], cfg, mark, prlimit)
+            counterexample = {"trace": trace["path"], "induction": induction}
+            yield ""
+            if induction:
+                about = ("Induction counterexample: it may start from a state reset never reaches; "
+                         "the assertion holds in the first steps and fails in the last one.")
+            else:
+                about = "Counterexample, from reset" + (f"; the assertion fails at step {mark}:" if mark is not None else ":")
+            if table is not None:
+                counterexample["table"] = table
+                yield f"[sby] {about}"
+                for row in table.splitlines():
+                    yield row
+            else:
+                counterexample["error"] = error
+                yield f"[sby] Could not show the counterexample: {error}"
         yield f"[sby] {summary}"
         yield ToolRunResult(
             run_id=run_id,
@@ -488,8 +540,65 @@ class FormalCheckAdapter(ToolAdapter):
                 "return_code": rc, "top": cfg.top, "mode": cfg.mode, "engine": cfg.engine,
                 "depth": cfg.depth, "files": list(dict.fromkeys(cfg.files)),
                 "failed_assertions": res["failed"], "unreached_covers": res["unreached"],
+                "counterexample": counterexample,
             },
         )
+
+    async def _slice_trace(
+        self, run_dir: Path, rel: str, cfg: FormalCheckParams, mark: int | None, prlimit: str,
+    ) -> tuple[str | None, str | None]:
+        """(the counterexample table, or why there is none). sby has exited and its PID
+        namespace is gone, so nothing changes the run directory any more; the trace is read
+        by waveform_slicer in its own process, jailed like sby (read only the trace and the
+        toolchain, no network, an address-space cap, a timeout, capped output)."""
+        work = run_dir / WORK
+        try:
+            size = await asyncio.to_thread(regular_size_beneath, run_dir, f"{WORK}/{rel}")
+        except (OSError, ValueError) as exc:
+            return None, str(exc)
+        if size > MAX_TRACE_BYTES:
+            return None, f"the trace is larger than {MAX_TRACE_BYTES // 2**20} MiB"
+        trace = work / rel
+        slicer = Path(waveform_slicer.__file__).resolve()
+        cmd = [prlimit, f"--as={TRACE_MEMORY_CAP_BYTES}", "--", sys.executable, "-I", "-B", str(slicer),
+               "formal", str(trace), cfg.top, "-" if mark is None else str(mark), *cfg.trace_signals]
+        ro = [Path("/usr"), Path(sys.prefix), slicer, trace]
+        ro += [p for p in (Path("/etc/ld.so.cache"),) if p.exists()]
+        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        try:
+            proc = await spawn_contained(
+                without_network(jailed(cmd, ro, [Path(os.devnull)])),
+                cwd=str(run_dir / "out"), env=env,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            )
+        except (FileNotFoundError, SandboxError) as exc:
+            return None, str(exc)
+        out = CappedOutput(MAX_TABLE_LINES, MAX_TABLE_CHARS)
+        lines: list[str] = []
+        deadline = time.monotonic() + TRACE_TIMEOUT_S
+        try:
+            assert proc.stdout is not None
+            async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
+                async for line in stream:
+                    lines.append(line)
+            if not out.timed_out:
+                try:
+                    await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
+                except TimeoutError:
+                    out.timed_out = True
+        finally:
+            if proc.returncode is None:
+                await asyncio.shield(kill_process_group(proc))
+        if out.timed_out:
+            return None, f"reading the trace took longer than {TRACE_TIMEOUT_S:g} s"
+        if proc.returncode != 0:
+            why = next((ln for ln in lines if ln.strip()), f"exit code {proc.returncode}")
+            if proc.returncode == landlock_exec.LANDLOCK_UNAVAILABLE:
+                why = "this kernel has no Landlock"
+            return None, why[:500]
+        if out.dropped:
+            lines.append(f"({out.dropped} more line(s) not shown)")
+        return "\n".join(lines), None
 
     def _failed(self, run_id: str, msg: str) -> ToolRunResult:
         return ToolRunResult(
