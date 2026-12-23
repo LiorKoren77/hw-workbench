@@ -63,7 +63,10 @@ class VerilatorLintAdapter(ToolAdapter):
         # Module search path: rtl_gen/, so hand-written RTL that instantiates a bsc module
         # (mkGCD) finds it, and bsc's library, so rtl_gen/*.v (which instantiates FIFO2,
         # RegN, ...) lints like any other Verilog. Lint runs nothing.
-        libs = ["-y", "rtl_gen"] if (root / "rtl_gen").is_dir() else []
+        # Not through a link: -y is also an `include path, so a planted rtl_gen -> /etc
+        # would let `include "passwd" print a host file in the errors.
+        gen = root / "rtl_gen"
+        libs = ["-y", "rtl_gen"] if not gen.is_symlink() and gen.is_dir() else []
         lib = bsc_verilog_lib()
         if lib is not None:
             libs += ["-y", str(lib)]

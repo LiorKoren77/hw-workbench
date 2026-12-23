@@ -301,6 +301,16 @@ def test_lint_searches_rtl_gen_and_bsc_library(tmp_path, monkeypatch):
     assert _lint_cmd(tmp_path, monkeypatch, {"files": ["rtl_gen/mkQ.v"]})[-1] == "rtl_gen/mkQ.v"
 
 
+def test_lint_does_not_search_a_linked_rtl_gen(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    (ws / "rtl").mkdir(parents=True)
+    (ws / "rtl" / "top.sv").write_text("module top; endmodule\n")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (ws / "rtl_gen").symlink_to(outside)
+    assert "rtl_gen" not in _lint_cmd(ws, monkeypatch, {})
+
+
 def test_bsc_verilog_lib(tmp_path, monkeypatch):
     monkeypatch.setattr(hdl_guard, "bsc_home", lambda: None)
     assert hdl_guard.bsc_verilog_lib() is None
