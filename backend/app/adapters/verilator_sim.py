@@ -1,4 +1,5 @@
 import asyncio
+import contextlib
 import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -15,6 +16,7 @@ from app.services.sandbox import (
     spawn_contained,
     without_network,
 )
+from app.services.tool_jail import heavy_tool_slot
 from app.services.verilator_reports import (
     collect_verilator_coverage,
     parse_cocotb_results,
@@ -50,6 +52,15 @@ class VerilatorSimAdapter(ToolAdapter):
     params_model = VerilatorSimParams
 
     async def run(
+        self, run_id: str, workspace_dir: str, params: dict
+    ) -> AsyncIterator[str | ToolRunResult]:
+        # One heavy tool at a time: Verilator's C++ build can take hundreds of MB, and so can
+        # bsc and the formal solvers, in a 1500 MB container shared with uvicorn.
+        async with heavy_tool_slot, contextlib.aclosing(self._run(run_id, workspace_dir, params)) as items:
+            async for item in items:
+                yield item
+
+    async def _run(
         self, run_id: str, workspace_dir: str, params: dict
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = VerilatorSimParams.model_validate(params)

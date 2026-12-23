@@ -156,5 +156,5 @@ def test_guard_is_wired_into_the_simulator():
 
     from app.adapters import verilator_sim
 
-    assert "check_design" in inspect.getsource(verilator_sim.VerilatorSimAdapter.run)
+    assert "check_design" in inspect.getsource(verilator_sim.VerilatorSimAdapter._run)
     assert hdl_guard.PARSE_TIMEOUT_S <= 120

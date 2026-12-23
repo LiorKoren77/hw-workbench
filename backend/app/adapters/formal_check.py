@@ -15,7 +15,7 @@ Yosys reads the design the way bsc does (see ``bsc_compile``): ``$readmem`` and
   toolchain (``/usr``, the app's Python environment for sby's ``click``, bsc's Verilog
   library) and the copy, and create only directories and regular files in ``<run>/out``.
 - Every process has an address-space cap (``prlimit --as``), the run a timeout, the output
-  kept here is capped, and one heavy tool (this or bsc) runs at a time.
+  kept here is capped, and one heavy tool (this, bsc or a simulation) runs at a time.
 
 The result is PASS/FAIL (or why there is neither), with the failing assertion or the
 unreached cover statement as a diagnostic at its file and line.
@@ -28,6 +28,7 @@ import re
 import shutil
 import sys
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from pathlib import Path, PurePosixPath
 from typing import Literal
@@ -57,9 +58,12 @@ from app.services.tool_jail import (
 
 BUILD_DIR = "build/formal"
 WORK = "out/work"  # sby's work directory, relative to the run directory
-# Per process (sby, yosys, the solver, ...). The solver is the large one, and it runs
-# alone or beside sby's Python: with uvicorn this stays under the container's 1500 MB.
+# Address space per process (sby, yosys, the solver, ...), as RLIMIT_AS. The solver is the
+# large one. One solver: 768 + sby's and smtbmc's Python (~100) + uvicorn (~200) < 1500 MB,
+# the container's limit. An smtbmc proof runs two solvers at once: 2 x 512 + ~160 + ~200.
+# Nothing else heavy runs meanwhile: bsc, verilator_sim and this share heavy_tool_slot.
 MEMORY_CAP_BYTES = 768 * 1024 * 1024
+MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
 RUN_TIMEOUT_S = 300.0
 SBY_TIMEOUT_S = 270  # sby stops its engines first and reports TIMEOUT
 MAX_DEPTH = 200
@@ -69,7 +73,6 @@ MAX_TOTAL_BYTES = 8 * 1024 * 1024
 MAX_DIAGNOSTICS = 50
 MAX_LOG_LINES = 4000
 MAX_LINE_CHARS = 2000
-TAIL_LINES = 300
 
 # A plain relative path: each part starts with a letter, digit or underscore (so no "..",
 # no hidden files and nothing that reads as a flag), and nothing that means anything in a
@@ -170,40 +173,72 @@ def _loc(text: str) -> tuple[str | None, int | None]:
     return (m.group(1), int(m.group(2))) if m else (text or None, None)
 
 
-def parse_sby_output(lines: list[str]) -> dict:
-    """What sby reported: its final status and rc, failed assertions, cover statements,
-    errors, and whether induction (not the base case) failed."""
-    res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
-                 "errors": [], "induction_failed": False, "out_of_memory": False}
-    in_unreached = False
-    for line in lines:
+class SbyParser:
+    """What sby reported, fed one line at a time (every line, also those not kept for the
+    log): its final status and rc, failed assertions, cover statements, errors, whether
+    the base case passed and induction failed, and whether a process ran out of memory.
+    Only sby's own lines count: what yosys or a solver prints carries a step name."""
+
+    MAX_ITEMS = 200  # per list
+
+    def __init__(self) -> None:
+        self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
+                          "errors": [], "basecase_passed": False, "induction_failed": False,
+                          "out_of_memory": False}
+        self._in_unreached = False
+
+    def _add(self, key: str, item: dict) -> None:
+        if len(self.res[key]) < self.MAX_ITEMS:
+            self.res[key].append(item)
+
+    def feed(self, line: str) -> None:
+        res = self.res
         if m := _DONE_RE.match(line):
             res["status"], res["rc"] = m.group(1), int(m.group(2))
-            continue
-        if any(s in line for s in _OUT_OF_MEMORY):
-            res["out_of_memory"] = True
+            self._in_unreached = False
+            return
         if m := _SUMMARY_RE.match(line):
             text = m.group(1)
             if text.startswith("unreached cover statements"):
-                in_unreached = True
-                continue
-            if in_unreached and (u := _UNREACHED_RE.fullmatch(text)):
-                res["unreached"].append({"name": u.group(1), "where": u.group(2)})
-                continue
-            in_unreached = False
+                self._in_unreached = True
+                return
+            if self._in_unreached and (u := _UNREACHED_RE.fullmatch(text)):
+                self._add("unreached", {"name": u.group(1), "where": u.group(2)})
+                return
+            self._in_unreached = False
             if f := _FAILED_RE.fullmatch(text):
-                res["failed"].append({"name": f.group(1), "where": f.group(2),
-                                      "step": int(f.group(3)) if f.group(3) else None})
+                self._add("failed", {"name": f.group(1), "where": f.group(2),
+                                     "step": int(f.group(3)) if f.group(3) else None})
             elif r := _REACHED_RE.fullmatch(text):
-                res["reached"].append({"name": r.group(1), "where": r.group(2), "step": int(r.group(3))})
-            elif "returned FAIL for induction" in text:
+                self._add("reached", {"name": r.group(1), "where": r.group(2), "step": int(r.group(3))})
+            elif text.endswith("returned FAIL for induction"):
                 res["induction_failed"] = True
-            continue
-        in_unreached = False
+            elif text.endswith("returned pass for basecase"):
+                res["basecase_passed"] = True
+            return
+        self._in_unreached = False
+        if any(s in line for s in _OUT_OF_MEMORY):
+            res["out_of_memory"] = True
         if m := _ERROR_RE.match(line):
-            res["errors"].append({"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
-                                  "message": m.group(3).strip()})
-    return res
+            self._add("errors", {"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
+                                 "message": m.group(3).strip()})
+
+
+def parse_sby_output(lines: list[str]) -> dict:
+    parser = SbyParser()
+    for line in lines:
+        parser.feed(line)
+    return parser.res
+
+
+def memory_cap(cfg: "FormalCheckParams") -> int:
+    """Bytes of address space per process. An smtbmc proof runs its base case and its
+    induction step at once: two solvers, each beside its own smtbmc Python."""
+    return MEMORY_CAP_TWO_SOLVERS if (cfg.mode, cfg.engine) == ("prove", "smtbmc") else MEMORY_CAP_BYTES
+
+
+def _induction_unknown(res: dict) -> bool:
+    return res["status"] == "UNKNOWN" and res["induction_failed"] and res["basecase_passed"]
 
 
 def _named(name: str) -> str:
@@ -223,12 +258,13 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
         diags.append(Diagnostic(severity="error", file=e["file"], line=e["line"], message=e["message"]))
     for f in res["failed"]:
         file, line = _loc(f["where"])
-        if res["induction_failed"] and f["step"] is None:
+        if _induction_unknown(res) and f["step"] is None:
             diags.append(Diagnostic(severity="warning", file=file, line=line, message=(
-                f"Not proved by induction at depth {cfg.depth}: this assertion{_named(f['name'])} "
-                "holds in the base case, but a state that is not reachable from reset can "
-                "break it. Raise depth, add an assertion that rules that state out, or use "
-                "engine abc_pdr.")))
+                f"Not proved: this assertion{_named(f['name'])} holds for the first "
+                f"{cfg.depth} steps, but the induction step failed. Either it fails later than "
+                f"step {cfg.depth}, or a state not reachable from reset breaks the induction. "
+                "Try engine abc_pdr (it decides which), a larger depth, or an extra assertion "
+                "that holds in every reachable state; do not add an assume to close it.")))
         else:
             at = f" at step {f['step']}" if f["step"] is not None else ""
             diags.append(Diagnostic(severity="error", file=file, line=line,
@@ -249,13 +285,16 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool) -> 
     """(passed, summary). PASS counts only if sby's exit code agrees with its last line."""
     status = res["status"]
     how = f"{cfg.mode}, {cfg.engine}, depth {cfg.depth}"
-    if timed_out or status == "TIMEOUT":
+    verdict = status is not None and _RC.get(status) == rc
+    if timed_out or (verdict and status == "TIMEOUT"):
         return False, f"Formal check of {cfg.top} stopped after its time limit ({how}): no result."
-    if res["out_of_memory"]:
+    # Out of memory only explains a run without a verdict: a name such as MemoryError in
+    # the design's own output must not hide a PASS or a FAIL.
+    if res["out_of_memory"] and not (verdict and status in ("PASS", "FAIL", "UNKNOWN")):
         return False, (f"Formal check of {cfg.top} ran out of memory (capped at "
-                       f"{MEMORY_CAP_BYTES // 2**20} MB per process) ({how}). Lower depth or "
+                       f"{memory_cap(cfg) // 2**20} MB per process) ({how}). Lower depth or "
                        "make the design smaller.")
-    if status is None or _RC.get(status) != rc:
+    if not verdict:
         return False, f"sby did not report a result for {cfg.top} (exit code {rc})."
     if status == "PASS":
         what = {"bmc": f"No assertion fails in the first {cfg.depth} steps",
@@ -264,12 +303,13 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool) -> 
         return True, f"PASS: {what} ({cfg.top}; {how})."
     if status == "FAIL":
         if cfg.mode == "cover":
-            return False, f"FAIL: {len(res['unreached'])} cover statement(s) of {cfg.top} not reached ({how})."
+            n = len(res["unreached"]) or "a"
+            return False, f"FAIL: {n} cover statement(s) of {cfg.top} not reached ({how})."
         first = res["failed"][0] if res["failed"] else None
         where = f" at {_where(first['where'])}" + (f", step {first['step']}" if first["step"] is not None else "") if first else ""
         return False, f"FAIL: an assertion of {cfg.top} fails{where} ({how})."
     if status == "UNKNOWN":
-        why = " k-induction did not close." if res["induction_failed"] else ""
+        why = " k-induction did not close." if _induction_unknown(res) else ""
         return False, f"UNKNOWN: neither proved nor refuted ({how}).{why}"
     first = res["errors"][0]["message"] if res["errors"] else "see the log"
     return False, f"sby stopped with an error on {cfg.top}: {first}"
@@ -292,48 +332,41 @@ class FormalCheckAdapter(ToolAdapter):
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = FormalCheckParams.model_validate(params)
         root = Path(workspace_dir).resolve()
-        try:
-            sources = self._read_sources(root, cfg.files)
-        except ValueError as exc:
-            yield f"[sby] ERROR: {exc}"
-            yield self._failed(run_id, str(exc))
-            return
-        problems = []
-        for rel, data in sources.items():
-            try:
-                check_hdl_source(rel, data.decode("utf-8", errors="replace"))
-            except PolicyError as exc:
-                problems.append(str(exc))
-        if problems:
-            for p in problems:
-                yield f"[sby] REFUSED: {p}"
-            yield self._failed(run_id, "Refused to check: " + "; ".join(problems[:8]))
-            return
-
-        sby, prlimit = shutil.which("sby"), shutil.which("prlimit")
-        if not sby or not prlimit:
-            msg = f"Executable not found: {'sby' if not sby else 'prlimit'}"
-            yield f"[sby] ERROR: {msg}"
-            yield self._failed(run_id, msg)
-            return
-        home = bsc_home()
-        libdir = home / "lib" / "Verilog" if home is not None else None
-        if libdir is not None and not (libdir.is_dir() and _SAFE_DIR.fullmatch(str(libdir))):
-            libdir = None
-
+        # In the slot: inputs waiting for a running check are not held in memory, and the
+        # reading, the write check and the staging run off the event loop.
         async with heavy_tool_slot:
             try:
-                run_dir = new_run_dir(root, BUILD_DIR, run_id, ("src", "out/tmp", "out/home"))
+                sources, problems = await asyncio.to_thread(self._load, root, cfg.files)
+            except ValueError as exc:
+                yield f"[sby] ERROR: {exc}"
+                yield self._failed(run_id, str(exc))
+                return
+            if problems:
+                for p in problems:
+                    yield f"[sby] REFUSED: {p}"
+                yield self._failed(run_id, "Refused to check: " + "; ".join(problems[:8]))
+                return
+
+            sby, prlimit = shutil.which("sby"), shutil.which("prlimit")
+            if not sby or not prlimit:
+                msg = f"Executable not found: {'sby' if not sby else 'prlimit'}"
+                yield f"[sby] ERROR: {msg}"
+                yield self._failed(run_id, msg)
+                return
+            home = bsc_home()
+            libdir = home / "lib" / "Verilog" if home is not None else None
+            if libdir is not None and not (libdir.is_dir() and _SAFE_DIR.fullmatch(str(libdir))):
+                libdir = None
+
+            try:
+                run_dir = await asyncio.to_thread(new_run_dir, root, BUILD_DIR, run_id, ("src", "out/tmp", "out/home"))
             except (OSError, ValueError) as exc:
                 yield f"[sby] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
                 return
             try:
-                for rel, data in sources.items():
-                    dest = run_dir / "src" / rel
-                    dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(data)
-                (run_dir / "job.sby").write_text(sby_job(cfg, list(sources), libdir), encoding="utf-8")
+                await asyncio.to_thread(self._stage, run_dir, sources, sby_job(cfg, list(sources), libdir))
+                del sources
                 async with contextlib.aclosing(
                     self._check(run_id, run_dir, cfg, str(Path(sby).resolve()), prlimit, libdir)
                 ) as items:
@@ -341,6 +374,25 @@ class FormalCheckAdapter(ToolAdapter):
                         yield item
             finally:
                 await asyncio.shield(asyncio.to_thread(remove_tree, run_dir))
+
+    def _load(self, root: Path, files: list[str]) -> tuple[dict[str, bytes], list[str]]:
+        """(the files' bytes, why the write check refuses any of them)."""
+        sources = self._read_sources(root, files)
+        problems = []
+        for rel, data in sources.items():
+            try:
+                check_hdl_source(rel, data.decode("utf-8", errors="replace"))
+            except PolicyError as exc:
+                problems.append(str(exc))
+        return sources, problems
+
+    @staticmethod
+    def _stage(run_dir: Path, sources: dict[str, bytes], job: str) -> None:
+        for rel, data in sources.items():
+            dest = run_dir / "src" / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(data)
+        (run_dir / "job.sby").write_text(job, encoding="utf-8")
 
     def _read_sources(self, root: Path, files: list[str]) -> dict[str, bytes]:
         sources: dict[str, bytes] = {}
@@ -362,7 +414,7 @@ class FormalCheckAdapter(ToolAdapter):
         libdir: Path | None,
     ) -> AsyncIterator[str | ToolRunResult]:
         yield f"[sby] {cfg.mode} of {cfg.top} with {cfg.engine}, depth {cfg.depth}"
-        cmd = [prlimit, f"--as={MEMORY_CAP_BYTES}", "--",
+        cmd = [prlimit, f"--as={memory_cap(cfg)}", "--",
                sys.executable, "-I", sby, "-f", "-d", WORK, "job.sby"]
         ro = [Path("/usr"), Path(sys.prefix), run_dir / "src", run_dir / "job.sby"]
         ro += [p for p in (Path("/etc/ld.so.cache"), libdir) if p is not None and p.exists()]
@@ -386,7 +438,15 @@ class FormalCheckAdapter(ToolAdapter):
             yield self._failed(run_id, msg)
             return
 
-        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS, TAIL_LINES)
+        parser = SbyParser()
+        last: deque[str] = deque(maxlen=8)
+
+        def seen(line: str) -> None:  # every line, also those past the log cap
+            parser.feed(line)
+            if line.strip():
+                last.append(line)
+
+        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS, on_line=seen)
         deadline = time.monotonic() + RUN_TIMEOUT_S
         try:
             assert proc.stdout is not None
@@ -406,15 +466,14 @@ class FormalCheckAdapter(ToolAdapter):
             yield f"[sby] ({out.dropped} more output line(s) not shown)"
         rc = proc.returncode if proc.returncode is not None else -1
 
-        res = parse_sby_output(out.all_kept())
+        res = parser.res
         diagnostics = diagnostics_for(res, cfg)
         passed, summary = summary_for(res, cfg, rc, out.timed_out)
         if rc == landlock_exec.LANDLOCK_UNAVAILABLE and res["status"] is None:
             passed, summary = False, ("sby was not run: this kernel has no Landlock, which keeps "
                                       "it from reading or writing host files.")
-        if (not passed and res["status"] not in ("FAIL", "UNKNOWN")
-                and not any(d.severity == "error" for d in diagnostics)):
-            tail = " | ".join(ln for ln in out.all_kept()[-8:] if ln.strip()) or "no output"
+        if not passed and not any(d.severity in ("error", "warning") for d in diagnostics):
+            tail = " | ".join(last) or "no output"
             diagnostics.insert(0, Diagnostic(severity="error", message=f"{summary} Last output: {tail}"))
         yield f"[sby] {summary}"
         yield ToolRunResult(

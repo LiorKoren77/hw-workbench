@@ -77,7 +77,8 @@ _MODULE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.v")
 _LOC_RE = re.compile(r'^(Error|Warning): "([^"]+)", line (\d+), column (\d+): \((\w+)\)\s*$')
 _BARE_RE = re.compile(r"^(Error|Warning): (.*)$")
 
-# One compile (or formal check) at a time: each bsc may use HEAP_CAP of the container's memory.
+# One heavy tool run at a time (bsc, sby, a simulation): each bsc may use HEAP_CAP of the
+# container's memory.
 _compile_slots = heavy_tool_slot
 # Kept under these names for the tests.
 _read_regular = read_regular
@@ -170,43 +171,38 @@ class BscCompileAdapter(ToolAdapter):
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = BscCompileParams.model_validate(params)
         root = Path(workspace_dir).resolve()
-        try:
-            top_file, sources = self._read_sources(root, cfg.file)
-        except (SandboxError, ValueError, OSError) as exc:
-            yield f"[bsc] ERROR: {exc}"
-            yield self._failed(run_id, str(exc))
-            return
-
-        shown_dir = top_file.parent.relative_to(root).as_posix() or "."
-        problems = []
-        for name, text in sources.items():
-            try:
-                check_bh_source(_join(shown_dir, name), text)
-            except PolicyError as exc:
-                problems.append(str(exc))
-        if problems:
-            for p in problems:
-                yield f"[bsc] REFUSED: {p}"
-            yield self._failed(run_id, "Refused to compile: " + "; ".join(problems[:8]))
-            return
-
-        home = bsc_home()
-        if home is None:
-            msg = "Executable not found: bsc"
-            yield f"[bsc] ERROR: {msg}"
-            yield self._failed(run_id, msg)
-            return
-
+        # In the slot: sources waiting for a running compile are not held in memory, and the
+        # reading and the write check run off the event loop.
         async with _compile_slots:
             try:
-                run_dir = self._new_run_dir(root, run_id)
+                top_file, sources, problems = await asyncio.to_thread(self._load, root, cfg.file)
+            except (SandboxError, ValueError, OSError) as exc:
+                yield f"[bsc] ERROR: {exc}"
+                yield self._failed(run_id, str(exc))
+                return
+            if problems:
+                for p in problems:
+                    yield f"[bsc] REFUSED: {p}"
+                yield self._failed(run_id, "Refused to compile: " + "; ".join(problems[:8]))
+                return
+            shown_dir = top_file.parent.relative_to(root).as_posix() or "."
+
+            home = bsc_home()
+            if home is None:
+                msg = "Executable not found: bsc"
+                yield f"[bsc] ERROR: {msg}"
+                yield self._failed(run_id, msg)
+                return
+
+            try:
+                run_dir = await asyncio.to_thread(self._new_run_dir, root, run_id)
             except (OSError, ValueError) as exc:
                 yield f"[bsc] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
                 return
             try:
-                for name, text in sources.items():
-                    (run_dir / "src" / name).write_text(text, encoding="utf-8")
+                await asyncio.to_thread(self._stage, run_dir, sources)
+                del sources
                 # aclosing: if this generator is closed early, _compile's finally (which
                 # kills bsc) runs before the run directory is removed and the slot is freed.
                 async with contextlib.aclosing(
@@ -216,6 +212,23 @@ class BscCompileAdapter(ToolAdapter):
                         yield item
             finally:
                 await asyncio.shield(asyncio.to_thread(_remove_tree, run_dir))
+
+    def _load(self, root: Path, rel: str) -> tuple[Path, dict[str, str], list[str]]:
+        """(top file, sources, why check_bh_source refuses any of them)."""
+        top_file, sources = self._read_sources(root, rel)
+        shown_dir = top_file.parent.relative_to(root).as_posix() or "."
+        problems = []
+        for name, text in sources.items():
+            try:
+                check_bh_source(_join(shown_dir, name), text)
+            except PolicyError as exc:
+                problems.append(str(exc))
+        return top_file, sources, problems
+
+    @staticmethod
+    def _stage(run_dir: Path, sources: dict[str, str]) -> None:
+        for name, text in sources.items():
+            (run_dir / "src" / name).write_text(text, encoding="utf-8")
 
     def _read_sources(self, root: Path, rel: str) -> tuple[Path, dict[str, str]]:
         """(top file, {package file name: text}) for every .bs in its directory."""

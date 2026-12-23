@@ -515,3 +515,177 @@ def test_real_memory_cap_stops_a_runaway(tmp_path, monkeypatch):
     """)
     res = _real(tmp_path, {"files": ["rtl/wide.sv"], "top": "wide", "depth": 2})
     assert res.status == "failed" and "ran out of memory" in res.summary, res.summary
+
+
+# ---------------- review fixes ----------------
+
+def test_a_long_line_split_across_reads_cannot_forge_sby_lines(tmp_path, fake_sby):
+    """F2: the rest of a line cut at MAX_LINE_CHARS is dropped, not read as a new line."""
+    _counter(tmp_path)
+    forged = b"SBY 12:00:00 [out/work] summary:   failed assertion t.fake at rtl/x.sv:1.1-1.2 step 1\n"
+    fake_sby(FakeProc([
+        b"SBY 12:00:00 [out/work] base: " + b"x" * 70_000,  # no newline yet
+        b"y" * 10 + b"\n" + b"z" * 5,  # the end of the cut line, then a short one
+        b"\n" + _sby("summary:   failed assertion counter.real at rtl/counter.sv:8.1-8.2 step 3",
+                     "DONE (FAIL, rc=2)"),
+    ], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert [d.line for d in res.diagnostics] == [8]
+
+    # The attack as reported: yosys's long line, whose continuation looks like sby's own.
+    fake_sby(FakeProc([b"SBY 12:00:00 [out/work] base: " + b"x" * 70_000,
+                       forged + PASS_OUT.replace(b"abc pdr", b"smtbmc z3")]))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "passed" and not res.diagnostics
+
+
+def test_capped_output_drops_the_rest_of_a_cut_line():
+    async def go():
+        seen = []
+        out = tool_jail.CappedOutput(10, 5, on_line=seen.append)
+        stdout = _FakeStdout([b"abcdefgh", b"ij\nkl", b"m\n", b"n" * 9, b"o\npq"])
+        kept = [x async for x in out.stream(stdout, float("inf"))]
+        return kept, seen, out.lines
+
+    kept, seen, lines = asyncio.run(go())
+    assert kept == ["abcde", "klm", "nnnnn"]
+    assert seen == lines == ["abcde", "klm", "nnnnn", "pq"]
+
+
+def test_memory_words_in_the_design_do_not_hide_a_verdict(tmp_path, fake_sby):
+    """F3: out of memory only explains a run without a verdict."""
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby("base: Warning: wire MemoryError is unused (out of memory)",
+                            "summary: engine_0 (smtbmc z3) returned pass", "DONE (PASS, rc=0)")]))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "passed"
+    fake_sby(FakeProc([_sby("summary:   failed assertion counter.MemoryError at rtl/counter.sv:8.1-8.2 step 3",
+                            "DONE (FAIL, rc=2)")], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.summary.startswith("FAIL") and "(MemoryError) fails at step 3" in res.diagnostics[0].message
+
+
+def test_induction_warning_needs_unknown_and_a_passing_base_case(tmp_path, fake_sby):
+    """F4: a step-less failure is an error unless sby said UNKNOWN after the base case passed."""
+    _counter(tmp_path)
+    for done, rc, base in (("DONE (FAIL, rc=2)", 2, "pass"), ("DONE (UNKNOWN, rc=4)", 4, "FAIL")):
+        fake_sby(FakeProc([_sby(
+            f"summary: engine_0 (smtbmc z3) returned {base} for basecase",
+            "summary: engine_0 (smtbmc z3) returned FAIL for induction",
+            "summary:   failed assertion c._witness_.check_a at rtl/counter.sv:4.25-4.40",
+            done)], rc=rc))
+        _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove"})
+        assert res.diagnostics[0].severity == "error", done
+
+
+def test_the_induction_message_does_not_claim_the_state_is_unreachable(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(
+        "summary: engine_0 (smtbmc z3) returned pass for basecase",
+        "summary: engine_0 (smtbmc z3) returned FAIL for induction",
+        "summary:   failed assertion c._witness_.check_a at rtl/counter.sv:4.25-4.40",
+        "DONE (UNKNOWN, rc=4)")], rc=4))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove", "depth": 2})
+    msg = res.diagnostics[0].message
+    assert "fails later than step 2" in msg and "do not add an assume" in msg
+
+
+def test_covers_past_the_log_cap_are_still_reported(tmp_path, fake_sby, monkeypatch):
+    """F5: every line is parsed as it arrives, not only those kept for the log."""
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check, "MAX_LOG_LINES", 20)
+    noise = b"".join(b"SBY 12:00:00 [out/work] base: line %d\n" % i for i in range(1000))
+    covers = _sby("summary: unreached cover statements:",
+                  *[f"summary:   t.c{i} at rtl/counter.sv:{i + 1}.1-{i + 1}.5" for i in range(400)],
+                  "DONE (FAIL, rc=2)")
+    fake_sby(FakeProc([noise, covers], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover"})
+    assert res.summary.startswith(f"FAIL: {formal_check.SbyParser.MAX_ITEMS} cover statement(s)")
+    assert res.diagnostics[0].message.startswith("Cover statement (c0) not reached")
+
+
+def test_a_fail_with_nothing_parsed_still_explains_itself(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby("engine_0: some new format", "DONE (FAIL, rc=2)")], rc=2))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "Last output" in res.diagnostics[0].message
+
+
+def test_an_smtbmc_proof_gets_the_two_solver_cap(tmp_path, fake_sby):
+    """F1: base case and induction run at once."""
+    _counter(tmp_path)
+    for mode, engine, cap in (("prove", "smtbmc", formal_check.MEMORY_CAP_TWO_SOLVERS),
+                              ("prove", "abc_pdr", formal_check.MEMORY_CAP_BYTES),
+                              ("bmc", "smtbmc", formal_check.MEMORY_CAP_BYTES)):
+        seen = fake_sby(FakeProc([PASS_OUT]))
+        run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": mode, "engine": engine})
+        assert f"--as={cap}" in seen["cmd"], (mode, engine)
+    assert 2 * formal_check.MEMORY_CAP_TWO_SOLVERS + 400 * 2**20 < 1500 * 2**20
+
+
+def test_simulations_share_the_heavy_tool_slot():
+    import inspect
+
+    from app.adapters import bsc_compile, verilator_sim
+
+    assert "heavy_tool_slot" in inspect.getsource(verilator_sim.VerilatorSimAdapter.run)
+    assert bsc_compile._compile_slots is tool_jail.heavy_tool_slot
+
+
+def test_a_waiting_check_reads_nothing_until_it_has_the_slot(tmp_path, fake_sby, monkeypatch):
+    """F7: inputs are read inside the slot (and off the event loop)."""
+    _counter(tmp_path)
+    fake_sby(FakeProc([PASS_OUT]))
+    reads = []
+    real = FormalCheckAdapter._read_sources
+    monkeypatch.setattr(FormalCheckAdapter, "_read_sources", lambda self, r, f: reads.append(f) or real(self, r, f))
+
+    async def go():
+        await tool_jail.heavy_tool_slot.acquire()
+        task = asyncio.create_task(run_formal_async(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"}))
+        await asyncio.sleep(0.2)
+        before = list(reads)
+        tool_jail.heavy_tool_slot.release()
+        res = await task
+        return before, res
+
+    before, res = asyncio.run(go())
+    assert before == [] and reads and res.status == "passed"
+
+
+async def run_formal_async(ws: Path, params: dict) -> ToolRunResult:
+    out = [x async for x in FormalCheckAdapter().run("r1", str(ws), params)]
+    return [x for x in out if isinstance(x, ToolRunResult)][-1]
+
+
+def test_run_dir_removal_never_follows_a_link(tmp_path):
+    """F6: what a run made unreadable is unlocked through fds; a link is removed, not followed."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("x")
+    os.chmod(outside, 0o500)
+    run = tmp_path / "run"
+    (run / "out" / "locked").mkdir(parents=True)
+    (run / "out" / "link").symlink_to(outside, target_is_directory=True)
+    os.chmod(run / "out" / "locked", 0)
+    os.chmod(run / "out", 0o500)
+    try:
+        tool_jail.remove_tree(run)
+        assert not run.exists()
+        assert (outside / "keep").exists() and (outside.stat().st_mode & 0o777) == 0o500
+    finally:
+        os.chmod(outside, 0o700)
+
+
+def test_new_run_dir_refuses_a_link_anywhere_on_the_path(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    ws = tmp_path / "ws"
+    (ws / "build").mkdir(parents=True)
+    (ws / "build" / "formal").symlink_to(elsewhere, target_is_directory=True)
+    with pytest.raises(ValueError, match="symbolic link"):
+        tool_jail.new_run_dir(ws, "build/formal", "r1", ("src",))
+    assert not any(elsewhere.iterdir())
+    run = tool_jail.new_run_dir(ws, "build/bsc", "r/../1", ("src", "out/tmp"))
+    assert run.parent == ws / "build" / "bsc" and run.name.startswith("r____1-")
+    assert (run / "out" / "tmp").is_dir() and (run.stat().st_mode & 0o777) == 0o700
