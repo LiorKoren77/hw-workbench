@@ -13,7 +13,7 @@ export interface ToolSession {
 }
 
 const EMPTY_SESSION: ToolSession = { shown: "user" };
-const NEW_RUN: RunView = { runId: null, logs: [], result: null, isRunning: true, note: null };
+const NEW_RUN: RunView = { runId: null, logs: [], result: null, state: "running", note: null };
 
 export function useToolRun() {
   const [sessions, setSessions] = useState<Record<string, ToolSession>>({});
@@ -61,7 +61,7 @@ export function useToolRun() {
         const { signal, update } = takePlace(toolId, "agent", runId);
         void followRun(runId, update, signal);
       }
-      updateSession(toolId, (s) => (asked || !s.user?.isRunning ? { ...s, shown: "agent" } : s));
+      updateSession(toolId, (s) => (asked || !s.user || s.user.state === "ended" ? { ...s, shown: "agent" } : s));
     },
     [takePlace, updateSession],
   );
@@ -75,7 +75,7 @@ export function useToolRun() {
         update((run) => ({ ...run, runId: run_id }));
         if (!signal.aborted) await followRun(run_id, update, signal);
       } catch (err) {
-        update((run) => ({ ...run, logs: [`[error] ${(err as Error).message}`], isRunning: false }));
+        update((run) => ({ ...run, logs: [`[error] ${(err as Error).message}`], state: "ended" }));
       }
     },
     [takePlace, showRun],

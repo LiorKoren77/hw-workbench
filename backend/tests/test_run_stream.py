@@ -8,6 +8,7 @@ from pydantic import BaseModel
 
 from app.api import controller
 from app.models import ToolCapability, ToolRunResult
+from app.services import run_service as run_service_module
 from app.services.run_service import RunService
 
 GOOD = "http://localhost:5173"
@@ -169,3 +170,31 @@ def test_post_runs_invalid_params_is_422(client):
     assert r.status_code == 422
     r = client.post("/api/runs", json={"tool_id": "nope"}, headers={"Origin": GOOD})
     assert r.status_code == 404
+
+
+def test_a_run_can_be_loaded_a_part_at_a_time(client, monkeypatch):
+    """For a page without a live connection. It gets each line once, as over the WebSocket."""
+    rid = start(client, "ok")
+    wait_done(client, rid)
+
+    def since(n):
+        body = client.get(f"/api/runs/{rid}?since={n}").json()
+        return body["logs"], body["seen"]
+
+    assert asyncio.iscoroutinefunction(controller.get_run)  # in a thread, the log could change meanwhile
+    assert client.get(f"/api/runs/{rid}").json()["logs"] == ["line 1", "line 2"]
+    assert since(0) == (["line 1", "line 2"], 2)
+    assert since(1) == (["line 2"], 2)
+    assert since(2) == ([], 2)
+    assert since(99) == ([], 99)
+    assert client.get(f"/api/runs/{rid}?since=-1").status_code == 422
+
+    # Lines that were dropped before the page had them are one marker line.
+    monkeypatch.setattr(run_service_module, "MAX_LOG_LINES", 3)
+    monkeypatch.setattr(run_service_module, "_LOG_SLACK", 0)
+    run = client.svc.get_run(rid)
+    for n in range(3, 9):
+        client.svc._append_log(run, f"line {n}")
+    assert since(2) == (["[... 3 earlier lines dropped ...]", "line 6", "line 7", "line 8"], 8)
+    assert since(6) == (["line 7", "line 8"], 8)
+    assert since(0) == (run.logs, 8)

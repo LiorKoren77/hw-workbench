@@ -59,7 +59,7 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
 
   const activeTool = tools.find((t) => t.tool_id === activeToolId);
   const activeSession = getSession(activeToolId);
-  const isRunning = Boolean(activeSession.user?.isRunning);
+  const isRunning = activeSession.user?.state === "running";
   const activeRawParams = rawParamsByTool[activeToolId] ?? {};
 
   const handleParamChange = (key: string, value: string) => {
@@ -87,7 +87,7 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
                 onClick={() => setSelectedToolId(t.tool_id)}
               >
                 {t.display_name}
-                {(session.user?.isRunning || session.agent?.isRunning) && <span> ●</span>}
+                {[session.user, session.agent].some((run) => run?.state === "running") && <span> ●</span>}
               </button>
             );
           })}

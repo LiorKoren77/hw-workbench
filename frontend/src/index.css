@@ -39,6 +39,8 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 .run-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 10px; border-bottom: 1px solid #2d333b; }
 .run-bar .tab { font-size: 12px; }
 .run-note { padding: 8px 10px; font-size: 13px; border-top: 1px solid #2d333b; background: #2b2411; color: #d29922; }
+.run-badge { margin-left: 6px; opacity: 0.75; background: none; border: none; color: inherit; font: inherit; cursor: pointer; }
+.run-badge:hover, .run-badge:focus-visible { opacity: 1; color: #58a6ff; }
 .pane-error { padding: 12px; font-size: 14px; color: #f85149; }
 .pane-error .run-btn { margin-top: 10px; }
 .run-summary { padding: 8px 10px; font-size: 13px; border-top: 1px solid #2d333b; }
@@ -118,6 +120,10 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
   .left-column, .right-column { grid-area: 2 / 1; border-right: none; }
   .workbench-grid[data-narrow-view="chat"] .left-column,
   .workbench-grid[data-narrow-view="tools"] .right-column { visibility: hidden; }
+  /* With the parameters open there may be no room for the log: the pane scrolls then. */
+  .left-bottom { overflow-y: auto; }
+  .log-console { flex: 1 0 140px; }
+  .param-field input { width: 150px; }
   .explorer-split { grid-template-columns: minmax(110px, 35%) minmax(0, 1fr); }
   /* Below 16px, a phone zooms in when the field gets the focus. */
   .chat-input-row input, .param-field input { font-size: 16px; }

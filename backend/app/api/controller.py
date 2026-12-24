@@ -1,6 +1,14 @@
 import asyncio
+from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    HTTPException,
+    Query,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from pydantic import BaseModel, ValidationError
 
 from app.agent.agent_controller import require_trusted_caller
@@ -34,14 +42,19 @@ async def start_run(req: StartRunRequest):
     return {"run_id": run.run_id, "tool_id": run.tool_id}
 
 @router.get("/api/runs/{run_id}")
-def get_run(run_id: str):
+async def get_run(run_id: str, since: Annotated[int, Query(ge=0)] = 0):
+    """The run so far. A page that asks again gives the `seen` of the last answer as `since`, and
+    gets only the lines after it. Async, so that the log cannot change while it is read: runs
+    write theirs on the event loop, and a plain function would read it in another thread."""
     run = run_service.get_run(run_id)
     if not run:
         raise HTTPException(status_code=404, detail="Run not found")
+    logs, seen = run.lines_since(since)
     return {
         "run_id": run.run_id,
         "tool_id": run.tool_id,
-        "logs": run.logs,
+        "logs": logs,
+        "seen": seen,
         "result": run.result.model_dump() if run.result else None,
     }
 

@@ -8,7 +8,8 @@ interface Props {
 
 function stateOf(run: RunView): string {
   if (run.result) return run.result.status;
-  if (run.isRunning) return "running";
+  if (run.state === "running") return "running";
+  if (run.state === "lost") return "connection lost";
   return run.runId ? "no result" : "not started";
 }
 

@@ -210,6 +210,19 @@ for (const [width, height] of [[360, 640], [390, 844], [768, 1024], [959, 700], 
     await file("a.sv").click();
     await explorer.getByText("module a;").waitFor();
 
+    // With the parameters open, the log and the result can still be reached.
+    await tool("SymbiYosys formal check").click();
+    await page.getByRole("button", { name: "Params" }).click();
+    for (const [i, value] of ["formal/a.sv", "a"].entries()) await tools.locator("input").nth(i).fill(value);
+    await runButton.click();
+    const formal = await fake.nextRun();
+    formal.log("step 1");
+    formal.finish("failed", "Assertion failed in step 3");
+    for (const text of ["step 1", "Assertion failed in step 3"]) {
+      await tools.getByText(text).click();
+      await inside(tools.getByText(text));
+    }
+
     // The badge of a run leads to its output, also from the chat of a narrow screen.
     await show("Agent");
     await messages.getByText("#77aa77aa").click();
@@ -219,7 +232,7 @@ for (const [width, height] of [[360, 640], [390, 844], [768, 1024], [959, 700], 
 }
 
 test("the page survives a translation by the browser", async (t) => {
-  const { fake, page, ask, tool, runButton, replyEnded } = await open(t);
+  const { fake, page, ask, tool, tools, runButton, replyEnded } = await open(t);
   // What Chrome's translation does to a page: each text goes into a <font> element.
   const translate = () =>
     page.evaluate(() => {
@@ -243,7 +256,9 @@ test("the page survives a translation by the browser", async (t) => {
   await translate();
   run.finish("passed", "ok");
   await sleep(500);
+  assert.equal(await page.locator("font").count(), 0, "the page lets the browser translate it");
   assert.match(await page.locator("body").innerText(), /my question/, "the page is blank");
+  assert.match(await tools.innerText(), /PASSED: ok/);
 });
 
 test("A5-14: Enter that ends an IME composition does not send the message", { skip: "A5-14: not fixed yet" }, async (t) => {

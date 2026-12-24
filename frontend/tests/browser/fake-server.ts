@@ -257,10 +257,12 @@ export class FakeServer {
       const run = this.runs.get(known[1]);
       if (!run) return json({ status: 404, body: { detail: "Run not found" } });
       const events = run.events.map((e) => JSON.parse(e));
+      const lines = events.filter((e) => e.type === "log").map((e) => e.line);
+      const since = Number(url.searchParams.get("since") ?? 0);
       return json({
         status: 200,
         body: {
-          run_id: run.id, tool_id: run.tool, logs: events.filter((e) => e.type === "log").map((e) => e.line),
+          run_id: run.id, tool_id: run.tool, logs: lines.slice(since), seen: lines.length,
           result: events.find((e) => e.type === "result")?.data ?? null,
         },
       });

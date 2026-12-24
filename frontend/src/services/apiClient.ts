@@ -24,10 +24,18 @@ export async function startToolRun(
   return res.json();
 }
 
-/** The log and result of a run so far; null if the server does not have the run. */
-export async function fetchRun(runId: string): Promise<{ logs: string[]; result: ToolRunResult | null } | null> {
-  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}`, {
-    signal: AbortSignal.timeout(20_000),
+export interface RunSoFar {
+  /** Those after the first `since` ones. */
+  logs: string[];
+  /** The `since` of the next request. */
+  seen: number;
+  result: ToolRunResult | null;
+}
+
+/** The run so far; null if the server does not have it. */
+export async function fetchRun(runId: string, since: number, signal: AbortSignal): Promise<RunSoFar | null> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}?since=${since}`, {
+    signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
   });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Failed to load the run: ${res.status}`);

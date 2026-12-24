@@ -39,7 +39,7 @@ jobs:
         working-directory: frontend
         run: |
           npm ci
-          npx playwright-core install --only-shell chromium
+          npx playwright-core install --with-deps --only-shell chromium
           npm run build
           npm run test:browser
 

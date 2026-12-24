@@ -251,13 +251,14 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
                       <code>{s.tool}</code>
                     </span>
                     {s.runId && (
-                      <span
-                        style={{ marginLeft: 6, opacity: 0.75, cursor: onShowRun ? "pointer" : "default" }}
+                      <button
+                        type="button"
+                        className="run-badge"
                         onClick={() => s.runId && onShowRun?.(s.runId, s.tool)}
-                        title="Click to view run output"
+                        title="View run output"
                       >
                         (#{s.runId})
-                      </span>
+                      </button>
                     )}
                     {s.summary && <span style={{ marginLeft: 6, opacity: 0.85 }}>— {s.summary}</span>}
                   </div>

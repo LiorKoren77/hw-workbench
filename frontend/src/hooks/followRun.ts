@@ -7,7 +7,8 @@ export interface RunView {
   runId: string | null;
   logs: string[];
   result: ToolRunResult | null;
-  isRunning: boolean;
+  /** "lost": the server does not answer, so the run may still be going on. */
+  state: "running" | "lost" | "ended";
   /** Why there is no result, or why the log is not live. */
   note: string | null;
 }
@@ -22,7 +23,16 @@ const POLLING = "No live connection to this run: its output is loaded every few 
 const LOST = "The connection to the server is lost, so this run may still be going on. Trying again...";
 const GONE = "The server no longer has this run: it was restarted since, or has dropped its older runs.";
 
-const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
+const sleep = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((done) => {
+    const wake = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", wake);
+      done();
+    };
+    const timer = setTimeout(wake, signal.aborted ? 0 : ms);
+    signal.addEventListener("abort", wake);
+  });
 
 /** The run's live log and result. False if the connection ended, or never opened, without a result. */
 function stream(runId: string, update: UpdateRun, signal: AbortSignal): Promise<boolean> {
@@ -35,7 +45,7 @@ function stream(runId: string, update: UpdateRun, signal: AbortSignal): Promise<
           update((run) => ({ ...run, logs: [...run.logs, event.line] }));
         } else if (event.type === "result") {
           hasResult = true;
-          update((run) => ({ ...run, result: event.data, isRunning: false }));
+          update((run) => ({ ...run, result: event.data, state: "ended" }));
         }
       },
       () => done(hasResult),
@@ -51,22 +61,32 @@ export async function followRun(runId: string, update: UpdateRun, signal: AbortS
   if (await stream(runId, update, signal).catch(() => false)) return;
 
   let wait = FIRST_WAIT_MS;
+  let since = 0;
   while (!signal.aborted) {
     let maxWait = MAX_WAIT_MS;
     try {
-      const run = await fetchRun(runId);
+      const run = await fetchRun(runId, since, signal);
       if (!run) {
-        update((prev) => ({ ...prev, isRunning: false, note: GONE }));
+        update((prev) => ({ ...prev, state: "ended", note: GONE }));
         return;
       }
       const { logs, result } = run;
-      update((prev) => ({ ...prev, logs, result, isRunning: !result, note: result ? null : POLLING }));
+      const isFirst = since === 0; // it has all lines, also those that came over the live connection
+      since = run.seen;
+      update((prev) => ({
+        ...prev,
+        logs: isFirst ? logs : logs.length ? [...prev.logs, ...logs] : prev.logs,
+        result,
+        state: result ? "ended" : "running",
+        note: result ? null : POLLING,
+      }));
       if (result) return;
     } catch {
-      update((prev) => ({ ...prev, isRunning: false, note: LOST }));
+      update((prev) => ({ ...prev, state: "lost", note: LOST }));
       maxWait = MAX_WAIT_LOST_MS;
     }
-    await sleep(wait);
-    wait = Math.min(wait * 1.5, maxWait);
+    wait = Math.min(wait, maxWait);
+    await sleep(wait, signal);
+    wait *= 1.5;
   }
 }

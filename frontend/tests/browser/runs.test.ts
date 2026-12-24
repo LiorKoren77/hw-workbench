@@ -25,9 +25,10 @@ test("the user's own run is not replaced by another run of the same tool", async
   mine.finish("failed", "2 errors in rtl/a.sv");
   await sleep(500);
 
-  // The user sees their own result, or at least which run the shown one is of.
-  const shown = await tools.innerText();
-  assert.ok(shown.includes("2 errors in rtl/a.sv") || shown.includes(other.id), `the user's failed run shows: ${shown.split("\n").at(-1)}`);
+  await tools.getByText("2 errors in rtl/a.sv").waitFor();
+  assert.doesNotMatch(await tools.innerText(), /No problems found|checking rtl\/b\.sv/);
+  await tools.getByRole("button", { name: `Your run #${mine.id}: failed`, pressed: true }).waitFor();
+  await tools.getByRole("button", { name: `Agent's run #${other.id}: passed`, pressed: false }).waitFor();
 });
 
 test("a lost connection does not make a run look ended without a result", async (t) => {
@@ -133,7 +134,7 @@ test("while the server does not answer, the page says so, and gets the result wh
   run.drop();
   await tools.getByText("The connection to the server is lost").waitFor();
   assert.match(await tools.innerText(), /line 1/);
-  assert.match(await tools.innerText(), new RegExp(`Your run #${run.id}: no result`));
+  assert.match(await tools.innerText(), new RegExp(`Your run #${run.id}: connection lost`));
   assert.ok(await runButton.isEnabled(), "the user can start it again");
   run.finish("passed", "Lint clean");
   delete fake.answers[`GET /api/runs/${run.id}`];
@@ -161,18 +162,63 @@ test("a new run takes the place of a lost one, whose late result is not shown", 
   await tools.getByText("2 errors").waitFor();
 });
 
-test("a run that the server no longer has is not shown as `No output yet`", async (t) => {
+test("the badge of a run that the server no longer has says so", async (t) => {
   const { fake, messages, ask, tools, replyEnded } = await open(t);
-  const run = fake.addRun("0ld0ld00", "verilator_lint");
-  run.finish("failed", "2 errors");
-  (await ask("lint it")).end(
-    ...lintStarted(run.id),
-    { type: "tool_end", step: 1, tool: "verilator_lint", result: { ok: false, summary: "2 errors" } },
-    { type: "message", text: "It has two errors." },
-  );
+  const [old, newer] = ["0ld0ld00", "77aa77aa"].map((id) => fake.addRun(id, "verilator_lint"));
+  old.finish("failed", "2 errors");
+  newer.finish("passed", "Lint clean");
+  (await ask("lint it twice")).end(...lintStarted(old.id), ...lintStarted(newer.id), { type: "message", text: "Done." });
   await replyEnded();
-  fake.runs.delete(run.id); // the server was restarted, or dropped the run
-  await messages.getByText(`#${run.id}`).click();
-  await sleep(500);
-  assert.doesNotMatch(await tools.innerText(), /No output yet/);
+  await tools.getByText("Lint clean").waitFor();
+  fake.runs.delete(old.id); // the server was restarted, or dropped the run
+  await messages.getByText(`#${old.id}`).click();
+  await tools.getByText("The server no longer has this run").waitFor();
+  await tools.getByRole("button", { name: `Agent's run #${old.id}: no result`, pressed: true }).waitFor();
+  assert.doesNotMatch(await tools.innerText(), /No output yet|Lint clean|running/i);
+});
+
+test("a user's run that is lost is not replaced by the agent's run", async (t) => {
+  const { fake, tool, runButton, tools, ask } = await open(t);
+  await tool("Verilator Lint").click();
+  await runButton.click();
+  const mine = await fake.nextRun();
+  mine.log("line 1");
+  await tools.getByText("line 1").waitFor();
+  fake.answers[`GET /api/runs/${mine.id}`] = () => ({ status: 502, body: {} });
+  mine.drop();
+  await tools.getByText("The connection to the server is lost").waitFor();
+  const other = fake.addRun("77aa77aa", "verilator_lint");
+  (await ask("lint rtl/b.sv")).send(...lintStarted(other.id));
+  other.finish("passed", "Lint clean");
+  await tools.getByRole("button", { name: `Agent's run #${other.id}: passed`, pressed: false }).waitFor();
+  assert.match(await tools.innerText(), /line 1/);
+});
+
+test("without a live connection, each line is loaded once and shown once", async (t) => {
+  const { fake, tool, runButton, tools } = await open(t, { setup: (f) => (f.refuseSockets = true) });
+  await tool("Verilator Lint").click();
+  await runButton.click();
+  const run = await fake.nextRun();
+  const asked: (string | null)[] = [];
+  fake.answers[`GET /api/runs/${run.id}`] = ({ query }) => void asked.push(query.get("since"));
+  for (const line of ["line 1", "line 2", "line 3"]) {
+    run.log(line);
+    await tools.getByText(line).waitFor();
+  }
+  run.finish("passed", "Lint clean");
+  await tools.getByText("Lint clean").waitFor();
+  assert.deepEqual((await tools.innerText()).match(/line \d/g), ["line 1", "line 2", "line 3"]);
+  assert.ok(asked.includes("1") && asked.includes("2") && asked.at(-1) === "3", `asked since ${asked}`);
+  const count = asked.length;
+  await sleep(1500);
+  assert.equal(asked.length, count, "the page goes on asking for a run that has ended");
+});
+
+test("a double click on Run starts one run", async (t) => {
+  const { fake, tool, runButton } = await open(t);
+  await tool("Verilator Lint").click();
+  await runButton.dblclick();
+  await fake.nextRun();
+  await sleep(300);
+  assert.equal(fake.runs.size, 1);
 });

@@ -60,6 +60,14 @@ class RunState:
         index = seen - self.dropped_logs + (1 if self.dropped_logs else 0)
         return (self.logs[index], seen + 1) if index < len(self.logs) else (None, seen)
 
+    def lines_since(self, seen: int) -> tuple[list[str], int]:
+        """All lines after the first `seen` ones, as next_line gives them, and the new `seen`."""
+        lines = []
+        while (step := self.next_line(seen))[0] is not None:
+            line, seen = step
+            lines.append(line)
+        return lines, seen
+
     def notify(self) -> None:
         for viewer in self.viewers:
             viewer.set()
