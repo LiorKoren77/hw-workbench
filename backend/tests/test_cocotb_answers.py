@@ -17,11 +17,13 @@ def fake(tmp_path, monkeypatch):
     """A cocotb-config and its Python that note what they are asked."""
     monkeypatch.setattr(cocotb_answers, "_known", {})
     (tmp_path / "real").mkdir()
+    (tmp_path / "it's a $HOME").mkdir()
     log, config, python = tmp_path / "log", tmp_path / "real/cocotb-config", tmp_path / "real/python"
     log.write_text("")
     config.write_text(f'#!/bin/sh\necho "config $*" >> {log}\necho {python}\n')
-    python.write_text(f'#!/bin/sh\necho "python $*" >> {log}\ncase "$*" in *--share) echo "/it\'s a \\$HOME";; '
-                      f'*check*) echo "$# $PWD"; exit 3;; *) echo "/of $*";; esac\n')
+    python.write_text(f'#!/bin/sh\necho "python $*" >> {log}\ncase "$*" in *--share) echo "{tmp_path}/it\'s a \\$HOME";; '
+                      f'*--makefiles|*--libpython) echo {tmp_path};; *check*) echo "$# $PWD"; exit 3;; '
+                      '*) echo "/of $*";; esac\n')
     config.chmod(0o755)
     python.chmod(0o755)
     return {"PATH": f"{config.parent}{os.pathsep}{os.defpath}"}, log, config, python
@@ -46,20 +48,25 @@ def test_the_programs_answer_as_the_real_ones_and_ask_them_once(fake, tmp_path):
         return subprocess.run(cmd, capture_output=True, text=True, cwd=tmp_path, env=env, check=True).stdout
 
     assert say(config, "--python-bin") == "/of -m cocotb_tools.config --python-bin\n"
-    assert say(stand_in, "-m", "cocotb_tools.config", "--share") == say(config, "--share") == "/it's a $HOME\n"
+    assert say(stand_in, "-m", "cocotb_tools.config", "--share") == say(config, "--share") == f"{tmp_path}/it's a $HOME\n"
     assert say(stand_in, "-c", "from platform import architecture; print(architecture()[0])").startswith("/of -c")
     assert _asked(log) == []
     # Anything else goes to the real one, with its arguments, directory and exit code.
     got = subprocess.run([stand_in, "-m", "check", "two words"], capture_output=True, text=True, cwd=tmp_path, check=False)
     assert (got.returncode, got.stdout) == (3, f"3 {tmp_path}\n")
     assert say(config, "--version") == f"{python}\n"
-    assert _asked(log) == ["python -m check two words", "config --version"]
+    assert say(stand_in, "-m cocotb_tools.config", "--share")  # two arguments, not three
+    assert _asked(log) == ["python -m check two words", "config --version", "python -m cocotb_tools.config --share"]
 
 
 def test_cocotb_is_asked_again_after_it_is_installed_again(fake):
     env, log, config, _ = fake
     asyncio.run(known_answers(env))
     os.utime(config, (1, 1))
+    asyncio.run(known_answers(env))
+    assert len(_asked(log)) == 16
+    (config.parent.parent / "it's a $HOME").rename(config.parent / "elsewhere")  # what they told is gone
+    asyncio.run(known_answers(env))
     asyncio.run(known_answers(env))
     assert len(_asked(log)) == 16
 
@@ -75,6 +82,40 @@ def test_no_answer_is_not_remembered(fake, says):
     assert asyncio.run(known_answers(env)) is not None
     config.unlink()
     assert asyncio.run(known_answers({"PATH": str(config.parent)})) is None
+
+
+@pytest.mark.parametrize("how", ["cancelled", "too slow", "one fails"])
+def test_nothing_goes_on_after_the_questions_end(fake, tmp_path, monkeypatch, how):
+    env, _, _, python = fake
+    python.write_text(f"""#!/bin/sh
+case "$*" in *--share) [ '{how}' = 'one fails' ] && sleep 0.3 && exit 1;; esac
+sleep 60 & echo $! >> {tmp_path}/started; wait
+""")
+    if how == "too slow":
+        monkeypatch.setattr(cocotb_answers, "_TIMEOUT_S", 0.5)
+
+    async def scenario():
+        asking = asyncio.create_task(known_answers(env))
+        if how == "cancelled":
+            await asyncio.sleep(0.5)
+            asking.cancel()
+        return (await asyncio.wait_for(asyncio.gather(asking, return_exceptions=True), 20))[0]
+
+    ended = asyncio.run(scenario())
+    assert isinstance(ended, asyncio.CancelledError) if how == "cancelled" else ended is None
+    started = [int(pid) for pid in (tmp_path / "started").read_text().split()]
+    assert len(started) == (6 if how == "one fails" else 7)
+    for pid in started:
+        state = Path(f"/proc/{pid}/stat")
+        assert not state.exists() or state.read_text().split()[2] == "Z", pid
+
+
+def test_a_relative_path_is_not_remembered(fake, tmp_path, monkeypatch):
+    env, log, config, _ = fake
+    monkeypatch.chdir(tmp_path)
+    assert asyncio.run(known_answers({"PATH": f"real{os.pathsep}{os.defpath}"})) is None
+    config.write_text("#!/bin/sh\necho python3\n")
+    assert asyncio.run(known_answers(env)) is None and _asked(log) == []
 
 
 @needs_cocotb

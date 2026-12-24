@@ -87,8 +87,8 @@ jobs:
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -p no:cacheprovider tests/test_bsc_compile.py \
             tests/test_formal_check.py tests/test_policy.py tests/test_hdl_guard.py tests/test_equivalence.py \
-            tests/test_simulation_jail.py tests/test_testbench.py \
-            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py or test_equivalence.py or test_simulation_jail.py or test_testbench.py"
+            tests/test_simulation_jail.py tests/test_testbench.py tests/test_cocotb_answers.py \
+            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py or test_equivalence.py or test_simulation_jail.py or test_testbench.py or test_cocotb_answers.py"
 
       # Push the very image that passed the smoke test; no second build that could differ from it.
       - name: Push image
