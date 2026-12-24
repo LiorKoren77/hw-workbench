@@ -327,6 +327,15 @@ def test_pass_needs_sby_own_done_line_and_matching_exit_code(tmp_path, fake_sby,
     assert any(d.severity == "error" for d in res.diagnostics)
 
 
+@pytest.mark.parametrize("time", ["12:00:00", " 1:12:39"])
+def test_the_result_is_read_at_any_hour(tmp_path, fake_sby, time):
+    """sby pads the hour with a space, so before 10:00 its lines have two after SBY."""
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby("DONE (PASS, rc=0)").replace(b"12:00:00", time.encode())]))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "passed", res
+
+
 def test_the_result_survives_long_output(tmp_path, fake_sby, monkeypatch):
     _counter(tmp_path)
     monkeypatch.setattr(formal_check, "MAX_LOG_LINES", 50)

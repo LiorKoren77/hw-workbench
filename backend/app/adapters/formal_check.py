@@ -89,7 +89,8 @@ ENGINES = {"smtbmc": "smtbmc z3", "abc_pdr": "abc pdr", "abc_bmc3": "abc bmc3"}
 _ENGINE_MODES = {"smtbmc": {"bmc", "prove", "cover"}, "abc_pdr": {"prove"}, "abc_bmc3": {"bmc"}}
 
 # sby's own lines start with this; what yosys or a solver prints carries a step name after it.
-_SBY = r"^SBY \d+:\d+:\d+ \[" + re.escape(WORK) + r"\] "
+# The hour is padded with a space ("SBY  9:05:00").
+_SBY = r"^SBY +\d+:\d+:\d+ \[" + re.escape(WORK) + r"\] "
 _DONE_RE = re.compile(_SBY + r"DONE \((PASS|FAIL|UNKNOWN|TIMEOUT|ERROR), rc=(\d+)\)$")
 _SUMMARY_RE = re.compile(_SBY + r"summary: (.*)$")
 _FAILED_RE = re.compile(r"\s*failed assertion (\S+) at (\S+?)(?: step (\d+))?$")
