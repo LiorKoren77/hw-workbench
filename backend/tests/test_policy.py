@@ -419,6 +419,8 @@ HDL_BYPASSES = {
     # Not judged by the check of the parsed design either: a parameter can have another value
     # there than in the build.
     "readmem_parameter": 'parameter F = "rom.hex"; initial $readmemh(F, mem);',
+    "readmem_macro_in_the_name": 'initial $readmemh("`P/x", mem);',
+    "readmem_dollar_in_the_name": 'initial $readmemh("$HOME/x", mem);',
     "readmem_absolute": 'initial $readmemh("/etc/passwd", mem);',
     "readmem_parent": 'initial $readmemh("rtl/../../secret", mem);',
     "readmem_macro": '`define P "/etc/passwd"\ninitial $readmemh(`P, mem);',
@@ -442,6 +444,7 @@ HDL_BYPASSES = {
     "dumpfile_argument_from_a_macro": "`define P (f)\ninitial $dumpfile `P;",
     "define_in_the_middle_of_a_line": "logic a; `define I import\n",
     "import_in_a_macro_call": '`define F(x) x\n`F(import) "D\\\nPI-C" function int f(string s);',
+    "import_and_string_in_a_macro_call": '`define F(x, y) x y\n`F(import, "DPI-C") function int f(string s);',
     "comment_end_split": '/* *\x1a/ initial $system("id"); /* */',
     "string_goes_on_after_crlf": 'initial $display("a\\\r\n/*"); import "DPI-C" function int f(string s); /* */',
     "pragma_line": '`pragma foo /*\nimport "DPI-C" function int f(string s); /* */',
@@ -486,6 +489,14 @@ HDL_LEGIT = {
           initial $display("line one \
         line two");
           localparam int X = `TWO_LINES(2);
+        endmodule
+    """,
+    # In a message, each of these is only a word.
+    "messages": r"""
+        module m;
+          initial $display("DPI scale reached the maximum");
+          initial $display("DPI", "DPI-C");
+          initial $display("write `include \"x\", or $readmemh(name) or $dumpfile(name)");
         endmodule
     """,
     "comment_mentions": """

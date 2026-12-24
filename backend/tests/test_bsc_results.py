@@ -1,6 +1,5 @@
-"""Known problems of bsc_compile and formal_check, found by a review of these tools (A4-4 to
-A4-12): each test states the correct behaviour and is skipped until its problem is fixed.
-needs_tools marks the ones that need the real tools, so the image."""
+"""What a bsc_compile run leaves behind, and what it says about ordinary designs. needs_tools marks
+the tests that need the real bsc, so the image."""
 
 import asyncio
 import os
@@ -15,10 +14,10 @@ from app.adapters import bsc_compile
 from app.adapters.bsc_compile import BscCompileAdapter
 from app.models import ToolRunResult
 from app.services import tool_jail
+from app.services.bsc_sources import strings_bsc_cannot_write
 
 needs_tools = pytest.mark.skipif(
-    not all(shutil.which(t) for t in ("bsc", "sby", "z3", "verilator")) and not os.environ.get("HWWB_REQUIRE_BSC"),
-    reason="bsc, sby, z3 or verilator not installed",
+    not shutil.which("bsc") and not os.environ.get("HWWB_REQUIRE_BSC"), reason="bsc not installed",
 )
 
 
@@ -86,7 +85,7 @@ async def _cancelled(ws: Path, delay: float) -> None:
         await task
 
 
-def test_a4_4_cancelled_run_leaves_no_run_directory(tmp_path, quick_bsc, monkeypatch):
+def test_cancelled_run_leaves_no_run_directory(tmp_path, quick_bsc, monkeypatch):
     real = tool_jail.new_run_dir
 
     def slow(*args):
@@ -107,8 +106,7 @@ def test_a4_4_cancelled_run_leaves_no_run_directory(tmp_path, quick_bsc, monkeyp
     assert left == [], f"left behind for good: {left}"
 
 
-@pytest.mark.skip(reason="A4-5: not fixed yet")
-def test_a4_5_nothing_is_published_after_a_run_was_cancelled(tmp_path, quick_bsc, monkeypatch):
+def test_nothing_is_published_after_a_run_was_cancelled(tmp_path, quick_bsc, monkeypatch):
     real = os.replace
 
     def slow(*args, **kw):
@@ -128,41 +126,71 @@ def test_a4_5_nothing_is_published_after_a_run_was_cancelled(tmp_path, quick_bsc
 
     at_the_end, later = asyncio.run(go())
     assert later == at_the_end, f"the run had ended with {at_the_end}; later rtl_gen/ held {later}"
+    assert at_the_end in ([], ["mkA.v", "mkB.v"])
+    # With what was published, its record.
+    assert (tmp_path / "rtl_gen/.sources.json").exists() == bool(at_the_end)
 
 
-@pytest.mark.skip(reason="A4-6: not fixed yet")
-def test_a4_6_failed_publish_changes_nothing(tmp_path, quick_bsc):
+def test_a_cancel_before_the_first_rename_publishes_nothing(tmp_path, quick_bsc, monkeypatch):
+    real = bsc_compile.check_hdl_source
+
+    def slow(*args):
+        time.sleep(0.2)
+        real(*args)
+
+    monkeypatch.setattr(bsc_compile, "check_hdl_source", slow)
+    asyncio.run(_cancelled(tmp_path, 0.2))
+    assert list((tmp_path / "rtl_gen").iterdir()) == [] and list((tmp_path / "build/bsc").iterdir()) == []
+
+
+def test_failed_publish_changes_nothing(tmp_path, quick_bsc):
     _write(tmp_path, "rtl_gen/mkA.v", "module mkA; endmodule // old\n")
     (tmp_path / "rtl_gen/mkB.v").mkdir()  # a directory where the second file goes
     res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/P.bs"})
     assert res.status == "failed"
     assert "old" in (tmp_path / "rtl_gen/mkA.v").read_text(), "the compile failed, but mkA.v was replaced"
+    assert "rtl_gen/mkB.v is a directory" in res.diagnostics[0].message
+    assert sorted(p.name for p in (tmp_path / "rtl_gen").iterdir()) == ["mkA.v", "mkB.v"]
 
 
 # ---------------- ordinary designs and their messages ----------------
 
-@pytest.mark.skip(reason="A4-8: not fixed yet")
-@needs_tools
-def test_a4_8_package_named_like_a_library_package(tmp_path):
-    """Compile it, or say which file of the design has to be renamed."""
-    _write(tmp_path, "bh/Vector.bs", "package Vector where\n\nflip :: Bit 4 -> Bit 4\nflip x = invert x\n")
-    _write(tmp_path, "bh/Top.bs", """
-        package Top where
-        import Vector
-        import BuildVector
+TOP = """
+    package Top where
+    import {name}
+    import BuildVector
 
-        {-# verilog mkTop #-}
-        mkTop :: Module (Reg (Bit 4))
-        mkTop = mkReg (flip 0)
-    """)
+    {{-# verilog mkTop #-}}
+    mkTop :: Module (Reg (Bit 4))
+    mkTop = mkReg ({value})
+"""
+
+
+@needs_tools
+@pytest.mark.parametrize("name", ["Vector", "Prelude"])
+def test_package_that_takes_the_place_of_a_library_package(tmp_path, name):
+    _write(tmp_path, f"bh/{name}.bs", f"package {name} where\n\nflip :: Bit 4 -> Bit 4\nflip x = invert x\n")
+    _write(tmp_path, "bh/Top.bs", TOP.format(name=name, value="flip 0"))
     res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/Top.bs"})
-    said = [f"{d.file}: {d.message}" for d in res.diagnostics if d.severity == "error"]
-    assert res.status == "passed" or any("bh/Vector.bs" in s for s in said), said
+    assert res.status == "failed" and res.diagnostics[0].severity == "error"
+    assert res.diagnostics[0].file == f"bh/{name}.bs" and "rename it" in res.diagnostics[0].message
 
 
-@pytest.mark.skip(reason="A4-9: not fixed yet")
 @needs_tools
-def test_a4_9_a_message_that_starts_with_dpi_compiles(tmp_path):
+def test_package_named_like_a_library_package_that_no_other_needs(tmp_path):
+    counter = _write(tmp_path, "bh/Counter.bs", "package Counter where\n\nstart :: Bit 4\nstart = 3\n")
+    _write(tmp_path, "bh/Top.bs", TOP.format(name="Counter", value="start"))
+    res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/Top.bs"})
+    assert res.status == "passed", res.summary
+    # It fails for another reason: a hint, after the error.
+    counter.write_text("package Counter where\n\nbegin :: Bit 4\nbegin = 3\n")
+    res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/Top.bs"})
+    assert "Unbound variable `start'" in res.diagnostics[0].message
+    assert [d.file for d in res.diagnostics if "library package Counter" in d.message] == ["bh/Counter.bs"]
+
+
+@needs_tools
+def test_a_message_that_starts_with_dpi_compiles(tmp_path):
     _write(tmp_path, "bh/S.bs", """
         package S where
 
@@ -178,9 +206,19 @@ def test_a4_9_a_message_that_starts_with_dpi_compiles(tmp_path):
     assert res.status == "passed", res.summary + " " + res.diagnostics[0].message
 
 
-@pytest.mark.skip(reason="A4-10: not fixed yet")
+def test_strings_that_bsc_cannot_write():
+    source = """package T where
+        -- a → b, "→"
+        {- "→" {- → -} "→" -}
+        a = "µ and °C"
+        b = "temperature → %d" ++ '"' ++ "≤"
+        c = "say \\"→\\""
+    """
+    assert strings_bsc_cannot_write(source) == [(5, "→"), (5, "≤"), (6, "→")]
+
+
 @needs_tools
-def test_a4_10_non_ascii_message_is_compiled_or_explained(tmp_path):
+def test_non_ascii_message_is_explained(tmp_path):
     _write(tmp_path, "bh/T.bs", """
         package T where
 
@@ -193,13 +231,12 @@ def test_a4_10_non_ascii_message_is_compiled_or_explained(tmp_path):
             return r
     """)
     res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/T.bs"})
-    where = [(d.file, d.line) for d in res.diagnostics if d.severity == "error"]
-    assert res.status == "passed" or ("bh/T.bs", 8) in where, f"{where}: {res.diagnostics[0].message[:120]}"
+    assert (res.status, res.diagnostics[0].file, res.diagnostics[0].line) == ("failed", "bh/T.bs", 8)
+    assert "U+2192" in res.diagnostics[0].message
 
 
-@pytest.mark.skip(reason="A4-11: not fixed yet")
 @needs_tools
-def test_a4_11_messages_name_the_workspace_file(tmp_path):
+def test_messages_name_the_workspace_file(tmp_path):
     _write(tmp_path, "bh/S.bs", """
         package S where
 
@@ -212,6 +249,6 @@ def test_a4_11_messages_name_the_workspace_file(tmp_path):
             interface
                 go x = $display "go %d" x
     """)
-    res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/S.bs"})
-    stale = [d.message for d in res.diagnostics if "build/bsc/" in d.message]
-    assert not stale, stale[0][-90:]
+    res, log = _run(BscCompileAdapter, tmp_path, {"file": "bh/S.bs"})
+    assert 'at "bh/S.bs", line' in res.diagnostics[0].message
+    assert "/src/" not in log and "compiling bh/S.bs" in log

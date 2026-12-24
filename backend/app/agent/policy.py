@@ -284,14 +284,17 @@ _FILE_TASKS = (
 )
 SAFE_PATH = r"\"(?![/~$])(?![^\"]*\.\.)[^\"`$%\\]*\""
 # (pattern, reason, needs string literals): rules marked False run on the code with the
-# contents of string literals blanked, so `$display("costs $5 // not a comment")` is fine.
+# contents of string literals blanked, so `$display("costs $5 // not a comment")` is fine. The
+# others see the literals, but with each ` and $ in them as a % (no safe path has one of them), so
+# the words these rules look for are not found in a message.
 _HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"\$system\b"), "$system runs shell commands", False),
     (re.compile(r"\$c(?:pure)?\d*\b"), "$c/$cN inline C++ runs native code", False),
     (re.compile(r"`systemc_\w*"), "`systemc_* blocks inject C++ into the model", False),
     (re.compile(r"`pragma\b"), "`pragma lines (Verilator skips their text, also a /* or a quote)", False),
-    (re.compile(r"\b(?:import|export)\s*[\"`)]"), "DPI imports/exports run native code", False),
-    (re.compile(r"\"DPI"), "\"DPI...\" strings (DPI imports run native code)", True),
+    (re.compile(r"\b(?:import|export)\s*[\"`),]"), "DPI imports/exports run native code", False),
+    # Not as an argument: a message may be about a DPI.
+    (re.compile(r"[^\s(,]\s*\"DPI(?:-C)?\""), "\"DPI-C\" (DPI imports run native code)", True),
     (re.compile(r"``|`\\`\"|`\""), "macro token pasting/stringification (`` and `\")", False),
     (re.compile(r"\$\s*`|`define\b[^\n]*\$(?![A-Za-z_])"),
      "a '$' that a macro could complete (write system task names out in full)", False),
@@ -327,9 +330,9 @@ _LEFT_OUT_PROBLEM = (
 def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
     """Remove comments in one left-to-right pass, the way the Verilog lexer does.
 
-    Returns (code with string literals kept, code with string literals reduced to "",
-    problems). Line breaks are kept so ^-anchored rules still see line starts; a
-    backslash-newline outside comments and strings (a `define continuation) becomes a space.
+    Returns (code with string literals kept, but with ` and $ in them as %; code with string
+    literals reduced to ""; problems). Line breaks are kept so ^-anchored rules still see line
+    starts; a backslash-newline outside comments and strings (a `define continuation) becomes a space.
     """
     keep: list[str] = []
     blank: list[str] = []
@@ -346,7 +349,7 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
             j = min(j, n)
             end = j + 1 if j < n and source[j] == '"' else j
             literal = source[i:end]
-            keep.append(literal)
+            keep.append(literal.replace("`", "%").replace("$", "%"))
             blank.append('""' + "\n" * literal.count("\n"))
             i = end
         elif source.startswith("//", i):

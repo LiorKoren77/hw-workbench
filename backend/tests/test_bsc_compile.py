@@ -298,24 +298,25 @@ def test_files_written_by_a_compromised_bsc_never_reach_rtl_gen(tmp_path, fake_b
 def test_parse_bsc_output():
     lines = [
         "checking package dependencies",
-        "compiling build/bsc/r1-x/src/Bad.bs",
-        'Warning: "build/bsc/r1-x/src/Bad.bs", line 9, column 1: (G0010)',
+        "compiling bh/Bad.bs",
+        'Warning: "bh/Bad.bs", line 9, column 1: (G0010)',
         "  Rule `r' was treated as more urgent than `s'.",
         "",
         "  Conflicts: ...",
-        'Error: "build/bsc/r1-x/src/Bad.bs", line 7, column 5: (T0004)',
+        'Error: "bh/Bad.bs", line 7, column 5: (T0004)',
         "  Unbound variable `upto'",
+        'Error: "bh/Bad.bs", line 34: (P0005)',  # at the end of the file, bsc gives no column
+        "  Unexpected end of file; expected \"=\"",
         "Error: Command line: (S0031)",
         "  Unknown module `mkX'",
     ]
-    d = parse_bsc_output(lines, "build/bsc/r1-x/src", "bh")
-    # Errors first; staged paths shown as the workspace file.
-    assert [(x.severity, x.file, x.line) for x in d] == [
-        ("error", "bh/Bad.bs", 7), ("error", None, None), ("warning", "bh/Bad.bs", 9),
+    d = parse_bsc_output(lines)
+    assert [(x.severity, x.file, x.line) for x in d] == [  # errors first
+        ("error", "bh/Bad.bs", 7), ("error", "bh/Bad.bs", 34), ("error", None, None), ("warning", "bh/Bad.bs", 9),
     ]
     assert d[0].message == "(T0004) Unbound variable `upto'"
-    assert "Unknown module" in d[1].message
-    assert "Conflicts" in d[2].message  # kept across the blank line
+    assert "Unknown module" in d[2].message
+    assert "Conflicts" in d[3].message  # kept across the blank line
 
 
 def test_errors_survive_many_warnings():
@@ -1052,14 +1053,18 @@ def test_publish_caps_file_count_and_total_size(tmp_path, monkeypatch):
     assert not (tmp_path / "rtl_gen").exists()
 
 
-def test_publish_failure_leaves_no_temp_file(tmp_path):
+def test_publish_failure_leaves_no_temp_file(tmp_path, monkeypatch):
     vdir = tmp_path / "v"
     vdir.mkdir()
     (vdir / "mkOk.v").write_text("module mkOk; endmodule\n")
-    (tmp_path / "rtl_gen/mkOk.v").mkdir(parents=True)  # a directory where the file goes
+
+    def full(*args, **kw):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(bsc_compile.os, "replace", full)
     with pytest.raises(OSError):
         BscCompileAdapter()._publish(tmp_path, vdir)
-    assert sorted(p.name for p in (tmp_path / "rtl_gen").iterdir()) == ["mkOk.v"]
+    assert list((tmp_path / "rtl_gen").iterdir()) == []
 
 
 def test_a_removed_output_dir_fails_the_run_cleanly(tmp_path, fake_bsc):

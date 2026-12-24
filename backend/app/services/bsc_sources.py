@@ -13,7 +13,7 @@ import hashlib
 import logging
 import os
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -44,10 +44,10 @@ class Compile(BaseModel):
 
 _RECORD = TypeAdapter(list[Compile])
 
-# Of a .bs file: its names, and what may hold a name without using it.
+# Of a .bs file: its names and strings, and what may hold one without using it.
 _BH_LEX = re.compile(r"""
-      (?P<skip> "(?:[^"\\\n]|\\.)*"                 # a string
-              | '(?:\\.[^\n']*|[^'\\\n])'           # a character
+      (?P<string> "(?:[^"\\\n]|\\.)*" )
+    | (?P<skip> '(?:\\.[^\n']*|[^'\\\n])'           # a character
               | (?<![-!#$%&*+./<=>?@\\^|~:])        # a comment to the end of the line, unless
                 --+(?![-!#$%&*+./<=>?@\\^|~:])[^\n]* )  # the dashes belong to an operator
     | (?P<comment> \{-(?!\#) )
@@ -111,13 +111,14 @@ def record(root: Path, file: str, staged: Path, packages: set[str], modules: lis
     return removed, [name for name in left if name not in removed]
 
 
-def _names(source: str) -> set[str]:
-    """The names a .bs file uses, without its comments and strings (pragmas count)."""
-    names, pos = set(), 0
+def _tokens(source: str, kind: str) -> Iterator[re.Match[str]]:
+    """The names ("name", also those in pragmas) or strings ("string") of a .bs file, without
+    its comments."""
+    pos = 0
     while m := _BH_LEX.search(source, pos):
         pos = m.end()
-        if m.lastgroup == "name":
-            names.add(m.group())
+        if m.lastgroup == kind:
+            yield m
         elif m.lastgroup == "comment":
             depth = 1
             while depth and (c := _BH_NESTED.search(source, pos)):
@@ -125,7 +126,17 @@ def _names(source: str) -> set[str]:
                 pos = c.end()
             if depth:
                 break
-    return names
+
+
+def _names(source: str) -> set[str]:
+    return {m.group() for m in _tokens(source, "name")}
+
+
+def strings_bsc_cannot_write(source: str) -> list[tuple[int, str]]:
+    """(line, character) for each string of a .bs file with a character above U+00FF. bsc ends
+    with an internal error when such a string gets into the Verilog, and does not say where."""
+    return [(source.count("\n", 0, m.start()) + 1, wide)
+            for m in _tokens(source, "string") if (wide := next((c for c in m.group() if ord(c) > 0xFF), ""))]
 
 
 @dataclass

@@ -7,8 +7,9 @@ a simulation, and more:
   exact bytes are copied into a new run directory, ``build/bsc/<run id>-XXXX/src``. bsc
   compiles that copy: a file changed after the check, a ``.bsv``/``.bo`` beside it, or the
   rest of the workspace never reach it.
-- Its package path is its own library first, then the copy: a ``Prelude.bs`` cannot
-  replace the library's. Every path on its command line is one this module builds.
+- Every path on its command line is one this module builds. A package of the design with the
+  name of one of bsc's library takes its place for this run (bsc looks in ``-bdir`` before
+  ``-p``); if library packages were compiled against that one, bsc refuses it.
 - It runs without network, in its own PID namespace (``sandbox.without_network``), and
   under Landlock (``landlock_exec``): it may read the toolchain and the copy, and create
   only directories and regular files in ``<run>/out``. It cannot make links, FIFOs or
@@ -23,12 +24,16 @@ a simulation, and more:
 import asyncio
 import contextlib
 import hashlib
+import itertools
 import logging
 import os
 import re
 import secrets
+import stat
+import threading
 import time
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from pydantic import Field
@@ -53,6 +58,7 @@ from app.services.tool_jail import (
     jailed,
     read_regular,
     run_directory,
+    to_thread_to_the_end,
 )
 from app.services.tool_jail import no_symlink_between as _no_symlink_between
 
@@ -75,8 +81,11 @@ MAX_LINE_CHARS = 2000
 
 _PACKAGE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.bs")
 _MODULE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.v")
-_LOC_RE = re.compile(r'^(Error|Warning): "([^"]+)", line (\d+), column (\d+): \((\w+)\)\s*$')
+# At the end of a file there is no column.
+_LOC_RE = re.compile(r'^(Error|Warning): "([^"]+)", line (\d+)(?:, column \d+)?: \((\w+)\)\s*$')
 _BARE_RE = re.compile(r"^(Error|Warning): (.*)$")
+# A package that _about_library_names looks for, in bsc's messages.
+_SHADOWED_RE = re.compile(r"/out/bo/(\w+)\.bo\b|`(\w+)(?:\.bo)?'")
 
 # One heavy tool run at a time (bsc, sby, a simulation): each bsc may use HEAP_CAP of the
 # container's memory.
@@ -99,9 +108,8 @@ class BscCompileParams(ToolParams):
 
 # ---------------- bsc's output ----------------
 
-def parse_bsc_output(lines: list[str], src_prefix: str = "", shown_dir: str = "") -> list[Diagnostic]:
+def parse_bsc_output(lines: list[str]) -> list[Diagnostic]:
     """bsc's errors and warnings: a header line, then the message indented on later lines.
-    A path under src_prefix (the staged copy) is shown as the workspace path under shown_dir.
     Errors are kept ahead of warnings when the list is capped."""
     diags: list[Diagnostic] = []
     current: dict | None = None
@@ -114,8 +122,8 @@ def parse_bsc_output(lines: list[str], src_prefix: str = "", shown_dir: str = ""
             diags.append(_diag(current))
             current = None
         if m := _LOC_RE.match(line):
-            level, file, ln, _col, code = m.groups()
-            current = {"level": level, "file": _shown(file, src_prefix, shown_dir), "line": int(ln),
+            level, file, ln, code = m.groups()
+            current = {"level": level, "file": file, "line": int(ln),
                        "message": [f"({code})"]}
         elif m := _BARE_RE.match(line):
             current = {"level": m.group(1), "file": None, "line": None, "message": [m.group(2)]}
@@ -125,13 +133,6 @@ def parse_bsc_output(lines: list[str], src_prefix: str = "", shown_dir: str = ""
     return (errors + [d for d in diags if d.severity != "error"])[:MAX_DIAGNOSTICS]
 
 
-def _shown(file: str, src_prefix: str, shown_dir: str) -> str:
-    if src_prefix and file.startswith(src_prefix + "/"):
-        name = file[len(src_prefix) + 1:]
-        return f"{shown_dir}/{name}" if shown_dir and shown_dir != "." else name
-    return file
-
-
 def _diag(d: dict) -> Diagnostic:
     return Diagnostic(
         severity="error" if d["level"] == "Error" else "warning",
@@ -139,6 +140,53 @@ def _diag(d: dict) -> Diagnostic:
         line=d["line"],
         message=" ".join(d["message"]),
     )
+
+
+def _about_library_names(diagnostics: list[Diagnostic], src: Path, home: Path, shown_dir: str) -> list[Diagnostic]:
+    """Of a compile that failed: the .bs files that bsc took in place of a package of its library.
+    Its own messages name only the library's files, or a name that is missing."""
+    library = {p.stem for p in (home / "lib" / "Libraries").glob("*.bo")}
+    ours = library & {p.stem for p in src.glob("*.bs")}
+    found: dict[str, str] = {}
+    for d in diagnostics:
+        code = d.message[:7]
+        if code in ("(S0089)", "(S0027)") or "(S0082)" in d.message:
+            for m in _SHADOWED_RE.finditer(d.message):
+                if (name := m[1] or m[2]) in ours and found.get(name) != "error":
+                    found[name] = "warning" if code == "(S0089)" else "error"
+    return [Diagnostic(severity=severity, file=_join(shown_dir, f"{name}.bs"), message=(
+        f"{_join(shown_dir, name)}.bs has the name of bsc's library package {name} and took its place"
+        + (", but other library packages need that one: rename it." if severity == "error"
+           else ": rename it if the design means to import the library's.")))
+        for name, severity in found.items()]
+
+
+def _about_characters(src: Path, shown_dir: str) -> list[Diagnostic]:
+    """Of a compile that ended with bsc's internal error: the strings that can be the reason."""
+    found = ((p.name, line, char) for p in sorted(src.glob("*.bs"))
+             for line, char in bsc_sources.strings_bsc_cannot_write(p.read_text(encoding="utf-8")))
+    return [Diagnostic(severity="error", file=_join(shown_dir, name), line=line, message=(
+        f"bsc cannot write the character {char!r} (U+{ord(char):04X}) of this text to Verilog: use plain "
+        "ASCII, for example -> for an arrow."))
+        for name, line, char in itertools.islice(found, 20)]
+
+
+def _explained(diagnostics: list[Diagnostic], lines: list[str], src: Path, home: Path, shown_dir: str,
+               ) -> list[Diagnostic]:
+    """The diagnostics of a compile that failed, with what bsc does not say itself. src has the .bs files."""
+    about = _about_library_names(diagnostics, src, home, shown_dir)
+    if any("Internal Bluespec Compiler Error" in ln for ln in lines):
+        about += _about_characters(src, shown_dir)
+    return sorted(about + diagnostics, key=lambda d: d.severity != "error")
+
+
+@dataclass
+class _Published:
+    files: list[str] = field(default_factory=list)
+    refused: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)  # by bsc_sources.record, as is outdated
+    outdated: list[str] = field(default_factory=list)
+    not_recorded: str = ""
 
 
 # ---------------- command ----------------
@@ -176,7 +224,7 @@ class BscCompileAdapter(ToolAdapter):
         # reading and the write check run off the event loop.
         async with _compile_slots:
             try:
-                top_file, sources, problems = await asyncio.to_thread(self._load, root, cfg.file)
+                top_file, sources, problems = await to_thread_to_the_end(self._load, root, cfg.file)
             except (SandboxError, ValueError, OSError) as exc:
                 yield f"[bsc] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
@@ -197,7 +245,7 @@ class BscCompileAdapter(ToolAdapter):
 
             try:
                 async with run_directory(root, BUILD_DIR, run_id, ("src", "out/bo", "out/v", "out/tmp")) as run_dir:
-                    await asyncio.to_thread(self._stage, run_dir, sources)
+                    await to_thread_to_the_end(self._stage, run_dir, sources)
                     del sources
                     # aclosing: if this generator is closed early, _compile's finally (which
                     # kills bsc) runs before the run directory is removed and the slot is freed.
@@ -279,13 +327,18 @@ class BscCompileAdapter(ToolAdapter):
             yield self._failed(run_id, msg)
             return
 
+        staged = f"{rel_run}/src/"
+
+        def shown(line: str) -> str:  # with the workspace's name of a file in place of the copy's
+            return line.replace(staged, _join(shown_dir, ""))
+
         out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS)
         deadline = time.monotonic() + COMPILE_TIMEOUT_S
         try:
             assert proc.stdout is not None
             async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
                 async for line in stream:
-                    yield line
+                    yield shown(line)
             if not out.timed_out:
                 try:
                     await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
@@ -295,7 +348,7 @@ class BscCompileAdapter(ToolAdapter):
             # Also after a normal exit: without a PID namespace a child left behind could
             # still be writing in <run>/out while it is published.
             await asyncio.shield(kill_process_group(proc))
-        lines, dropped, timed_out = out.lines, out.dropped, out.timed_out
+        lines, dropped, timed_out = [shown(ln) for ln in out.lines], out.dropped, out.timed_out
         if dropped:
             yield f"[bsc] ({dropped} more output line(s) not shown)"
         if timed_out:
@@ -305,7 +358,7 @@ class BscCompileAdapter(ToolAdapter):
             return
         rc = proc.returncode
 
-        diagnostics = parse_bsc_output(lines, f"{rel_run}/src", shown_dir)
+        diagnostics = parse_bsc_output(lines)
         if rc == landlock_exec.LANDLOCK_UNAVAILABLE:
             diagnostics.insert(0, Diagnostic(severity="error", message=(
                 "bsc was not run: this kernel has no Landlock, which keeps bsc from reading or "
@@ -320,34 +373,31 @@ class BscCompileAdapter(ToolAdapter):
         elif rc != 0 and not any(d.severity == "error" for d in diagnostics):
             tail = " | ".join(ln for ln in lines[-8:] if ln.strip()) or "no output"
             diagnostics.insert(0, Diagnostic(severity="error", message=f"bsc failed (exit code {rc}): {tail}"))
+        if rc != 0:
+            diagnostics = await to_thread_to_the_end(
+                _explained, diagnostics, lines, run_dir / "src", home, shown_dir)
 
         errors = [d for d in diagnostics if d.severity == "error"]
-        generated: list[str] = []
+        done = _Published()
         if rc == 0 and not errors:
-            try:
-                generated, refused = await asyncio.to_thread(self._publish, root, run_dir / "out" / "v")
-            except OSError as exc:
-                generated, refused = [], [f"Could not publish bsc's Verilog: {exc}"]
-            for why in refused:
+            stop = threading.Event()
+            done = await to_thread_to_the_end(
+                self._publish_and_record, root, run_dir, rel_file, stop, on_cancel=stop.set)
+            for why in done.refused:
                 yield f"[bsc] REFUSED: {why}"
                 diagnostics.insert(0, Diagnostic(severity="error", message=why))
             errors = [d for d in diagnostics if d.severity == "error"]
+        generated = done.files
         about_others = ""
-        if rc == 0 and not errors:
-            try:
-                removed, outdated = await asyncio.to_thread(
-                    bsc_sources.record, root, rel_file, run_dir / "src", self._packages(run_dir),
-                    [Path(g).stem for g in generated])
-            except (OSError, ValueError) as exc:
-                yield f"[bsc] WARNING: could not write down what the Verilog was compiled from: {exc}"
-            else:
-                if removed:
-                    about_others += f" Removed {', '.join(removed)}: no longer in the source."
-                if outdated:
-                    about_others += (f" Still out of date: {', '.join(outdated)}, not generated this time "
-                                     "(pass top, or compile the file that defines it now).")
-                if about_others:
-                    yield f"[bsc]{about_others}"
+        if done.not_recorded:
+            yield f"[bsc] WARNING: could not write down what the Verilog was compiled from: {done.not_recorded}"
+        if done.removed:
+            about_others += f" Removed {', '.join(done.removed)}: no longer in the source."
+        if done.outdated:
+            about_others += (f" Still out of date: {', '.join(done.outdated)}, not generated this time "
+                             "(pass top, or compile the file that defines it now).")
+        if about_others:
+            yield f"[bsc]{about_others}"
         passed = rc == 0 and not errors and bool(generated)
         if passed:
             summary = f"Compiled {rel_file}: {', '.join(generated)}."
@@ -373,12 +423,27 @@ class BscCompileAdapter(ToolAdapter):
         staged = {p.stem for p in (run_dir / "src").glob("*.bs")}
         return staged & {p.stem for p in (run_dir / "out" / "bo").glob("*.bo")}
 
-    def _publish(self, root: Path, vdir: Path) -> tuple[list[str], list[str]]:
+    def _publish_and_record(self, root: Path, run_dir: Path, rel_file: str, stop: threading.Event) -> _Published:
+        try:
+            files, refused = self._publish(root, run_dir / "out" / "v", stop)
+        except OSError as exc:
+            return _Published(refused=[f"Could not publish bsc's Verilog: {exc}"])
+        done = _Published(files, refused)
+        if not refused:
+            try:
+                done.removed, done.outdated = bsc_sources.record(
+                    root, rel_file, run_dir / "src", self._packages(run_dir), [Path(f).stem for f in files])
+            except (OSError, ValueError) as exc:
+                done.not_recorded = str(exc)
+        return done
+
+    def _publish(self, root: Path, vdir: Path, stop: threading.Event | None = None) -> tuple[list[str], list[str]]:
         """Check every file bsc wrote to vdir; if all pass, put them in rtl_gen/, each by an
         atomic rename, never through a link. Returns (published, problems); with any
-        problem nothing is published. One file is in memory at a time: a first pass checks
-        each and keeps its hash, a second copies it only if the hash still matches (bsc and
-        everything it started are gone by now, so the files should not change)."""
+        problem, or if stop is set before the first rename, nothing is published. One file is
+        in memory at a time: a first pass checks each and keeps its hash, a second copies it
+        only if the hash still matches (bsc and everything it started are gone by now, so the
+        files should not change)."""
         names = sorted(os.listdir(vdir))
         if len(names) > MAX_VERILOG_FILES:
             return [], [f"bsc wrote {len(names)} files, more than {MAX_VERILOG_FILES}"]
@@ -422,6 +487,12 @@ class BscCompileAdapter(ToolAdapter):
                 temps[name] = tmp
                 with os.fdopen(fd, "wb") as f:
                     f.write(data)
+            for name in temps:  # before the first rename: it would fail in the middle
+                with contextlib.suppress(FileNotFoundError):
+                    if stat.S_ISDIR(os.stat(name, dir_fd=dfd, follow_symlinks=False).st_mode):
+                        return [], [f"{OUT_DIR}/{name} is a directory: remove it, or give it another name"]
+            if stop is not None and stop.is_set():
+                raise InterruptedError("cancelled")
             for name, tmp in list(temps.items()):
                 os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
                 del temps[name]
