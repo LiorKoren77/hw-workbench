@@ -30,7 +30,7 @@ One module (the top for `formal_check`) that instantiates both designs:
 - **EN→RDY assumptions.** For each bsc Action/ActionValue method: `always @(*) assume (!EN_<m> || RDY_<m>);` Drive the other design's matching enable from the same signal.
 - **Output asserts.** In `always @(*)` under `if (!init)`: every `RDY_` equals the other design's matching ready/valid, and every method result equals the other design's matching output while its `RDY_` is high (a result is undefined while not ready). Every `RDY_` must be asserted: one that is only used in an assume could stay low and silently block every call. If the other design has no ready output for a method, assert that `RDY_<m>` is always 1 (or tell the user the interfaces differ).
 - **Covers (vacuity).** In `always @(*)` under `if (!init)`, a `cover` for each kind of transaction actually happening: a call is busy (`!RDY_start`), and a call finishes with a non-trivial result (track "was busy" in a register). A mistake in the reset or an assume that rules out every call makes every assert hold trivially: the covers catch that.
-- Plain immediate `assert`/`assume`; no hierarchical references into the designs.
+- Plain immediate `assert`/`assume`; no hierarchical references into the designs. Declare every wire, as wide as the port it is on, and use one clock: `formal_check` refuses the rest.
 
 Then `verilator_lint` with `files` set to the two designs and the miter, and fix what it reports in the miter.
 
@@ -50,7 +50,7 @@ Then `verilator_lint` with `files` set to the two designs and the miter, and fix
 
 `formal_check` with `mode: "prove"`, `engine: "abc_pdr"`.
 
-- PASS: the designs are equivalent on every cycle after reset, under the listed assumptions and with results compared while ready, provided step 4's covers were reached.
+- PASS: the designs are equivalent on every cycle after reset, under the listed assumptions and with results compared while ready, provided step 4's covers were reached. It gives the number of assertions and assumptions: they must be those of the miter, plus any inside the designs.
 - FAIL: a real difference, at some depth BMC did not reach: go to step 6.
 - Timeout or UNKNOWN: say the proof did not close. Do not report equivalence. Options to offer the user: a smaller data width in both designs (if they are parameterized), or matching the designs' state more closely. `smtbmc`'s k-induction (`prove` without `abc_pdr`) usually ends UNKNOWN on a miter, because it does not know the two designs' registers hold the same values.
 

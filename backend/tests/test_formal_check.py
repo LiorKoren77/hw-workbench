@@ -3,6 +3,7 @@ installed, as in CI inside the image) real checks under the jail."""
 
 import asyncio
 import ctypes
+import json
 import os
 import shutil
 import textwrap
@@ -92,15 +93,21 @@ def test_parameters_are_validated(bad):
 
 def test_the_job_holds_only_checked_names(tmp_path):
     cfg = FormalCheckParams(files=["rtl/a.sv", "inc/d.vh"], top="a", mode="prove", engine="abc_pdr", depth=7)
-    job = sby_job(cfg, ["rtl/a.sv", "inc/d.vh"], Path("/opt/bsc/lib/Verilog"))
-    assert job.splitlines() == [
+    files, libdir = ["rtl/a.sv", "inc/d.vh"], Path("/opt/bsc/lib/Verilog")
+    read = ["[script]", "read -formal rtl/a.sv", "hierarchy -libdir /opt/bsc/lib/Verilog -top a"]
+    listed = ["", "[files]", "rtl/a.sv src/rtl/a.sv", "inc/d.vh src/inc/d.vh"]
+    assert sby_job(cfg, files, libdir).splitlines() == [
         "[options]", "mode prove", "depth 7", f"timeout {formal_check.SBY_TIMEOUT_S}", "aigsmt z3", "",
         "[engines]", "abc pdr", "",
-        "[script]", "read -formal rtl/a.sv", "hierarchy -libdir /opt/bsc/lib/Verilog -top a", "prep -top a", "",
-        "[files]", "rtl/a.sv src/rtl/a.sv", "inc/d.vh src/inc/d.vh",
+        *read, *formal_check._WRITE_NAMES, "prep -top a", *formal_check._WRITE_PROPS, *listed,
+    ]
+    # The job that only checks the assumptions.
+    assert sby_job(cfg, files, libdir, assume_timeout=9).splitlines() == [
+        "[options]", "mode bmc", "depth 7", "timeout 9", "", "[engines]", "smtbmc z3", "",
+        *read, "prep -top a", "chformal -assert -remove", *listed,
     ]
     smt = sby_job(FormalCheckParams(files=["a.sv"], top="a", mode="cover"), ["a.sv"], None)
-    assert "aigsmt" not in smt and "smtbmc z3" in smt and "hierarchy" not in smt
+    assert "aigsmt" not in smt and "smtbmc z3" in smt and "libdir" not in smt
 
 
 @pytest.mark.parametrize("path", [
@@ -188,6 +195,30 @@ def _sby(*lines: str) -> bytes:
     return "".join(f"SBY 12:00:00 [out/work] {ln}\n" for ln in lines).encode()
 
 
+READ = "base: finished (returncode=0)"  # Yosys has read the design, and written these two files:
+
+
+def prop(flavor: str, clk=2, en="1", src="rtl/counter.sv:8.16-8.34") -> dict:
+    return {"type": "$check", "attributes": {"src": src}, "connections": {"EN": [en], "TRG": [clk]},
+            "parameters": {"FLAVOR": flavor, "TRG_ENABLE": "0" * 31 + "1", "TRG_POLARITY": "1"}}
+
+
+def module(cells: dict, nets: dict | None = None, src: str = "rtl/counter.sv:1.1-20.10", **net_src: str) -> dict:
+    nets = {"clk": [2], **(nets or {})}
+    return {"attributes": {"src": src}, "ports": {"clk": {}}, "cells": cells, "netnames": {
+        n: {"bits": bits, "hide_name": 0, "attributes": {"src": net_src.get("net_src", src)}}
+        for n, bits in nets.items()}}
+
+
+def read_files(props: dict, names: dict | None = None) -> dict[str, str]:
+    """What the job's own Yosys commands write: props, the flattened top; names, the modules."""
+    return {f"out/work/{formal_check.NAMES}": json.dumps({"modules": names or {"counter": props}}),
+            f"out/work/{formal_check.PROPS}": json.dumps({"modules": {"counter": props}})}
+
+
+ONE_EACH = module({"a": prop("assert"), "c": prop("cover")})
+
+
 @pytest.fixture
 def fake_sby(monkeypatch, tmp_path):
     seen: dict = {}
@@ -197,15 +228,20 @@ def fake_sby(monkeypatch, tmp_path):
     monkeypatch.setattr(formal_check.shutil, "which", lambda name: {
         "sby": str(tools / "sby"), "prlimit": "/usr/bin/prlimit", "bsc": None}.get(name, real_which(name)))
 
-    def install(proc, writes: dict[str, str | bytes | Path] | None = None):
+    def install(proc, writes: dict[str, str | bytes | Path] | None = None, assume_proc=None):
         """proc stands in for sby, which writes `writes` ({path in the run dir: content})
-        when it starts. The trace slicer runs for real, outside the jail."""
+        when it starts, and by default what Yosys read (one assertion, one cover); assume_proc
+        for the second sby run, on the assumptions. The trace slicer runs for real, outside
+        the jail."""
         async def spawn(cmd, **kw):
             if str(Path(waveform_slicer.__file__).resolve()) in cmd:
                 seen["slicer_cmd"], seen["slicer_env"] = cmd, kw["env"]
                 return await asyncio.create_subprocess_exec(*cmd[cmd.index("--") + 1:], **kw)
             run_dir = Path(kw["cwd"])
-            for rel, content in (writes or {}).items():
+            if cmd[-1] == "assume.sby":
+                seen.update(assume_cmd=cmd, assume_env=kw["env"], assume_job=(run_dir / "assume.sby").read_text())
+                return assume_proc
+            for rel, content in {**read_files(ONE_EACH), **(writes or {})}.items():
                 dest = run_dir / rel
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 if isinstance(content, Path):
@@ -238,7 +274,7 @@ def fake_sby(monkeypatch, tmp_path):
     return install
 
 
-PASS_OUT = _sby("summary: engine_0 (abc pdr) returned PASS", "DONE (PASS, rc=0)")
+PASS_OUT = _sby(READ, "summary: engine_0 (abc pdr) returned PASS", "DONE (PASS, rc=0)")
 
 
 def test_sby_runs_jailed_on_a_copy_with_a_memory_cap(tmp_path, fake_sby):
@@ -313,11 +349,13 @@ def test_cover_reports_reached_and_unreached(tmp_path, fake_sby):
 
 
 @pytest.mark.parametrize("chunks,rc,why", [
-    ([_sby("DONE (PASS, rc=0)")], 2, "exit code disagrees"),
-    ([_sby("summary: all good")], 0, "no DONE line"),
-    ([b"SBY 12:00:00 [out/work] base: DONE (PASS, rc=0)\n"], 0, "yosys output, not sby's"),
-    ([b"DONE (PASS, rc=0)\n"], 0, "no sby prefix"),
-    ([_sby("DONE (PASS, rc=0)").replace(b"out/work", b"other")], 0, "another work directory"),
+    ([_sby(READ, "DONE (PASS, rc=0)")], 2, "exit code disagrees"),
+    ([_sby(READ, "summary: all good")], 0, "no DONE line"),
+    ([_sby(READ, "base: DONE (PASS, rc=0)")], 0, "yosys output, not sby's"),
+    ([_sby(READ), b"DONE (PASS, rc=0)\n"], 0, "no sby prefix"),
+    ([_sby(READ), _sby("DONE (PASS, rc=0)").replace(b"out/work", b"other")], 0, "another work directory"),
+    ([_sby("DONE (PASS, rc=0)")], 0, "what was read is not known"),
+    ([_sby("prep: finished (returncode=0)", f"base: {READ}", "DONE (PASS, rc=0)")], 0, "another step's end"),
 ])
 def test_pass_needs_sby_own_done_line_and_matching_exit_code(tmp_path, fake_sby, chunks, rc, why):
     _counter(tmp_path)
@@ -331,7 +369,7 @@ def test_pass_needs_sby_own_done_line_and_matching_exit_code(tmp_path, fake_sby,
 def test_the_result_is_read_at_any_hour(tmp_path, fake_sby, time):
     """sby pads the hour with a space, so before 10:00 its lines have two after SBY."""
     _counter(tmp_path)
-    fake_sby(FakeProc([_sby("DONE (PASS, rc=0)").replace(b"12:00:00", time.encode())]))
+    fake_sby(FakeProc([PASS_OUT.replace(b"12:00:00", time.encode())]))
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
     assert res.status == "passed", res
 
@@ -583,7 +621,7 @@ def test_memory_words_in_the_design_do_not_hide_a_verdict(tmp_path, fake_sby):
     """F3: out of memory only explains a run without a verdict."""
     _counter(tmp_path)
     fake_sby(FakeProc([_sby("base: Warning: wire MemoryError is unused (out of memory)",
-                            "summary: engine_0 (smtbmc z3) returned pass", "DONE (PASS, rc=0)")]))
+                            READ, "summary: engine_0 (smtbmc z3) returned pass", "DONE (PASS, rc=0)")]))
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
     assert res.status == "passed"
     fake_sby(FakeProc([_sby("summary:   failed assertion counter.MemoryError at rtl/counter.sv:8.1-8.2 step 3",
@@ -948,7 +986,7 @@ def test_a_slow_slicer_is_killed(tmp_path, fake_sby, monkeypatch):
 def test_no_counterexample_without_a_failing_assertion(tmp_path, fake_sby, status):
     _counter(tmp_path)
     if status == "PASS":
-        proc = FakeProc([_sby("summary: counterexample trace: out/work/engine_0/trace.vcd", "DONE (PASS, rc=0)")])
+        proc = FakeProc([_sby(READ, "summary: counterexample trace: out/work/engine_0/trace.vcd", "DONE (PASS, rc=0)")])
         params = {"files": ["rtl/counter.sv"], "top": "counter"}
     else:
         proc = FakeProc([_sby("summary: counterexample trace: out/work/engine_0/trace.vcd",
@@ -1117,3 +1155,410 @@ def test_real_smtbmc_proof_fail_has_a_marked_base_case_table(tmp_path):
     rows = [[c.strip() for c in r.split("|")] for r in cex["table"].splitlines()]
     marked = [r for r in rows if r[0] == "fails"]
     assert marked and marked[0][1] == "16" and "step 16" in res.summary, cex["table"]
+
+
+# ---------------- what a PASS needs besides sby's word ----------------
+
+COUNTER_PARAMS = {"files": ["rtl/counter.sv"], "top": "counter"}
+PDR = {"mode": "prove", "engine": "abc_pdr"}
+
+
+@pytest.mark.parametrize("params,text", [
+    ({"mode": "bmc", "depth": 6}, "PASS: No assertion fails in the first 6 steps: 3 assertion(s), under 1 assumption(s) (c"),
+    ({"mode": "prove"}, ("PASS: Proved: every assertion always holds: 3 assertion(s), under 1 assumption(s) "
+                         "checked for a contradiction only in the first 20 step(s) (counter; ")),
+    ({"mode": "cover"}, "PASS: Every cover statement was reached: 2 cover statement(s), under 1 assumption(s) (c"),
+])
+def test_a_pass_says_what_it_checked(tmp_path, fake_sby, params, text):
+    _counter(tmp_path)
+    # The fourth assertion's enable is the constant 0: it checks nothing and is not counted.
+    props = module({**{f"a{i}": prop("assert") for i in range(3)}, "off": prop("assert", en="0"),
+                    "c0": prop("cover"), "c1": prop("cover"), "m": prop("assume"), "l": prop("live")})
+    fake_sby(FakeProc([PASS_OUT]), read_files(props))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, **params})
+    assert res.status == "passed" and res.summary.startswith(text), res.summary
+    assert res.metadata["properties"] == {"assert": 3, "assume": 1, "cover": 2}
+    assert res.metadata["clocks"] == ["posedge clk"]
+
+
+@pytest.mark.parametrize("mode,cells,why", [
+    ("bmc", {}, "no assertions found in counter"),
+    ("prove", {"c": prop("cover")}, "It has 1 cover statement(s): those need mode cover."),
+    ("prove", {"a": prop("assert", en="0")}, "no assertions found"),
+    ("cover", {"a": prop("assert"), "m": prop("assume")}, "no cover statements found"),
+])
+def test_nothing_to_check_is_not_a_pass_and_stops_sby(tmp_path, fake_sby, mode, cells, why):
+    _counter(tmp_path)
+    seen = fake_sby(FakeProc([_sby(READ), None], hang=True), read_files(module(cells)))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, "mode": mode})
+    assert res.status == "failed" and why in res.summary, res.summary
+    assert [d.severity for d in res.diagnostics] == ["error"] and why in res.diagnostics[0].message
+    assert res.metadata["result"] == "ERROR"
+    assert seen["killed"] and not seen["run_dir"].exists()  # at once, not after the proof
+
+
+@pytest.mark.parametrize("content", [None, "", "{}", '{"modules": {"counter": {}}}'])
+def test_no_pass_without_knowing_what_was_read(tmp_path, fake_sby, content):
+    _counter(tmp_path)
+    props = f"out/work/{formal_check.PROPS}"
+    fake_sby(FakeProc([PASS_OUT]), {props: tmp_path / "missing" if content is None else content})
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    assert res.status == "failed" and "cannot be checked" in res.summary, res.summary
+
+
+def test_the_design_is_judged_also_when_its_line_is_past_the_log_cap(tmp_path, fake_sby, monkeypatch):
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check, "MAX_LOG_LINES", 5)
+    noise = b"".join(b"SBY 12:00:00 [out/work] base: line %d\n" % i for i in range(50))
+    fake_sby(FakeProc([noise, PASS_OUT]), read_files(module({})))
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    assert res.status == "failed" and "no assertions found" in res.summary
+
+
+def _cell(kind: str, connections: dict, **parameters: str) -> dict:
+    return {"type": kind, "attributes": {}, "parameters": parameters, "connections": connections}
+
+
+@pytest.mark.parametrize("cells,clocks", [
+    # An alias and a clock deeper in the hierarchy are the same bit.
+    ({"q": _cell("$dff", {"CLK": [2]}, CLK_POLARITY="1"), "r": _cell("$adff", {"CLK": [2], "ARST": [9]}, CLK_POLARITY="1")},
+     ["posedge clk"]),
+    ({"q": _cell("$dff", {"CLK": [3]}, CLK_POLARITY="1")}, ["posedge ck[0]", "posedge clk"]),
+    ({"q": _cell("$dffe", {"CLK": [2]}, CLK_POLARITY="0")}, ["negedge clk", "posedge clk"]),
+    ({"q": _cell("$dff", {"CLK": [3]}, CLK_POLARITY="1"), "r": _cell("$dff", {"CLK": [4]}, CLK_POLARITY="0")},
+     ["negedge ck[1]", "posedge ck[0]", "posedge clk"]),
+    ({"q": _cell("$ff", {})}, ["$global_clock", "posedge clk"]),
+    ({"q": _cell("$dff", {"CLK": ["0"]}, CLK_POLARITY="1")}, ["posedge a constant (0)", "posedge clk"]),
+    # A memory: port 0 is written on ck[0], port 1 on clk; the read port has no clock.
+    ({"m": _cell("$mem_v2", {"WR_CLK": [3, 2], "RD_CLK": ["x"]}, WR_CLK_ENABLE="11", WR_CLK_POLARITY="11",
+                 RD_CLK_ENABLE="0", RD_CLK_POLARITY="0")}, ["posedge ck[0]", "posedge clk"]),
+    ({"m": _cell("$mem_v2", {"WR_CLK": [3, 2], "RD_CLK": ["x"]}, WR_CLK_ENABLE="10", WR_CLK_POLARITY="11",
+                 RD_CLK_ENABLE="0", RD_CLK_POLARITY="0")}, ["posedge clk"]),
+])
+def test_more_than_one_clock_is_refused_by_name(tmp_path, fake_sby, cells, clocks):
+    _counter(tmp_path)
+    fake_sby(FakeProc([PASS_OUT]), read_files(module({"a": prop("assert"), **cells}, {"ck": [3, 4], "u.clk": [2]})))
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    assert res.metadata["clocks"] == clocks
+    assert (res.status == "passed") == (len(clocks) == 1), res.summary
+    if len(clocks) > 1:
+        assert f"{len(clocks)} clock edges ({', '.join(clocks)})" in res.summary
+
+
+# rtl/counter.sv: counter (lines 1-20) holds an assertion and instantiates dut (30-40), which
+# instantiates leaf (50-60).
+NAMES = {
+    "counter": module({"a": prop("assert"), "u": _cell("dut", {})}, {"u.count": [7], "bus.data": [8, 9]}),
+    "dut": module({"v": _cell("leaf", {})}, src="rtl/counter.sv:30.1-40.10"),
+    "leaf": module({}, src="rtl/counter.sv:50.1-60.10"),
+}
+NAMES["counter"]["cells"]["u"]["attributes"]["src"] = "rtl/counter.sv:6.3-6.30"
+NAMES["counter"]["netnames"]["u.count"]["attributes"]["src"] = "rtl/counter.sv:8.20-8.27"
+
+
+@pytest.mark.parametrize("warning,line,why", [
+    ("rtl/counter.sv:8: Warning: Identifier `\\u.count' is implicitly declared.", 8, "`u.count` is not a signal of"),
+    ("rtl/counter.sv:9: Warning: Identifier `\\gone.x' is implicitly declared.", 9, "`gone.x` is not a signal of"),
+    ("rtl/counter.sv:8: Warning: Identifier `\\levl' is implicitly declared.", 8, "`levl` is not declared"),
+    ("inc/checks.vh:3: Warning: Identifier `\\levl' is implicitly declared.", 3, "`levl` is not declared"),
+    ("Warning: Resizing cell port counter.u.y from 1 bits to 8 bits.", 6, "port counter.u.y has 1 bit(s), the port 8"),
+    ("Warning: Resizing cell port other.u.y from 1 bits to 8 bits.", None, "port other.u.y has 1 bit(s), the port 8"),
+    ("Warning: Resizing cell port counter.u.y from 1 bits t", 6, "has fewer bit(s)"),  # a cut line
+    ("Warning: multiple conflicting drivers for counter.\\level [3]:", None, "More than one driver on `counter.level`"),
+    ("Warning: multiple conflicting drivers for counter.$rtl/counter.sv:9$add$2_Y:", 9, "More than one driver on the signal"),
+    # Legal Verilog that Yosys reads as it is written:
+    ("rtl/counter.sv:4: Warning: Identifier `\\bus.data' is implicitly declared.", None, None),  # an interface
+    ("rtl/counter.sv:35: Warning: Identifier `\\net' is implicitly declared.", None, None),  # inside the design
+    ("Warning: Resizing cell port dut.v.d from 4 bits to 8 bits.", None, None),  # also inside
+    ("Warning: Resizing cell port counter.u.en from 32 bits to 1 bits.", None, None),  # .en(1)
+])
+def test_names_and_ports_that_yosys_guessed_at(tmp_path, fake_sby, warning, line, why):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(f"base: {warning}"), PASS_OUT]), read_files(ONE_EACH, NAMES))
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    if why is None:
+        assert res.status == "passed", res.summary
+        return
+    assert res.status == "failed" and why in res.summary, res.summary
+    assert [d.line for d in res.diagnostics] == [line] and why in res.diagnostics[0].message
+    assert line is None or f"{res.diagnostics[0].file}:{line}: " in res.summary
+
+
+def test_more_guesses_than_are_kept_are_refused(tmp_path, fake_sby, monkeypatch):
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check.SbyParser, "MAX_GUESSES", 3)
+    warnings = [f"base: rtl/counter.sv:35: Warning: Identifier `\\n{i}' is implicitly declared." for i in range(4)]
+    for n, status in ((3, "passed"), (4, "failed")):
+        fake_sby(FakeProc([_sby(*warnings[:n]), PASS_OUT]), read_files(ONE_EACH, NAMES))
+        _, res = run_formal(tmp_path, COUNTER_PARAMS)
+        assert res.status == status, res.summary
+
+
+ASSUMING = module({"a": prop("assert"), "m": prop("assume", src="rtl/counter.sv:7.5-7.20")})
+STEPS = [f"engine_0: ##   0:00:00  Checking assumptions in step {i}.." for i in range(4)]
+
+
+@pytest.mark.parametrize("params", [PDR, {"mode": "bmc", "engine": "abc_bmc3"}])
+@pytest.mark.parametrize("lines,rc,status,why", [
+    ([*STEPS, "DONE (PASS, rc=0)"], 0, "passed", "under 1 assumption(s)"),
+    ([*STEPS, "engine_0: ##   0:00:00  Assumptions are unsatisfiable!", "DONE (ERROR, rc=16)"], 16, "failed",
+     "its 1 assumption(s) contradict each other (or the design) at step 3"),
+    ([*STEPS, "DONE (TIMEOUT, rc=8)"], 8, "passed", "checked for a contradiction only in the first 3 step(s)"),
+    ([STEPS[0], "DONE (TIMEOUT, rc=8)"], 8, "failed", "could not be checked"),
+    (["DONE (ERROR, rc=16)"], 16, "failed", "could not be checked"),
+    # Only smtbmc's own lines count.
+    ([f"base: {STEPS[3]}", "engine_0: Checking assumptions in step 3..", "DONE (ERROR, rc=16)"], 16, "failed",
+     "could not be checked"),
+])
+def test_abc_passes_only_with_assumptions_that_can_hold(tmp_path, fake_sby, params, lines, rc, status, why):
+    _counter(tmp_path)
+    seen = fake_sby(FakeProc([PASS_OUT]), read_files(ASSUMING), FakeProc([_sby(READ, *lines)], rc=rc))
+    out, res = run_formal(tmp_path, {**COUNTER_PARAMS, **params, "depth": 5})
+    assert res.status == status and why in res.summary, res.summary
+    assert "[script]" in seen["assume_job"] and "chformal -assert -remove" in seen["assume_job"]
+    # The same jail, limits and environment as the check itself.
+    assert seen["assume_cmd"] == [a.replace("job.sby", "assume.sby") for a in seen["cmd"]]
+    assert seen["assume_cmd"] in seen["no_network"] and seen["assume_env"] == seen["env"]
+    assert seen["swept"] == [0, rc]
+    if "contradict" in why and status == "failed":
+        assert [(d.severity, d.line) for d in res.diagnostics] == [("error", 7)]
+        assert res.metadata["result"] == "ERROR"
+    assert not any(isinstance(x, str) and x.startswith("[sby] PASS") for x in out) or status == "passed"
+
+
+def test_the_assumption_check_only_follows_an_abc_pass_and_fits_its_time(tmp_path, fake_sby):
+    _counter(tmp_path)
+    seen = fake_sby(FakeProc([PASS_OUT]), read_files(ASSUMING))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, "mode": "prove"})  # smtbmc looks itself
+    assert res.status == "passed" and "assume_cmd" not in seen
+    fake_sby(FakeProc([_sby(READ, "DONE (FAIL, rc=2)")], rc=2), read_files(ASSUMING))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, **PDR})
+    assert res.metadata["result"] == "FAIL" and "assume_cmd" not in seen
+    assert formal_check.ASSUME_TIMEOUT_S < formal_check.SBY_TIMEOUT_S
+
+
+def test_smtbmc_contradiction_is_explained(tmp_path, fake_sby):
+    _counter(tmp_path)
+    lines = [ln.replace("engine_0:", "engine_0.basecase:") for ln in STEPS]
+    fake_sby(FakeProc([_sby(READ, *lines, "engine_0.basecase: ##   0:00:00  Assumptions are unsatisfiable!",
+                            "DONE (ERROR, rc=16)")], rc=16), read_files(ASSUMING))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, "mode": "prove"})
+    assert res.status == "failed" and "contradict each other (or the design) at step 3" in res.summary
+    assert [(d.file, d.line) for d in res.diagnostics] == [("rtl/counter.sv", 7)]
+
+
+FIFO = """
+    module fifo(input clk, output reg [3:0] count = 0);
+      always @(posedge clk) count <= count + 1;
+    endmodule
+"""
+
+
+def _real_text(tmp_path, top, text, **params):
+    _write(tmp_path, f"rtl/{top}.sv", text)
+    return _real(tmp_path, {"files": [f"rtl/{top}.sv"], "top": top, "depth": 8, **params})
+
+
+@needs_sby
+@pytest.mark.parametrize("params", [{"mode": "bmc"}, PDR, {"mode": "cover"}])
+def test_real_nothing_to_check(tmp_path, params):
+    res = _real_text(tmp_path, "none", """
+        module none(input clk, input a, output reg q);
+          always @(posedge clk) q <= a;
+        `ifdef FORMAL_CHECKS
+          always @(posedge clk) assert (q == 0);
+        `endif
+          checks c(.clk(clk), .on(1'b0), .q(q));
+        endmodule
+        module checks(input clk, input on, input q);
+          parameter P = 0;
+          generate if (P) begin always @(posedge clk) begin assert (q == 0); cover (q); end end endgenerate
+          always @(posedge clk) if (on && q) assert (0);
+        endmodule
+    """, **params)
+    assert res.status == "failed" and "found in none or below it" in res.summary, res.summary
+
+
+@needs_sby
+def test_real_assumptions_that_contradict_each_other(tmp_path):
+    res = _real_text(tmp_path, "contra", """
+        module contra(input clk, input [3:0] a);
+          reg [3:0] q = 0;
+          always @(posedge clk) q <= a;
+          always @(*) assume (a > 5);
+          always @(*) assume (a < 3);
+          always @(posedge clk) assert (q == 9);
+        endmodule
+    """, **PDR)
+    assert res.status == "failed" and "at step 0" in res.summary, res.summary
+    assert [d.line for d in res.diagnostics] == [4, 5]
+
+
+@needs_sby
+@pytest.mark.parametrize("params", [{"mode": "bmc"}, {"mode": "prove"}, PDR, {"mode": "bmc", "engine": "abc_bmc3"}])
+def test_real_assumption_that_becomes_impossible(tmp_path, params):
+    res = _real_text(tmp_path, "late", """
+        module late(input clk);
+          reg [3:0] n = 0;
+          always @(posedge clk) n <= n + 1;
+          always @(*) assume (n < 3);
+          always @(posedge clk) assert (n != 9);
+        endmodule
+    """, **params)
+    assert res.status == "failed" and "at step 3" in res.summary, res.summary
+
+
+@needs_sby
+@pytest.mark.parametrize("sources", ["x, y", "x + 4'd1, y + 4'd2"])
+def test_real_two_drivers(tmp_path, sources):
+    """Yosys joins the two sources of z into one signal, so they would be "proved" equal."""
+    x, y = sources.split(", ")
+    res = _real_text(tmp_path, "drv", f"""
+        module drv(input clk, input [3:0] x, input [3:0] y);
+          wire [3:0] z;
+          assign z = {x};
+          assign z = {y};
+          always @(posedge clk) assert (({x}) == ({y}));
+        endmodule
+    """, **PDR)
+    assert res.status == "failed" and "More than one driver" in res.summary, res.summary
+
+
+@needs_sby
+@pytest.mark.parametrize("params", [{"mode": "bmc"}, PDR])
+def test_real_two_clocks(tmp_path, params):
+    res = _real_text(tmp_path, "two", """
+        module two(input clk_a, input clk_b);
+          reg [3:0] a = 0, b = 0;
+          always @(posedge clk_a) a <= a + 1;
+          always @(posedge clk_b) b <= b + 1;
+          always @(posedge clk_a) assert (a == b);
+        endmodule
+    """, **params)
+    assert res.status == "failed" and "posedge clk_a, posedge clk_b" in res.summary, res.summary
+
+
+@needs_sby
+@pytest.mark.parametrize("top,text,line,name", [
+    ("hier", FIFO + """
+    module hier(input clk);
+      fifo u_fifo(.clk(clk), .count());
+      always @(posedge clk) assert (u_fifo.count <= 8);
+    endmodule
+    """, 7, "u_fifo.count"),
+    ("typo", """
+    module typo(input clk);
+      reg [3:0] level = 0;
+      always @(posedge clk) level <= level + 1;
+      always @(posedge clk) assert (levl <= 8);
+    endmodule
+    """, 4, "levl"),
+    ("miter", """
+    module add2(input [7:0] x, output [7:0] y); assign y = x + 2; endmodule
+    module add4(input [7:0] x, output [7:0] y); assign y = x + 4; endmodule
+    module miter(input [7:0] x);
+      wire ya, yb;
+      add2 a(.x(x), .y(ya));
+      add4 b(.x(x), .y(yb));
+      always @(*) assert (ya == yb);
+    endmodule
+    """, 5, "miter.a.y"),
+    # The assertion is in a checker below the module with the narrow wire, itself parameterized.
+    ("wrap", FIFO + """
+    module lim #(parameter W = 1)(input clk, input [W-1:0] v); always @(posedge clk) assert (v <= 8); endmodule
+    module wrap(input clk);
+      wire v;
+      fifo f(.clk(clk), .count(v));
+      lim #(.W(4)) c(.clk(clk), .v(v));
+    endmodule
+    """, 8, "wrap.f.count"),
+], ids=["hier", "typo", "miter", "wrap"])
+def test_real_names_and_ports_yosys_guesses_at(tmp_path, top, text, line, name):
+    res = _real_text(tmp_path, top, text, **PDR)
+    assert res.status == "failed" and res.metadata["result"] == "ERROR", res.summary
+    assert any(d.line == line and name in d.message for d in res.diagnostics), res.diagnostics
+
+
+CORRECT = {
+    "nets": ("""
+    module inv(input a, output y); assign y = ~a; endmodule
+    module r8(input clk, input en, input [7:0] d, output reg [7:0] q = 0); always @(posedge clk) if (en) q <= d; endmodule
+    module dut(input clk, input a, input [3:0] n, output y, output [3:0] q);
+      inv i0(.a(a), .y(mid));  // an implicit net, and signals narrower than their ports
+      inv i1(.a(mid), .y(y));
+      r8 r(.clk(clk), .en(1), .d(n), .q(q));
+    endmodule
+    module nets(input clk, input a, input [3:0] n);
+      wire y;
+      wire [3:0] q;
+      wire [7:0] p;
+      dut d(.clk(clk), .a(a), .n(n), .y(y), .q(q));
+      r8 r(.clk(clk), .en(1), .d(n + 1), .q(p));
+      reg init = 1;
+      always @(posedge clk) begin
+        init <= 0;
+        if (!init) assert (q == $past(n) && p == $past(n) + 1);
+      end
+      always @(*) assert (y == a);
+    endmodule
+    """, 2, 0),
+    "iface": ("""
+    interface bus_if; logic [7:0] data; logic valid; modport m(output data, output valid); modport s(input data, input valid); endinterface
+    module prod(input clk, bus_if.m b); initial b.valid = 0; always @(posedge clk) begin b.data <= 5; b.valid <= 1; end endmodule
+    module cons(input clk, bus_if.s b); always @(posedge clk) if (b.valid) assert (b.data == 5); endmodule
+    module iface(input clk);
+      bus_if i();
+      prod p(.clk(clk), .b(i));
+      cons c(.clk(clk), .b(i));
+      always @(posedge clk) if (i.valid) assert (i.data == 5);
+    endmodule
+    """, 2, 0),
+    "gen": ("""
+    module rom(input ck, input [2:0] a, output reg [7:0] q = 0);
+      reg [7:0] m [0:7];
+      integer i;
+      initial for (i = 0; i < 8; i = i + 1) m[i] = i;
+      always @(posedge ck) q <= m[a];
+    endmodule
+    module below(input ck, input [7:0] q); always @(posedge ck) assert (q < 8); endmodule
+    module gen(input clk, input [2:0] a);
+      wire k = clk;
+      genvar g;
+      generate for (g = 0; g < 3; g = g + 1) begin: b
+        wire [7:0] q;
+        rom r(.ck(k), .a(a), .q(q));
+        below c(.ck(clk), .q(q));
+      end endgenerate
+      always @(posedge clk) if (!$initstate) assert (b[1].q == $past(a));
+      always @(posedge clk) $display("%d", b[0].q);
+    endmodule
+    """, 4, 0),
+    "areset": ("""
+    module areset(input clk, input rst_n, input other_clk, input [3:0] d, output reg [3:0] o);
+      reg [3:0] q;
+      always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (q < 9) q <= q + 1;
+      always @(posedge other_clk) o <= d;  // no assertion depends on it
+      initial assume (!rst_n);
+      always @(posedge clk) assert (q <= 9);
+      cover property (q == 9);
+    endmodule
+    """, 1, 1),
+    "consts": ("""
+    module consts #(parameter W = 8)(input a);
+      initial assert (W > 0);
+      always @(*) assert (a || !a);
+    endmodule
+    """, 2, 0),
+}
+
+
+@needs_sby
+@pytest.mark.parametrize("top,params", [*((top, PDR) for top in CORRECT), ("areset", {"mode": "bmc"})])
+def test_real_correct_designs_still_pass(tmp_path, params, top):
+    text, asserts, assumes = CORRECT[top]
+    res = _real_text(tmp_path, top, text, **params)
+    assert res.status == "passed", (res.summary, res.diagnostics)
+    assert (res.metadata["properties"]["assert"], res.metadata["properties"]["assume"]) == (asserts, assumes)
+    assert f"{asserts} assertion(s)" in res.summary
+    if assumes:
+        assert ("contradiction only in the first 8 step(s)" in res.summary) == (params is PDR), res.summary

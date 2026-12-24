@@ -80,11 +80,22 @@ def test_bsc_gcd_equals_the_hand_written_one(gcd_ws):
     _, bmc = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "bmc", "depth": 6})
     assert bmc.status == "passed", bmc
     assert bmc.metadata["result"] == "PASS"
+    assert "3 assertion(s), under 1 assumption(s) (" in bmc.summary
 
     _, proof = _run(FormalCheckAdapter(), gcd_ws,
                     {"files": FILES, "top": "eq_gcd", "mode": "prove", "engine": "abc_pdr"})
     assert proof.status == "passed", proof
     assert proof.metadata["result"] == "PASS"
+    assert "contradiction only in the first 20 step(s)" in proof.summary
+
+    # The same miter with bsc's result on too narrow a wire would compare only its low byte.
+    miter = gcd_ws / "formal/eq_gcd.sv"
+    text = miter.read_text()
+    assert text.count("wire [15:0] bsv_result;") == 1
+    miter.write_text(text.replace("wire [15:0] bsv_result;", "wire [7:0] bsv_result;"))
+    _, narrow = _run(FormalCheckAdapter(), gcd_ws,
+                     {"files": FILES, "top": "eq_gcd", "mode": "prove", "engine": "abc_pdr"})
+    assert narrow.status == "failed" and "eq_gcd.bsv.result has 8 bit(s), the port 16" in narrow.summary, narrow
 
 
 @needs_bsc

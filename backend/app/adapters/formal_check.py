@@ -18,13 +18,18 @@ Yosys reads the design the way bsc does (see ``bsc_compile``): ``$readmem`` and
   kept here is capped, and one heavy tool (this, bsc or a simulation) runs at a time.
 
 The result is PASS/FAIL (or why there is neither), with the failing assertion or the
-unreached cover statement as a diagnostic at its file and line. A failing assertion's
+unreached cover statement as a diagnostic at its file and line. sby also passes a design
+it checked nothing in, so the job writes out what Yosys read (``NAMES``, ``PROPS``) and a
+PASS needs more than sby's word: an assertion (or cover) below ``top``, one clock, no name
+or port that Yosys silently made narrower, and assumptions some input satisfies (smtbmc
+checks that itself; after an abc PASS a second, short sby run does). A failing assertion's
 trace (and a failed induction step's) is shown as a table, one row per step: sby has
 exited by then, and the trace is read by ``waveform_slicer`` in its own jailed process.
 """
 
 import asyncio
 import contextlib
+import json
 import os
 import re
 import shutil
@@ -32,6 +37,7 @@ import sys
 import time
 from collections import deque
 from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
@@ -61,6 +67,10 @@ from app.services.tool_jail import (
 
 BUILD_DIR = "build/formal"
 WORK = "out/work"  # sby's work directory, relative to the run directory
+# Written by the job's own Yosys commands, as JSON: what the design prints cannot forge it.
+NAMES = "model/read_names.json"  # per module, before anything is optimised away
+PROPS = "model/read_props.json"  # the flattened design's properties, and the flip-flops they depend on
+MAX_READ_BYTES = 32 * 1024 * 1024  # each
 # Address space per process (sby, yosys, the solver, ...), as RLIMIT_AS. The solver is the
 # large one. One solver: 768 + sby's and smtbmc's Python (~100) + uvicorn (~200) < 1500 MB,
 # the container's limit. An smtbmc proof runs two solvers at once: 2 x 512 + ~160 + ~200.
@@ -70,6 +80,7 @@ MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
 # The agent waits EDA_TIMEOUT_SEC (300 s) for a run: sby and then reading its trace fit in it.
 RUN_TIMEOUT_S = 250.0
 SBY_TIMEOUT_S = 230  # sby stops its engines first and reports TIMEOUT
+ASSUME_TIMEOUT_S = 60  # the assumption check after an abc PASS, inside RUN_TIMEOUT_S too
 MAX_DEPTH = 200
 MAX_FILES = 64
 MAX_FILE_BYTES = 1024 * 1024
@@ -99,6 +110,14 @@ _UNREACHED_RE = re.compile(r"\s+(\S+) at (\S+)$")
 _ERROR_RE = re.compile(_SBY + r"(?:[\w.]+: )?(?:(\S+?):(\d+): )?ERROR: ?(.*)$")
 _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
 _OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
+# Yosys goes on after these: with a free 1-bit wire, with part of the bits, or with the
+# drivers of one signal taken as equal (two `assign`s to z "prove" that both sources match).
+_IMPLICIT_RE = re.compile(_SBY + r"base: (?:(\S+?):(\d+): )?Warning: Identifier `(\S+)")
+_RESIZED_RE = re.compile(_SBY + r"base: Warning: Resizing cell port (.+?)(?: from (\d+) bits to (\d+) bits\.)?$")
+_DRIVERS_RE = re.compile(_SBY + r"base: Warning: multiple conflicting drivers for (.+?)(?: \[\d+\])?:$")
+_READ_RE = re.compile(_SBY + r"base: finished \(returncode=0\)$")
+_ASSUME_STEP_RE = re.compile(_SBY + r"engine_0(?:\.basecase)?: ##\s+\d+:\d\d:\d\d\s+"
+                             r"(?:Checking assumptions in step (\d+)\.\.|(Assumptions are unsatisfiable!))$")
 _NOISE = re.compile(r"Checking (?:assumptions|assertions) in step|Trying induction in step")
 _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
 # "counterexample trace: out/work/engine_0/trace.vcd" (bmc, abc), "counterexample trace
@@ -130,7 +149,8 @@ class FormalCheckParams(BaseModel):
         "show the assertions always hold. cover: show each cover statement can be reached.",
     )
     depth: int = Field(default=20, ge=1, le=MAX_DEPTH,
-                       description="Steps (clock cycles) to check; for smtbmc prove, the induction depth.")
+                       description="Steps (clock cycles) to check; for smtbmc prove, the induction depth. "
+                       "In a proof it is also how far the assumptions are checked for a contradiction.")
     engine: Literal["smtbmc", "abc_pdr", "abc_bmc3"] = Field(
         default="smtbmc",
         description="smtbmc (z3): any mode; prove uses k-induction. abc_pdr: prove only, "
@@ -152,24 +172,58 @@ class FormalCheckParams(BaseModel):
 
 # ---------------- the job ----------------
 
-def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None) -> str:
+_SELECT_PROPERTIES = "select t:$check t:$assert t:$assume t:$cover"
+# NAMES: the properties, the instances (also of parameterized modules), the public names with
+# a dot in them, and the inputs (so that every module is there). proc only because write_json
+# needs it; prep would run it next anyway.
+_WRITE_NAMES = [
+    "proc -noopt",
+    rf"{_SELECT_PROPERTIES} t:\\* t:$paramod* w:\\*.* i:*",
+    f"write_json -selected ../{NAMES}",
+    "select -clear",
+]
+# PROPS, on a copy of the design: one flat module, so each instance's assertions count and a
+# clock has one name; without outputs and $display, so only what a property depends on stays.
+# opt_expr finds the properties that a constant, now also one on a port, switches off.
+_WRITE_PROPS = [
+    "design -push-copy",
+    "setattr -mod -unset keep_hierarchy",
+    "setattr -unset keep_hierarchy",
+    "flatten",
+    "opt_expr -keepdc",
+    "delete -output",
+    "delete t:$print",
+    "opt_clean",
+    f"{_SELECT_PROPERTIES} t:$*dff* t:$ff t:$mem*",
+    "select -set checked %",
+    "select @checked @checked %ci1:+[CLK,TRG,RD_CLK,WR_CLK] %u",
+    f"write_json -selected ../{PROPS}",
+    "design -pop",
+]
+
+
+def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None,
+            assume_timeout: int | None = None) -> str:
     """The .sby text. files are checked relative paths; sby copies src/<f> to <f> in its
-    own work directory, so `include paths between them stay the same."""
+    own work directory, so `include paths between them stay the same. With assume_timeout,
+    the job that only checks the assumptions: smtbmc on the design without its assertions."""
     script = [f"read -formal {f}" for f in files if not f.endswith(_HEADER_SUFFIXES)]
-    if libdir is not None:
-        script.append(f"hierarchy -libdir {libdir} -top {cfg.top}")
-    script.append(f"prep -top {cfg.top}")
+    script.append(f"hierarchy{f' -libdir {libdir}' if libdir is not None else ''} -top {cfg.top}")
+    if assume_timeout is None:
+        script += [*_WRITE_NAMES, f"prep -top {cfg.top}", *_WRITE_PROPS]
+    else:
+        script += [f"prep -top {cfg.top}", "chformal -assert -remove"]
     return "\n".join([
         "[options]",
-        f"mode {cfg.mode}",
+        f"mode {cfg.mode if assume_timeout is None else 'bmc'}",
         f"depth {cfg.depth}",
-        f"timeout {SBY_TIMEOUT_S}",
+        f"timeout {assume_timeout or SBY_TIMEOUT_S}",
         # abc's counterexample is replayed with this solver (yices is not installed); sby
         # refuses the option for an smtbmc job.
-        *(["aigsmt z3"] if cfg.engine.startswith("abc") else []),
+        *(["aigsmt z3"] if cfg.engine.startswith("abc") and assume_timeout is None else []),
         "",
         "[engines]",
-        ENGINES[cfg.engine],
+        ENGINES[cfg.engine if assume_timeout is None else "smtbmc"],
         "",
         "[script]",
         *script,
@@ -200,19 +254,31 @@ class SbyParser:
     """What sby reported, fed one line at a time (every line, also those not kept for the
     log): its final status and rc, failed assertions, cover statements, errors, whether
     the base case passed and induction failed, and whether a process ran out of memory.
-    Only sby's own lines count: what yosys or a solver prints carries a step name."""
+    Only sby's own lines count: what yosys or a solver prints carries a step name. From
+    those it takes only what can turn a PASS into a refusal: the names and ports Yosys
+    guessed at, and how far smtbmc found the assumptions satisfiable."""
 
     MAX_ITEMS = 200  # per list
+    MAX_GUESSES = 20_000  # names and ports in all; more is refused, not ignored
 
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
                           "errors": [], "basecase_passed": False, "induction_failed": False,
-                          "out_of_memory": False, "trace": None, "induction_trace": None}
+                          "out_of_memory": False, "trace": None, "induction_trace": None,
+                          "read": False, "implicit": [], "resized": [], "too_many_guesses": False,
+                          "drivers": [],
+                          "assume_step": 0, "assume_unsat": False}
         self._in_unreached = False
 
     def _add(self, key: str, item: dict) -> None:
         if len(self.res[key]) < self.MAX_ITEMS:
             self.res[key].append(item)
+
+    def _guessed(self, key: str, item: dict) -> None:
+        if len(self.res["implicit"]) + len(self.res["resized"]) < self.MAX_GUESSES:
+            self.res[key].append(item)
+        else:
+            self.res["too_many_guesses"] = True
 
     def feed(self, line: str) -> None:
         res = self.res
@@ -246,9 +312,41 @@ class SbyParser:
         self._in_unreached = False
         if any(s in line for s in _OUT_OF_MEMORY):
             res["out_of_memory"] = True
+        if m := _ASSUME_STEP_RE.match(line):
+            if m.group(2):
+                res["assume_unsat"] = True
+            else:
+                res["assume_step"] = int(m.group(1))
+        elif m := _IMPLICIT_RE.match(line):
+            self._guessed("implicit", {"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
+                                       "name": m.group(3).removesuffix("'").removeprefix("\\")})
+        elif m := _RESIZED_RE.match(line):
+            # A connection wider than its port ("(1)", "(x + 1)") loses nothing of the port.
+            if m.group(2) is None or int(m.group(2)) < int(m.group(3)):
+                self._guessed("resized", {"port": m.group(1), "bits": m.group(2), "width": m.group(3)})
+        elif m := _DRIVERS_RE.match(line):  # one line per bit, and again in each pass
+            if not any(d["signal"] == m.group(1) for d in res["drivers"]):
+                self._add("drivers", {"signal": m.group(1)})
+        elif _READ_RE.match(line):
+            res["read"] = True
         if m := _ERROR_RE.match(line):
             self._add("errors", {"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
                                  "message": m.group(3).strip()})
+
+
+class SbyRun:
+    """One run of sby: its job file and memory cap, and what came out."""
+
+    def __init__(self, job: str, memory_cap: int) -> None:
+        self.job, self.memory_cap = job, memory_cap
+        self.parser = SbyParser()
+        self.last: deque[str] = deque(maxlen=8)
+        self.timed_out, self.rc = False, -1
+
+    def seen(self, line: str) -> None:  # every line, also those past the log cap
+        self.parser.feed(line)
+        if line.strip():
+            self.last.append(line)
 
 
 def parse_sby_output(lines: list[str]) -> dict:
@@ -256,6 +354,159 @@ def parse_sby_output(lines: list[str]) -> dict:
     for line in lines:
         parser.feed(line)
     return parser.res
+
+
+# ---------------- what Yosys read ----------------
+
+_SPAN_RE = re.compile(r"(.+):(\d+)\.\d+-(\d+)\.\d+")  # a module's src: file, first and last line
+_PROPERTY_CELLS = {"$assert": "assert", "$assume": "assume", "$cover": "cover"}
+_CLOCK_PORTS = ("CLK", "TRG", "RD_CLK", "WR_CLK")  # flip-flops, properties, memories
+
+
+@dataclass
+class Read:
+    """The properties of the design as Yosys read it (one per instance), and why the check
+    cannot be trusted (problem; the diagnostics say where), if it cannot."""
+    count: dict[str, int]
+    clocks: list[str]
+    assumes: list[str]  # where each assumption is
+    problem: str | None = None
+    diagnostics: list[Diagnostic] = field(default_factory=list)
+
+
+def _property(cell: dict) -> str | None:
+    """assert, assume or cover; None for any other cell, and for a property whose enable is
+    the constant 0: it sits in a branch that is never taken, so it checks nothing."""
+    kind = (cell["parameters"].get("FLAVOR") if cell["type"] == "$check"
+            else _PROPERTY_CELLS.get(cell["type"]))
+    return kind if kind in ("assert", "assume", "cover") and cell["connections"].get("EN") != ["0"] else None
+
+
+def _clocks(module: dict) -> list[str]:
+    """Every clock (signal and edge) of the flattened module's cells, by name. An alias, or
+    the same clock deeper in the hierarchy, is the same bit in Yosys's JSON."""
+    edges = set()
+    for cell in module["cells"].values():
+        if cell["type"] == "$ff":
+            edges.add(("$global_clock", ""))
+        for port in _CLOCK_PORTS:
+            bits = cell["connections"].get(port, [])
+            if port == "TRG" and len(bits) > 1:
+                continue  # an assertion next to an async reset: Yosys refuses it by itself
+            enable = cell["parameters"].get(f"{port}_ENABLE", "1" * len(bits))
+            edge = cell["parameters"].get(f"{port}_POLARITY", "1" * len(bits))
+            # A parameter is written with bit 0 last, a connection with bit 0 first.
+            edges |= {(bit, "posedge " if edge[-1 - i] == "1" else "negedge ")
+                      for i, bit in enumerate(bits) if enable[-1 - i] == "1"}
+    nets, names = module["netnames"], {}
+    for net in sorted(nets, key=lambda n: (n not in module["ports"], nets[n]["hide_name"], n.count("."), n)):
+        bits, first = nets[net]["bits"], nets[net].get("offset", 0)
+        for i, bit in enumerate(bits):
+            names.setdefault(bit, net if len(bits) == 1 else f"{net}[{first + i}]")
+    return sorted(edge + str(names.get(bit, bit if bit == "$global_clock" else f"a constant ({bit})"))
+                  for bit, edge in edges)
+
+
+def _guesses(res: dict, modules: dict) -> list[Diagnostic]:
+    """The names and ports Yosys guessed at (with a warning only) where an assertion can
+    then hold because it sees part of a value: an error for each.
+
+    Yosys has no hierarchical names: u_fifo.count becomes a new 1-bit wire, wrong anywhere.
+    An undeclared plain name, or a signal narrower than its port, is legal Verilog and read
+    as such; it counts in the modules between the assertions and the design (those that hold
+    a property or have one below them), not inside the design itself."""
+    def any_holds(ms: set[str], file: str | None, line: int | None) -> bool:
+        spans = (_SPAN_RE.fullmatch(modules[m]["attributes"].get("src", "")) for m in ms)
+        return line is not None and any(
+            s and s.group(1) == file and int(s.group(2)) <= line <= int(s.group(3)) for s in spans)
+
+    checking = {m for m, x in modules.items() if any(_property(c) for c in x["cells"].values())}
+    while above := {m for m, x in modules.items() if m not in checking
+                    and any(c["type"] in checking for c in x["cells"].values())}:
+        checking |= above
+    design = set(modules) - checking
+    diags = []
+    for g in res["implicit"]:
+        name, at = g["name"], (g["file"], g["line"])
+        if "." in name:
+            # A member of an interface is warned about too, before Yosys resolves it: its
+            # wire then has the module's own place, not that of the expression.
+            wires = [x["netnames"][name]["attributes"].get("src") == x["attributes"].get("src")
+                     for x in modules.values() if name in x["netnames"]]
+            if wires and all(wires):
+                continue
+            message = (f"`{name}` is not a signal of the module that uses it: Yosys does not read "
+                       "hierarchical names and would check a free 1-bit wire instead. Bring the signal "
+                       "out through a port, or write the assertion inside the submodule.")
+        else:
+            if any_holds(design, *at) and not any_holds(checking, *at):
+                continue
+            message = (f"`{name}` is not declared: Yosys would check a 1-bit wire of that name instead. "
+                       "Correct the name, or declare the signal with its width.")
+        diags.append(Diagnostic(severity="error", file=at[0], line=at[1], message=message))
+    for g in res["resized"]:
+        # "<module>.<instance>.<port>": any of the three may have a dot in it.
+        found = [(m, c) for m, x in modules.items() for c in x["cells"] if g["port"].startswith(f"{m}.{c}.")]
+        if found and all(m in design for m, _ in found):
+            continue
+        file, line = None, None
+        if found:
+            m, c = max(found, key=lambda mc: len(mc[0]) + len(mc[1]))
+            file, line = _loc(modules[m]["cells"][c]["attributes"].get("src", ""))
+        diags.append(Diagnostic(severity="error", file=file, line=line, message=(
+            f"The signal on port {g['port']} has {g['bits'] or 'fewer'} bit(s), the port {g['width'] or 'more'}: "
+            "the check would see only part of the value. Declare the signal as wide as the port.")))
+    for g in res["drivers"]:
+        # "<module>.\\<signal>", or a cell's output: "<module>.$<file>:<line>$add$2_Y".
+        signal, cell = g["signal"].replace("\\", ""), re.search(r"\$([^$]+):(\d+)\$", g["signal"])
+        diags.append(Diagnostic(
+            severity="error", file=cell.group(1) if cell else None, line=int(cell.group(2)) if cell else None,
+            message=f"More than one driver on {'the signal driven here' if cell else f'`{signal}`, or on a signal it is assigned to'}: "
+                    "Yosys would take the drivers as equal, which can make a false assertion pass. "
+                    "Give each signal one driver."))
+    return diags
+
+
+def judge_read(res: dict, names: dict, props: dict, cfg: FormalCheckParams) -> Read:
+    """What the job's two JSON files (NAMES and PROPS) and Yosys's warnings say was read."""
+    top = props["modules"].get(cfg.top, {"cells": {}, "netnames": {}, "ports": {}})  # none if it has nothing
+    kinds = [(kind, c) for c in top["cells"].values() if (kind := _property(c))]
+    read = Read(count={k: sum(kind == k for kind, _ in kinds) for k in ("assert", "assume", "cover")},
+                clocks=_clocks(top),
+                assumes=[c["attributes"].get("src", "") for kind, c in kinds if kind == "assume"])
+    want, other = ("cover", "assert") if cfg.mode == "cover" else ("assert", "cover")
+    if res["too_many_guesses"]:
+        read.problem = f"more than {SbyParser.MAX_GUESSES} names in it are not declared"
+    elif diags := _guesses(res, names["modules"]):
+        read.diagnostics = diags
+        more = f" (and {len(diags) - 1} more like this)" if len(diags) > 1 else ""
+        where = f"{diags[0].file}:{diags[0].line}: " if diags[0].file else ""
+        read.problem = f"{where}{diags[0].message}{more}"
+    elif not read.count[want]:
+        instead = (f" It has {read.count[other]} {other} statement(s): those need mode "
+                   f"{'bmc or prove' if other == 'assert' else 'cover'}." if read.count[other] else "")
+        read.problem = (
+            f"no {'assertions' if want == 'assert' else 'cover statements'} found in {cfg.top} or below it, "
+            f"so there is nothing to check.{instead} Is `top` the module that holds or instantiates them? "
+            "Are they under `ifdef FORMAL (no other macro is defined), and not in a generate or if "
+            "branch that is off?")
+    elif len(read.clocks) > 1:
+        read.problem = (
+            f"what it checks depends on {len(read.clocks)} clock edges ({', '.join(read.clocks[:8])}"
+            f"{', ...' if len(read.clocks) > 8 else ''}), and this tool only has one: they would all tick "
+            "together on every step, which the hardware does not do. Check one clock at a time: a top module "
+            "whose assertions depend on one clock and edge, with the signals from the other side as inputs.")
+    return read
+
+
+def read_design(run_dir: Path, res: dict, cfg: FormalCheckParams) -> Read:
+    """judge_read on the files in the run directory. Without them there is no PASS."""
+    try:
+        names, props = (json.loads(read_beneath(run_dir, f"{WORK}/{f}", MAX_READ_BYTES).decode(errors="replace"))
+                        for f in (NAMES, PROPS))
+        return judge_read(res, names, props, cfg)
+    except (OSError, ValueError, LookupError) as exc:
+        return Read({}, [], [], problem=f"what Yosys read of {cfg.top} cannot be checked: {exc!r}")
 
 
 def memory_cap(cfg: "FormalCheckParams") -> int:
@@ -318,8 +569,36 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
     return (errors + [d for d in diags if d.severity != "error"])[:MAX_DIAGNOSTICS]
 
 
-def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool) -> tuple[bool, str]:
-    """(passed, summary). PASS counts only if sby's exit code agrees with its last line."""
+def _checked(cfg: FormalCheckParams, read: Read, assume_steps: int) -> str:
+    """What a PASS is about: how many properties, and under what."""
+    kind = "cover" if cfg.mode == "cover" else "assert"
+    text = f"{read.count[kind]} {'cover statement(s)' if kind == 'cover' else 'assertion(s)'}"
+    if n := read.count["assume"]:
+        text += f", under {n} assumption(s)"
+        # A reached cover, or a BMC of the same steps, needs no more than the steps it looked at.
+        if cfg.mode == "prove" or (cfg.mode == "bmc" and assume_steps < cfg.depth):
+            text += f" checked for a contradiction only in the first {assume_steps} step(s)"
+    return text
+
+
+def contradiction(cfg: FormalCheckParams, read: Read, step: int) -> tuple[str, list[Diagnostic]]:
+    """(summary, diagnostics) for assumptions that no input satisfies up to step."""
+    n = read.count["assume"]
+    summary = (f"Not a check of {cfg.top}: its {n} assumption(s) contradict each other (or the design) at step "
+               f"{step}: nothing can happen from there on, so every assertion would pass. Correct them; "
+               "an assume may only state what the real environment guarantees.")
+    diags = []
+    for where in read.assumes[:MAX_DIAGNOSTICS]:
+        file, line = _loc(where)
+        diags.append(Diagnostic(severity="error", file=file, line=line, message=(
+            f"This assumption cannot hold at step {step}{' together with the others' if n > 1 else ''}.")))
+    return summary, diags
+
+
+def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool,
+                read: Read | None, assume_steps: int | None = None) -> tuple[bool, str]:
+    """(passed, summary). PASS counts only if sby's exit code agrees with its last line, and
+    what it read is known. assume_steps: how far the assumptions were checked, if not to depth."""
     status = res["status"]
     how = f"{cfg.mode}, {cfg.engine}, depth {cfg.depth}"
     verdict = status is not None and _RC.get(status) == rc
@@ -337,7 +616,9 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool) -> 
         what = {"bmc": f"No assertion fails in the first {cfg.depth} steps",
                 "prove": "Proved: every assertion always holds",
                 "cover": "Every cover statement was reached"}[cfg.mode]
-        return True, f"PASS: {what} ({cfg.top}; {how})."
+        if read is None:
+            return False, f"sby passed {cfg.top}, but what it checked is not known ({how}): no result."
+        return True, f"PASS: {what}: {_checked(cfg, read, assume_steps or cfg.depth)} ({cfg.top}; {how})."
     if status == "FAIL":
         if cfg.mode == "cover":
             n = len(res["unreached"]) or "a"
@@ -362,8 +643,9 @@ class FormalCheckAdapter(ToolAdapter):
     params_model = FormalCheckParams
     description = (
         "Formal check with SymbiYosys: BMC, a proof, or cover, of the assertions in a top "
-        "module. PASS, or FAIL with the failing assertion's file, line and step, and the "
-        "counterexample as a table of signal values per step."
+        "module. PASS with the number of assertions checked, or FAIL with the failing "
+        "assertion's file, line and step, and the counterexample as a table of signal values "
+        "per step. Assertions may depend on one clock, and use only signals of their own module."
     )
 
     async def run(
@@ -453,67 +735,71 @@ class FormalCheckAdapter(ToolAdapter):
         libdir: Path | None,
     ) -> AsyncIterator[str | ToolRunResult]:
         yield f"[sby] {cfg.mode} of {cfg.top} with {cfg.engine}, depth {cfg.depth}"
-        cmd = [prlimit, f"--as={memory_cap(cfg)}", "--",
-               sys.executable, "-I", sby, "-f", "-d", WORK, "job.sby"]
-        ro = [Path("/usr"), Path(sys.prefix), run_dir / "src", run_dir / "job.sby"]
-        ro += [p for p in (Path("/etc/ld.so.cache"), libdir) if p is not None and p.exists()]
-        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
-        # sby starts yosys-smtbmc and yosys-witness by name, and they need click: the app's
-        # Python environment comes first.
-        env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"])
-        env["HOME"] = str(run_dir / "out" / "home")
-        env["TMPDIR"] = str(run_dir / "out" / "tmp")
+        deadline = time.monotonic() + RUN_TIMEOUT_S
+        run, read = SbyRun("job.sby", memory_cap(cfg)), None
         try:
-            proc = await spawn_contained(
-                without_network(jailed(cmd, ro, [run_dir / "out", Path(os.devnull)])),
-                cwd=str(run_dir),
-                env=env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
+            async with contextlib.aclosing(self._sby(run, run_dir, sby, prlimit, libdir, deadline)) as lines:
+                async for line in lines:
+                    yield line
+                    # As soon as Yosys has read the design: a check that proves nothing is not run.
+                    if run.parser.res["read"] and read is None:
+                        read = await asyncio.to_thread(read_design, run_dir, run.parser.res, cfg)
+                        if read.problem:
+                            break
         except (FileNotFoundError, SandboxError) as exc:
             msg = f"Executable not found: {exc}" if isinstance(exc, FileNotFoundError) else str(exc)
             yield f"[sby] ERROR: {msg}"
             yield self._failed(run_id, msg)
             return
+        res, rc = run.parser.res, run.rc
+        if res["read"] and read is None:  # its line was past the log cap
+            read = await asyncio.to_thread(read_design, run_dir, res, cfg)
 
-        parser = SbyParser()
-        last: deque[str] = deque(maxlen=8)
-
-        def seen(line: str) -> None:  # every line, also those past the log cap
-            parser.feed(line)
-            if line.strip():
-                last.append(line)
-
-        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS, on_line=seen)
-        deadline = time.monotonic() + RUN_TIMEOUT_S
-        try:
-            assert proc.stdout is not None
-            async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
-                async for line in stream:
-                    if not _NOISE.search(line):
-                        yield line
-            if not out.timed_out:
-                try:
-                    await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
-                except TimeoutError:
-                    out.timed_out = True
-        finally:
-            # Also after a normal exit: without a PID namespace (HW_SANDBOX_ALLOW_NETWORK=1)
-            # a child sby left behind could still be writing in the run directory.
-            await asyncio.shield(kill_process_group(proc))
-        if out.dropped:
-            yield f"[sby] ({out.dropped} more output line(s) not shown)"
-        rc = proc.returncode if proc.returncode is not None else -1
-
-        res = parser.res
         diagnostics = diagnostics_for(res, cfg)
-        passed, summary = summary_for(res, cfg, rc, out.timed_out)
+        passed, summary = summary_for(res, cfg, rc, run.timed_out, read)
+        result = res["status"] or ("TIMEOUT" if run.timed_out else "ERROR")
+        # How far the assumptions are known not to contradict each other; a cover run does not look.
+        assume_steps = cfg.depth if passed and cfg.mode != "cover" else None
+        if read is not None and read.problem:
+            passed, result = False, "ERROR"
+            summary = f"Not a check of {cfg.top}: {read.problem}"
+            diagnostics = read.diagnostics or [Diagnostic(severity="error", message=summary)]
+        elif read is not None and res["assume_unsat"]:
+            summary, diagnostics = contradiction(cfg, read, res["assume_step"])
+        elif passed and cfg.engine.startswith("abc") and read is not None and read.count["assume"]:
+            # abc does not look whether any input satisfies the assumptions; smtbmc does. A
+            # FAIL needs no such check: its trace satisfies them.
+            yield f"[sby] {cfg.engine} passed; now checking that the assumptions do not contradict each other"
+            second = SbyRun("assume.sby", MEMORY_CAP_BYTES)
+            limit = max(1, min(ASSUME_TIMEOUT_S, int(deadline - time.monotonic()) - 5))
+            job = sby_job(cfg, list(dict.fromkeys(cfg.files)), libdir, assume_timeout=limit)
+            await asyncio.to_thread((run_dir / second.job).write_text, job, encoding="utf-8")
+            try:
+                async with contextlib.aclosing(self._sby(second, run_dir, sby, prlimit, libdir, deadline)) as lines:
+                    async for line in lines:
+                        yield line
+            except (FileNotFoundError, SandboxError) as exc:
+                yield f"[sby] ERROR: {exc}"
+            run.last = second.last
+            # Steps are counted from 0, and the last one begun has no answer.
+            assume_steps = second.parser.res["assume_step"]
+            if verdict_is(second.parser.res, second.rc, "PASS"):
+                assume_steps = cfg.depth
+            if second.parser.res["assume_unsat"]:
+                passed, result = False, "ERROR"
+                summary, diagnostics = contradiction(cfg, read, assume_steps)
+            elif not assume_steps:
+                passed, result = False, "UNKNOWN"
+                summary = (f"No result for {cfg.top}: {cfg.engine} passed, but whether its "
+                           f"{read.count['assume']} assumption(s) contradict each other could not be checked, and "
+                           "if they do every assertion passes. Try mode cover, with a cover of what should happen.")
+            else:
+                _, summary = summary_for(res, cfg, rc, run.timed_out, read, assume_steps)
         if rc == landlock_exec.LANDLOCK_UNAVAILABLE and res["status"] is None:
             passed, summary = False, ("sby was not run: this kernel has no Landlock, which keeps "
                                       "it from reading or writing host files.")
         if not passed and not any(d.severity in ("error", "warning") for d in diagnostics):
-            tail = " | ".join(last) or "no output"
+            tail = " | ".join(run.last) or "no output"
             diagnostics.insert(0, Diagnostic(severity="error", message=f"{summary} Last output: {tail}"))
 
         # A FAIL shows the trace from reset (in a proof, the base case's; its induction
@@ -523,7 +809,7 @@ class FormalCheckAdapter(ToolAdapter):
             trace = res["trace"]
         elif verdict_is(res, rc, "UNKNOWN") and _induction_unknown(res):
             trace, induction = res["induction_trace"], True
-        if trace is not None and not out.timed_out:
+        if trace is not None and not run.timed_out:
             mark = None if induction else first_fail_step(res)
             table, error = await self._slice_trace(run_dir, trace, cfg, mark, prlimit)
             counterexample = {"trace": trace, "induction": induction}
@@ -550,13 +836,59 @@ class FormalCheckAdapter(ToolAdapter):
             summary=summary,
             diagnostics=diagnostics[:MAX_DIAGNOSTICS],
             metadata={
-                "result": res["status"] or ("TIMEOUT" if out.timed_out else "ERROR"),
+                "result": result,
                 "return_code": rc, "top": cfg.top, "mode": cfg.mode, "engine": cfg.engine,
                 "depth": cfg.depth, "files": list(dict.fromkeys(cfg.files)),
                 "failed_assertions": res["failed"], "unreached_covers": res["unreached"],
                 "counterexample": counterexample,
+                "properties": read.count if read is not None else None,
+                "clocks": read.clocks if read is not None else None,
+                "assumptions_checked_steps": assume_steps if read is not None and read.count.get("assume") else None,
             },
         )
+
+    async def _sby(
+        self, run: SbyRun, run_dir: Path, sby: str, prlimit: str, libdir: Path | None, deadline: float,
+    ) -> AsyncIterator[str]:
+        """Run sby on run.job in the jail, until the deadline, and yield its output. What
+        it reported is in run. Closed early, it kills sby."""
+        cmd = [prlimit, f"--as={run.memory_cap}", "--",
+               sys.executable, "-I", sby, "-f", "-d", WORK, run.job]
+        ro = [Path("/usr"), Path(sys.prefix), run_dir / "src", run_dir / run.job]
+        ro += [p for p in (Path("/etc/ld.so.cache"), libdir) if p is not None and p.exists()]
+        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        # sby starts yosys-smtbmc and yosys-witness by name, and they need click: the app's
+        # Python environment comes first.
+        env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"])
+        env["HOME"] = str(run_dir / "out" / "home")
+        env["TMPDIR"] = str(run_dir / "out" / "tmp")
+        proc = await spawn_contained(
+            without_network(jailed(cmd, ro, [run_dir / "out", Path(os.devnull)])),
+            cwd=str(run_dir),
+            env=env,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS, on_line=run.seen)
+        try:
+            assert proc.stdout is not None
+            async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
+                async for line in stream:
+                    if not _NOISE.search(line):
+                        yield line
+            if not out.timed_out:
+                try:
+                    await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
+                except TimeoutError:
+                    out.timed_out = True
+        finally:
+            # Also after a normal exit: without a PID namespace (HW_SANDBOX_ALLOW_NETWORK=1)
+            # a child sby left behind could still be writing in the run directory.
+            await asyncio.shield(kill_process_group(proc))
+            run.timed_out = out.timed_out
+            run.rc = proc.returncode if proc.returncode is not None else -1
+        if out.dropped:
+            yield f"[sby] ({out.dropped} more output line(s) not shown)"
 
     async def _slice_trace(
         self, run_dir: Path, rel: str, cfg: FormalCheckParams, mark: int | None, prlimit: str,
