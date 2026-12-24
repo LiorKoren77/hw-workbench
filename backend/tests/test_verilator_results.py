@@ -176,7 +176,7 @@ def _run_with_fake_make(ws: Path, monkeypatch, make, prints="", **params):
     (ws / "tb").mkdir(exist_ok=True)
     (ws / "tb/Makefile").write_text("")
 
-    async def spawn(self, stage, cmd, build, lib):
+    async def spawn(self, stage, cmd, build, lib, cached):
         if build:
             (stage.build / "Vtop").write_text("")
             cmd = ["true"]
@@ -239,7 +239,7 @@ def test_only_what_this_run_built_is_simulated(tmp_path, monkeypatch, program, c
     _xml(tmp_path / "tb", '<testcase name="of_the_last_run"/>')
     steps = []
 
-    async def spawn(self, stage, cmd, build, lib):
+    async def spawn(self, stage, cmd, build, lib, cached):
         steps.append(build)
         if build:
             assert list(stage.build.iterdir()) == [] and not (stage.tb / "sim_build").exists()
@@ -367,12 +367,13 @@ A_PASSED = COCOTB_LINE + "test_top.a passed\n"
 MAKE_LINE = "make: [/x/cocotb_tools/makefiles/simulators/Makefile.verilator:73: results.xml] {} (ignored)"
 
 
-@pytest.mark.parametrize("how", ["Aborted (core dumped)", "Segmentation fault", "Error 1"])
+@pytest.mark.parametrize("how", ["Aborted (core dumped)", "Segmentation fault", "Error 1", "Killed"])
 def test_a_simulator_that_crashes_after_the_tests_fails_the_run(tmp_path, monkeypatch, how):
     """cocotb's rule ignores its exit code, so results.xml and make's own code are those of a pass."""
     res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr(A_PASSED + MAKE_LINE.format(how)))
     assert res.metadata["return_code"] == 0 and res.status == "failed"
-    assert f"the first: The simulator did not end normally: {how} (1/1 tests passed)" in res.summary
+    assert f"the first: The simulator did not end normally: {how} (" in res.summary
+    assert ("more memory than this server has" in res.summary) is (how == "Killed")
     res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr("make: [Makefile:3: clean] Error 1 (ignored)"))
     assert res.status == "passed"
 
@@ -416,11 +417,32 @@ def test_a_run_without_the_coverage_that_was_asked_for_says_so(tmp_path, monkeyp
     assert "no coverage: see the log" in _run_with_fake_make(tmp_path, monkeypatch, _passing_build, coverage=True).summary
 
 
+def test_the_coverage_and_the_waveforms_are_kept_where_the_testbench_puts_them(tmp_path, monkeypatch):
+    def make(tb):
+        _passing_build(tb)
+        for name in ("sub", "new"):
+            (tb / name).mkdir(exist_ok=True)
+        point = _point("v_line", 5, "block", 1, "5-6", file=str(tmp_path / "rtl/a.sv")) + "\n"
+        for name in ("sub/coverage.dat", "sub/a.vcd", "sub/b.fst", "new/c.fst", "line\nend.fst", ".hidden.fst"):
+            (tb / name).write_text(point)
+
+    (tmp_path / "tb/sub").mkdir(parents=True)
+    res = _run_with_fake_make(tmp_path, monkeypatch, make, repr(A_PASSED), coverage=True)
+    assert "100.0% line coverage" in res.summary, res
+    kept = sorted(p.relative_to(tmp_path / "tb").as_posix() for p in (tmp_path / "tb").rglob("*") if p.is_file())
+    assert kept == ["Makefile", "c.fst", "results.xml", "sub/a.vcd", "sub/b.fst", "sub/coverage.dat"]
+    assert res.artifacts["fst"] == "tb/c.fst" and "2 more waveform(s)" in "\n".join(res.metadata["log"])
+    assert "Failed to slice waveform" in "\n".join(res.metadata["log"])  # it is no waveform
+
+
 def test_only_file_names_used_once_are_resolved(tmp_path):
     for name in ("rtl/ram.sv", "rtl/two.v", "rtl_gen/two.v", "rtl/inc.sv", "tb/sub/inc.sv"):
         (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / name).write_text("")
     sources = [tmp_path / n for n in ("rtl/ram.sv", "rtl/two.v", "rtl/inc.sv", "rtl_gen/two.v")]
+    for copy in ("build/formal/r1/src/rtl/ram.sv", ".git/ram.sv"):  # what runs and git keep does not count
+        (tmp_path / copy).parent.mkdir(parents=True)
+        (tmp_path / copy).write_text("")
     assert unambiguous(tmp_path, sources) == {"ram.sv": tmp_path / "rtl/ram.sv"}
 
 
@@ -504,30 +526,30 @@ def test_only_everything_is_100_percent(hit, found, pct):
 def test_read_coverage(tmp_path, monkeypatch):
     tb = tmp_path / "tb"
     tb.mkdir()
-    cov, logs = read_coverage(tb, tmp_path)
+    cov, logs = read_coverage(None, tb, tmp_path)
     assert cov is None and "wrote no coverage.dat" in logs[-1]
 
     dat = tb / "coverage.dat"
     dat.write_text(_point("v_line", 5, "block", 1, "5-6", file=str(tmp_path / "rtl/a.sv"))
                    + "\n" + _point("v_line", 8, "case", 0, "8", file=str(tmp_path / "rtl/a.sv")) + "\n")
-    cov, logs = read_coverage(tb, tmp_path)
+    cov, logs = read_coverage(dat, tb, tmp_path)
     assert "[coverage] Line coverage: 66.6% (2/3 lines of code run)" in logs, logs
     assert "[coverage]   missed: rtl/a.sv:8" in logs and not any("Toggle" in line for line in logs)
     res = VerilatorSimAdapter()._build_result("r", 0, DiagnosticList(), {}, "", None, cov)
     assert "66.6% line coverage, 0.0% branch coverage)" in res.summary
 
     dat.write_text("# SystemC::Coverage-3\n")
-    cov, logs = read_coverage(tb, tmp_path)
+    cov, logs = read_coverage(dat, tb, tmp_path)
     assert cov is None and "no point" in logs[-1]
     # The simulation writes the file, so it can hold anything.
     dat.write_text(_point("v_line", 1, "block", 1, "1-999999999"))
-    assert read_coverage(tb, tmp_path)[0] is None
+    assert read_coverage(dat, tb, tmp_path)[0] is None
     monkeypatch.setattr(verilator_reports, "MAX_COVERAGE_BYTES", 10)
-    cov, logs = read_coverage(tb, tmp_path)
+    cov, logs = read_coverage(dat, tb, tmp_path)
     assert cov is None and "larger than" in logs[-1]
     dat.unlink()
     dat.symlink_to("/etc/passwd")
-    assert read_coverage(tb, tmp_path)[0] is None
+    assert read_coverage(dat, tb, tmp_path)[0] is None
 
 
 def test_a_simulation_of_out_of_date_verilog_is_refused_unless_the_user_forces_it(tmp_path, monkeypatch):

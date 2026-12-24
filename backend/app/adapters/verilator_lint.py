@@ -14,7 +14,7 @@ from app.adapters.verilator_sim import (
 )
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
-from app.services.hdl_guard import bsc_verilog_lib, verilator_jail
+from app.services.hdl_guard import NO_MEMORY_RE, bsc_verilog_lib, verilator_jail
 from app.services.rtl_files import include_dirs, project_of, verilog_files
 from app.services.sandbox import (
     SandboxError,
@@ -23,6 +23,10 @@ from app.services.sandbox import (
     without_network,
 )
 from app.services.tool_jail import MAX_LINE_BYTES, read_lines
+
+# Address space of each Verilator process. Several lints can run at once, next to a heavy tool. A
+# design of 1 MB takes less than 400 MB.
+MEMORY_CAP_BYTES = 512 * 1024 * 1024
 
 
 class VerilatorLintParams(ToolParams):
@@ -87,7 +91,8 @@ class VerilatorLintAdapter(ToolAdapter):
 
         try:
             proc = await spawn_contained(
-                without_network(verilator_jail(cmd, [root, BSC_WARNINGS_OFF.parent, *([lib] if lib is not None else [])], [])),
+                without_network(verilator_jail(cmd, [root, BSC_WARNINGS_OFF.parent, *([lib] if lib is not None else [])], []),
+                                MEMORY_CAP_BYTES),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=str(root),
@@ -99,6 +104,7 @@ class VerilatorLintAdapter(ToolAdapter):
             return
 
         diagnostics = DiagnosticList()
+        no_memory = ""
         assert proc.stdout is not None
 
         async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
@@ -114,6 +120,10 @@ class VerilatorLintAdapter(ToolAdapter):
                             message=text,
                         )
                     )
+                elif NO_MEMORY_RE.match(line):
+                    no_memory = (f"Lint did not finish: the design needs more than {MEMORY_CAP_BYTES // 2**20} MB. "
+                                 "Look for a generate loop, an array or a parameter that is larger than you want.")
+                    diagnostics.add(Diagnostic(severity="error", message=no_memory))
                 elif error := error_without_place(line):
                     diagnostics.add(error)
 
@@ -122,7 +132,7 @@ class VerilatorLintAdapter(ToolAdapter):
         summary = (
             f"Lint passed cleanly ({len(rel_sources)} file(s))."
             if passed
-            else f"Lint finished with {diagnostics.total} diagnostic(s) (exit code {rc}).{diagnostics.note()}"
+            else no_memory or f"Lint finished with {diagnostics.total} diagnostic(s) (exit code {rc}).{diagnostics.note()}"
         )
         # Out-of-date Verilog is only a warning here: lint does not say what a design does. All
         # of rtl_gen/, because it finds the modules it needs there by itself.

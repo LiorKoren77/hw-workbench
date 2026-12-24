@@ -132,16 +132,15 @@ def test_the_first_failure_is_the_one_shown(monkeypatch, tmp_path):
     monkeypatch.setattr(verilator_sim, "trace_table", table)
     (tmp_path / "a.fst").write_bytes(b"x")
     failures = [{"test": "b", "message": "", "ended_at_ns": "35.0"}, {"test": "c", "message": "", "ended_at_ns": None}]
-    got = [asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path, tests))
+    got = [asyncio.run(VerilatorSimAdapter()._preview_waveform([tmp_path / "a.fst", tmp_path / "b.vcd"], tests))
            for tests in ({"failures": failures}, {"failures": failures[1:]}, {"failures": []}, None)]
     assert asked == [("tail", "a.fst", "b", "35.0"), ("tail", "a.fst", "c", "")] + 2 * [("tail", "a.fst", "", "")]
     assert (got[0].table, got[0].error, got[1].table, got[1].error) == ("T", "", "", "too slow")
 
 
-def test_a_link_with_the_name_of_a_waveform_is_not_read(tmp_path):
-    (tmp_path / "a.fst").symlink_to("/etc/passwd")
-    (tmp_path / "b.fst").mkdir()
-    assert asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path)) is None
+def test_no_table_without_an_fst():
+    assert asyncio.run(VerilatorSimAdapter()._preview_waveform([])) is None
+    assert asyncio.run(VerilatorSimAdapter()._preview_waveform([Path("/x/a.vcd")])) is None
 
 
 def test_prune_keeps_in_progress(monkeypatch):

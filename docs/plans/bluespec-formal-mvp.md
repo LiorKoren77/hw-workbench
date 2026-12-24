@@ -40,6 +40,7 @@ The agent compiles Bluespec Haskell (`.bs`) to Verilog with `bsc`, then proves e
 7. **Security pass (Opus).**
    - A short red team on bsc elaboration I/O, sby script and path injection, and solver runaway. Fixes, architecture-doc rows, deploy and a live check.
    - Carried over: no wait timeout on the heavy-tool slot; no `verilator_sim` timeout of its own; the sim's check-then-build gap (files can change between the guard and make: stage a checked copy, as bsc and sby do); testbench Makefiles are workspace files the agent can edit (`EXTRA_ARGS`, `override`), so they can add what the guard never sees.
+   - **Done / notes (2026-12-24):** Time limits for every tool and a Stop button. Simulations run on a private copy of the testbench under Landlock (`services/testbench.py`), in two steps (build, run), with every `.py` checked again; `$readmem` may have a name that is no literal. A send limit on the chat stream. Memory limits for lint and the design check, no swap, and the kernel ends a tool before the server. A Makefile is written only by the owner (the workspace service takes no such file from the agent), so its flags are trusted; what they add is still confined. Attacks and results: the second pass in `docs/security/red-team-2026-12.md`.
 
 ## Left out of the MVP
 - `.bsv` syntax, dedicated UI panels, and a full red-team pass.

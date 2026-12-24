@@ -36,6 +36,7 @@ from app.services.testbench import (
     clear_outputs,
     copy_testbench,
     finish_build,
+    outputs,
     publish,
 )
 from app.services.tool_jail import (
@@ -96,7 +97,11 @@ def error_without_place(line: str) -> Diagnostic | None:
 def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
     """The sources whose file name occurs once in the workspace, by name. A runtime message
     has only the name, and an `include`d file may share it with a source."""
-    used = Counter(p.name for p in workspace.rglob("*"))
+    used: Counter[str] = Counter()
+    for here, dirs, names in os.walk(workspace):
+        # In build/ are copies: of runs that go on, and of those that a restart cut short.
+        dirs[:] = [d for d in dirs if not (d.startswith(".") or d == "build" and Path(here) == workspace)]
+        used.update(names)
     return {p.name: p for p in sources if used[p.name] == 1}
 
 
@@ -292,9 +297,9 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        by_name = await asyncio.to_thread(unambiguous, root, sources)
+        by_name = await to_thread_to_the_end(unambiguous, root, sources)
         for own in (BSC_WARNINGS_OFF, SIM_TMPFILE):
-            await asyncio.to_thread(shutil.copyfile, own, stage.design / own.name)
+            await to_thread_to_the_end(shutil.copyfile, own, stage.design / own.name)
         cmd = [
             "make",
             "-C",
@@ -325,7 +330,7 @@ class VerilatorSimAdapter(ToolAdapter):
             for build in (True, False):
                 step = [*cmd, f"{stage.build}/Vtop"] if build else cmd
                 yield f"[verilator] {'Building' if build else 'Running'}: {' '.join(step)}"
-                async with contextlib.aclosing(self._output(stage, step, build, lib)) as lines:
+                async with contextlib.aclosing(self._output(stage, step, build, lib, not cfg.allow_unchecked_python)) as lines:
                     async for line in lines:
                         if isinstance(line, int):
                             rc = line
@@ -345,7 +350,7 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield self._failed_result(run_id, msg)
                     return
                 if build:
-                    built = rc == 0 and await asyncio.to_thread(finish_build, stage)
+                    built = rc == 0 and await to_thread_to_the_end(finish_build, stage)
                 if not built:
                     break
         except SandboxError as exc:
@@ -358,7 +363,7 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        tests = await asyncio.to_thread(parse_cocotb_results, stage.tb / "results.xml")
+        tests = await to_thread_to_the_end(parse_cocotb_results, stage.tb / "results.xml")
         if tests is not None:
             for failure in tests["failures"]:
                 failure["message"] = failure["message"].replace(str(stage.tb), str(tb_dir))
@@ -369,7 +374,8 @@ class VerilatorSimAdapter(ToolAdapter):
 
         artifacts: dict[str, str] = {}
         waveform_table = ""
-        preview = await self._preview_waveform(stage.tb, tests)
+        kept = await to_thread_to_the_end(outputs, stage)
+        preview = await self._preview_waveform(kept.waves, tests)
         if preview is not None:
             yield ""
             yield f"[pywellen] {preview.path.name}:"
@@ -381,23 +387,28 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         coverage, coverage_logs = (
-            await to_thread_to_the_end(read_coverage, stage.tb, root)
+            await to_thread_to_the_end(read_coverage, kept.coverage, stage.tb, root)
             if (cfg.coverage and rc == 0)
             else (None, [])
         )
         for log_line in coverage_logs:
             yield log_line
 
-        for source in (stage.tb / "results.xml", stage.tb / "coverage.dat", preview and preview.path):
+        if kept.not_kept:
+            yield f"[verilator] {kept.not_kept} more waveform(s), or files with unusual names, were not kept."
+        for source in (stage.tb / "results.xml", kept.coverage, *kept.waves):
             if source is None or not os.path.lexists(source):
                 continue
-            rel = f"{tb_dir.relative_to(root).as_posix()}/{source.name}"
+            # Next to the testbench if it has no such directory: the simulation made it.
+            inside = source.relative_to(stage.tb)
+            inside = inside if (tb_dir / inside.parent).is_dir() else Path(inside.name)
+            rel = (tb_dir.relative_to(root) / inside).as_posix()
             try:
                 await to_thread_to_the_end(publish, stage, source, root, rel)
             except (OSError, ValueError) as exc:
                 yield f"[verilator] Could not keep {rel}: {exc}"
                 continue
-            if preview and source == preview.path:
+            if source.suffix == ".fst" and "fst" not in artifacts:
                 artifacts["fst"] = rel
 
         yield fresh.mark(self._build_result(
@@ -415,9 +426,11 @@ class VerilatorSimAdapter(ToolAdapter):
 
         return await to_thread_to_the_end(prepare, on_cancel=stop.set)
 
-    async def _output(self, stage: Stage, cmd: list[str], build: bool, lib: Path | None) -> AsyncIterator[str | int]:
+    async def _output(
+        self, stage: Stage, cmd: list[str], build: bool, lib: Path | None, cached: bool
+    ) -> AsyncIterator[str | int]:
         """Run one step: its lines, and at the end its exit code. Closed early, it kills it."""
-        proc = await self._spawn_process(stage, cmd, build, lib)
+        proc = await self._spawn_process(stage, cmd, build, lib, cached)
         try:
             assert proc.stdout is not None
             async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
@@ -439,7 +452,7 @@ class VerilatorSimAdapter(ToolAdapter):
             "and include cocotb's Makefile.sim, as tb/Makefile does."))
 
     async def _spawn_process(
-        self, stage: Stage, cmd: list[str], build: bool, lib: Path | None
+        self, stage: Stage, cmd: list[str], build: bool, lib: Path | None, cached: bool
     ) -> asyncio.subprocess.Process:
         # Raises FileNotFoundError if an executable is missing, SandboxError if the run cannot
         # be cut off from the network; _run() reports both.
@@ -447,8 +460,9 @@ class VerilatorSimAdapter(ToolAdapter):
         # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
         # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
         # command line it would replace the Makefile's own flags.
-        env = {**tool_env(), "EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp),
-               "PWD": str(stage.tb)}
+        # The server's own Python settings would lead the build to modules that nobody checked.
+        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        env |= {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb)}
         ro = [*verilator_files(), stage.design, *map(Path, dict.fromkeys((sys.prefix, sys.base_prefix)))]
         rw = [stage.tb, stage.tmp, Path(os.devnull)]
         cache = []
@@ -461,8 +475,9 @@ class VerilatorSimAdapter(ToolAdapter):
             # Every build starts empty, so without a cache each run compiles Verilator's runtime
             # again (about a minute). ccache keeps objects by the content they are made from
             # (compiler, flags, preprocessed source), never by file times. Verilator's makefile
-            # puts OBJCACHE in front of every C++ compile and sets the rest.
-            if shutil.which("ccache", path=env["PATH"]) and (cache_dir := await asyncio.to_thread(_ccache_dir)):
+            # puts OBJCACHE in front of every C++ compile and sets the rest. Not with unchecked
+            # Python, which the owner's Makefile may call: other runs trust what is in the cache.
+            if cached and shutil.which("ccache", path=env["PATH"]) and (cache_dir := await asyncio.to_thread(_ccache_dir)):
                 env |= {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(cache_dir),
                         "CCACHE_TEMPDIR": str(cache_dir / "tmp")}
                 cache.append(cache_dir)
@@ -495,7 +510,8 @@ class VerilatorSimAdapter(ToolAdapter):
             return Diagnostic(severity="error", file=match.group(1), message=(
                 "$readmem file not found (its name is relative to the testbench's directory)"))
         if match := SIM_EXIT_RE.match(line):
-            return Diagnostic(severity="error", message=f"The simulator did not end normally: {match.group(1)}")
+            why = " (probably because it took more memory than this server has)" if match.group(1) == "Killed" else ""
+            return Diagnostic(severity="error", message=f"The simulator did not end normally: {match.group(1)}{why}")
         match = VERILATOR_DIAG_RE.match(line)
         if not match:
             return error_without_place(line)
@@ -507,12 +523,11 @@ class VerilatorSimAdapter(ToolAdapter):
             message=text,
         )
 
-    async def _preview_waveform(self, tb: Path, tests: dict | None = None) -> WaveformPreview | None:
-        """The end of the first test that failed; without one, of the simulation. tb: the copy of
-        the testbench, where the simulation has ended."""
+    async def _preview_waveform(self, waves: list[Path], tests: dict | None = None) -> WaveformPreview | None:
+        """The end of the first test that failed; without one, of the simulation. waves: what the
+        simulation, which has ended, wrote."""
         failure = tests["failures"][0] if tests and tests["failures"] else {}
-        fst = await asyncio.to_thread(
-            lambda: next((p for p in tb.rglob("*.fst") if p.is_file() and not p.is_symlink()), None))
+        fst = next((p for p in waves if p.suffix == ".fst"), None)
         if fst is None:
             return None
         table, error = await trace_table("tail", fst, [failure.get("test") or "", failure.get("ended_at_ns") or ""])

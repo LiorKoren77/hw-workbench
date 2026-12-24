@@ -47,6 +47,12 @@ from app.services.sandbox import (
 from app.services.tool_jail import jailed, read_beneath, to_thread_to_the_end
 
 PARSE_TIMEOUT_S = 60.0
+# Address space of each Verilator process here. A design of 1 MB takes up to 820 MB as XML; this has
+# the heavy tool slot, so nothing else large runs in the container's 1500 MB.
+PARSE_MEMORY_BYTES = 1024 * 1024 * 1024
+# What Verilator prints when it has no memory left, or the kernel has none and ends it.
+NO_MEMORY_RE = re.compile(r"^(?:terminate called after throwing an instance of 'std::bad_alloc'"
+                          r"|%Error: Verilator threw signal 9)", re.MULTILINE)
 # The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
 MAX_DESIGN_BYTES = 16 * 1024 * 1024
 MAX_XML_BYTES = 256 * 1024 * 1024
@@ -298,7 +304,8 @@ async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path,
                          stdout: Path | None = None) -> list[str]:
     """Run it in cwd. It can read ro and write mdir, with at most max_bytes for each file. Why
     the design cannot be checked, or []."""
-    cmd = without_network(["prlimit", f"--fsize={max_bytes}", "--", *verilator_jail(["verilator", *args], ro, [mdir])])
+    cmd = without_network(["prlimit", f"--fsize={max_bytes}", f"--as={PARSE_MEMORY_BYTES}", "--",
+                           *verilator_jail(["verilator", *args], ro, [mdir])])
     with (stdout or Path(os.devnull)).open("wb") as out:
         proc = await spawn_contained(cmd, cwd=str(cwd), stdout=out, stderr=asyncio.subprocess.PIPE)
     try:
@@ -316,6 +323,9 @@ async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path,
     if any(f.stat().st_size >= max_bytes for f in written):
         what = "with its includes and macros put in, it" if stdout else "its parsed form"
         return [f"The design is too large to check: {what} has more than {max_bytes / 2**20:.0f} MiB."]
+    if proc.returncode != 0 and NO_MEMORY_RE.search(err.decode(errors="replace")):
+        return [(f"The design is too large to check: Verilator needs more than {PARSE_MEMORY_BYTES // 2**20} MB "
+                "for it. Look for a generate loop, an array or a parameter that is larger than you want.")]
     if proc.returncode != 0:
         # From the first error, without the list of all the files it looked for (far indented, and
         # no source text) and without notes about the text that was put together here.

@@ -24,7 +24,7 @@ def _run(ws: Path, **params):
 
 
 HOSTILE = """
-    import json, os, shutil, socket, subprocess
+    import json, os, socket, subprocess
     import cocotb
     from cocotb.triggers import Timer
 
@@ -44,8 +44,10 @@ HOSTILE = """
             pass
 
     def run_own():
-        shutil.copyfile("/usr/bin/true", "prog")
-        os.chmod("prog", 0o700)
+        fd = os.open("prog", os.O_WRONLY | os.O_CREAT, 0o755)
+        os.write(fd, open("/usr/bin/true", "rb").read())
+        os.close(fd)
+        assert os.access("prog", os.X_OK)
         subprocess.run(["./prog"], check=True)
 
     @cocotb.test()
@@ -84,6 +86,7 @@ HOSTILE = """
 def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch):
     ws, cache = tmp_path / "ws", tmp_path / "ccache"
     monkeypatch.setenv("CCACHE_DIR", str(cache))
+    cache.mkdir()
     _cnt_workspace(ws)
     _write(ws, "tb/test_c.py", HOSTILE)
     before = {p: p.read_bytes() for p in ws.rglob("*") if p.is_file()}
@@ -91,7 +94,7 @@ def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch):
         paths = {"ws": str(ws), "app": app.__file__ or str(Path(app.__path__[0]) / "main.py"), "pid": os.getpid(),
                  "cache": str(cache), "port": server.getsockname()[1]}
         _write(ws, "tb/paths.json", json.dumps(paths))
-        res, log = _run(ws, allow_unchecked_python=True)
+        res, log = _run(ws, allow_unchecked_python=True, coverage=True)
     assert res.status == "passed", (res, log[-3000:])
     got = json.loads(next(line for line in log.splitlines() if line.startswith("GOT "))[4:])
     assert {name for name, what in got.items() if what == "allowed"} == {
@@ -99,8 +102,10 @@ def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch):
     assert len(got) == 21
     assert {p: p.read_bytes() for p in before} == before
     new = {p.relative_to(ws).as_posix() for p in ws.rglob("*") if p.is_file() and p not in before}
-    assert new == {"tb/paths.json", "tb/results.xml", "tb/dump.fst"}
-    assert any(cache.iterdir())  # the build did use it
+    assert new == {"tb/paths.json", "tb/results.xml", "tb/dump.fst", "tb/coverage.dat"}
+    assert not any(cache.iterdir())  # not used with unchecked Python
+    # The tables come from two more programs in the jail.
+    assert "Failed to slice" not in log and res.metadata["waveform_slice"] and "% line coverage" in res.summary
 
 
 @needs_cocotb
@@ -116,6 +121,27 @@ def test_a_testbench_that_the_check_refuses_is_not_run(tmp_path):
     _write(tmp_path, "tb/test_c.py", "import os\nprint('IT RAN')\n" + test)
     res, log = _run(tmp_path)
     assert res.status == "failed" and "tb/test_c.py" in res.summary and "IT RAN" not in log, (res, log[-3000:])
+
+
+@needs_cocotb
+def test_the_build_reaches_only_its_own_copy_too(tmp_path, monkeypatch):
+    """What the owner's Makefile runs, and what it finds in the testbench."""
+    ws, cache = tmp_path / "ws", tmp_path / "ccache"
+    monkeypatch.setenv("CCACHE_DIR", str(cache))
+    _cnt_workspace(ws)
+    _write(ws, "tb/argparse.py", "print('A FILE OF THE TESTBENCH RAN IN THE BUILD')\n")
+    makefile = ws / "tb/Makefile"
+    tries = {"passwd": "head -c 4 /etc/passwd", "rtl": f"head -c 4 {ws}/rtl/cnt.sv", "write": f"echo > {ws}/rtl/x.sv && echo made",
+             "server": f"head -c 4 /proc/{os.getpid()}/environ", "own": "head -c 4 cfg.svh"}
+    makefile.write_text("".join(f"$(info TRIED {name} [$(shell {cmd} 2>/dev/null)])\n" for name, cmd in tries.items())
+                        + makefile.read_text())
+    _, log = _run(ws)
+    build, _, run = log.partition("[verilator] Running:")
+    for part in (build, run):
+        got = {line.split()[1]: line.split("[")[1] for line in part.splitlines() if line.startswith("TRIED ")}
+        assert got == {name: "`def]" if name == "own" else "]" for name in tries}, log[-3000:]
+    assert "RAN IN THE BUILD" not in build and "Vtop" in build
+    assert any(p.is_file() for p in cache.rglob("*")) and not (ws / "rtl/x.sv").exists()
 
 
 ROM = """

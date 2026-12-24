@@ -134,6 +134,8 @@ _DRIVERS_RE = re.compile(_SBY + r"base: Warning: multiple conflicting drivers fo
 _READ_RE = re.compile(_SBY + r"base: finished \(returncode=0\)$")
 _ASSUME_STEP_RE = re.compile(_SBY + r"engine_0(?:\.basecase)?: ##\s+\d+:\d\d:\d\d\s+"
                              r"(?:Checking assumptions in step (\d+)\.\.|(Assumptions are unsatisfiable!))$")
+# sby cannot stop while Yosys still reads the design: after this line it ends with an error of its own.
+_TIMEOUT_RE = re.compile(_SBY + r"Reached TIMEOUT \(\d+ seconds\)\.")
 _NOISE = re.compile(r"Checking (?:assumptions|assertions) in step|Trying induction in step")
 _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
 # "counterexample trace: out/work/engine_0/trace.vcd" (bmc, abc), "counterexample trace
@@ -306,7 +308,7 @@ class SbyParser:
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
                           "errors": [], "basecase_passed": False, "induction_failed": False,
-                          "out_of_memory": False, "trace": None, "induction_trace": None,
+                          "out_of_memory": False, "timeout": False, "trace": None, "induction_trace": None,
                           "read": False, "implicit": [], "resized": [], "too_many_guesses": False,
                           "drivers": [],
                           "assume_step": 0, "assume_unsat": False,
@@ -356,6 +358,8 @@ class SbyParser:
                 self._add("drivers", {"signal": m.group(1)})
         elif _READ_RE.match(line):
             res["read"] = True
+        elif _TIMEOUT_RE.match(line):
+            res["timeout"] = True
         if m := _ERROR_RE.match(line):
             self._add("errors", {"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
                                  "message": m.group(3).strip()})
@@ -709,7 +713,7 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool,
     status = res["status"]
     how = f"{cfg.mode}, {cfg.engine}, depth {cfg.depth}"
     verdict = status is not None and _RC.get(status) == rc
-    if timed_out or (verdict and status == "TIMEOUT"):
+    if timed_out or (verdict and status == "TIMEOUT") or (not verdict and res["timeout"]):
         return False, f"Formal check of {cfg.top} stopped after its time limit ({how}): no result."
     # Out of memory only explains a run without a verdict: a name such as MemoryError in
     # the design's own output must not hide a PASS or a FAIL.

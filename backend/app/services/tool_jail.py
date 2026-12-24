@@ -10,11 +10,11 @@ read in chunks with line and count caps, and the run directory is removed afterw
 import asyncio
 import contextlib
 import errno
+import itertools
 import logging
 import os
 import re
 import secrets
-import shutil
 import stat
 import sys
 import time
@@ -289,47 +289,70 @@ async def run_directory(root: Path, build_dir: str, run_id: str, subdirs: tuple[
             await to_thread_to_the_end(remove_tree, run_dir)
 
 
-def _unlock_dirs(parent_fd: int, name: str, depth: int = 0) -> None:
-    """chmod 0700 the directory name under parent_fd and every directory below it (what a
-    run made unreadable), through fds: a link is never followed. One fd stays open per
-    level while it recurses."""
+def _open_dir(parent_fd: int, name: str) -> int | None:
+    """An fd of the directory name under parent_fd, made readable and writable first (a run can
+    make it neither). None for anything else, also for a link."""
     try:
-        pfd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
+        pfd = os.open(name, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent_fd)
     except OSError:
-        return
+        return None
     try:
-        if not stat.S_ISDIR(os.fstat(pfd).st_mode):
-            return
         # An O_PATH fd cannot be fchmod-ed; its /proc entry names exactly that directory.
         proc = f"/proc/self/fd/{pfd}"
         os.chmod(proc, 0o700)
-        dfd = os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        return os.open(proc, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     except OSError:
-        return
+        return None
     finally:
         os.close(pfd)
-    try:
-        with os.scandir(dfd) as entries:
-            children = [e.name for e in entries if e.is_dir(follow_symlinks=False)]
-        if depth < 256:
-            for child in children:
-                _unlock_dirs(dfd, child, depth + 1)
-    finally:
-        os.close(dfd)
+
+
+def _empty(top: int) -> None:
+    """Remove all that is in the directory top. A directory further down is first moved up into
+    top: what a run made can be nested deeper than a function can call itself, or a path be long."""
+    tag, moved = secrets.token_hex(8), itertools.count()
+    todo: list[str | None] = [None]  # top, then the directories in it
+    while todo:
+        name = todo.pop()
+        fd = top if name is None else _open_dir(top, name)
+        if fd is None:
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                found = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
+            for child, is_dir in found:
+                with contextlib.suppress(OSError):  # it stays, and is told of at the end
+                    if not is_dir:
+                        os.unlink(child, dir_fd=fd)
+                    elif fd == top:
+                        todo.append(child)
+                    elif (child_fd := _open_dir(fd, child)) is not None:  # one that is read-only cannot be moved
+                        os.close(child_fd)
+                        up = f"{tag}-{next(moved)}"
+                        os.rename(child, up, src_dir_fd=fd, dst_dir_fd=top)
+                        todo.append(up)
+        finally:
+            if name is not None:
+                os.close(fd)
+        if name is not None:
+            with contextlib.suppress(OSError):
+                os.rmdir(name, dir_fd=top)
 
 
 def remove_tree(path: Path) -> None:
-    """Remove a run directory, also what the run made unreadable (chmod 000); links are
-    removed, never followed (rmtree works through fds on Linux). A failure is logged,
-    not raised."""
+    """Remove a run directory, also what the run made unreadable (mode 000); links are removed,
+    never followed. A failure is logged, not raised."""
     with contextlib.suppress(OSError):
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            _unlock_dirs(parent, path.name)
+            if (top := _open_dir(parent, path.name)) is not None:
+                try:
+                    _empty(top)
+                finally:
+                    os.close(top)
+                os.rmdir(path.name, dir_fd=parent)
         finally:
             os.close(parent)
-    with contextlib.suppress(RecursionError):  # it calls itself for each level of directories
-        shutil.rmtree(path, ignore_errors=True)
     if os.path.lexists(path):
         logger.warning("could not remove run directory %s", path)
 

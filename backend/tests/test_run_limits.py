@@ -179,19 +179,24 @@ def test_the_user_can_stop_a_run_that_waits_or_goes_on(monkeypatch):
     def stop(client, run_id, **kwargs):
         return client.post(f"/api/runs/{run_id}/stop", **({"json": {}} | kwargs))
 
-    def ended(client, run_id):
-        for _ in range(100):
-            if result := client.get(f"/api/runs/{run_id}").json()["result"]:
-                return result
+    def wait_for(client, run_id, what):
+        for _ in range(250):
+            if got := client.get(f"/api/runs/{run_id}").json()[what]:
+                return got
             time.sleep(0.02)
-        raise AssertionError("the run goes on")
+        raise AssertionError(f"no {what}")
+
+    def ended(client, run_id):
+        return wait_for(client, run_id, "result")
+
+    def logs(client, run_id):
+        return wait_for(client, run_id, "logs")
 
     with TestClient(app) as client:
         sim = _SlotAdapter(asyncio.Semaphore(1))
         monkeypatch.setattr(controller, "run_service", RunService(_Registry(sim), workspace_dir="."))
         going, waiting = (client.post("/api/runs", json={"tool_id": "sim"}).json()["run_id"] for _ in range(2))
-        logs = {run_id: client.get(f"/api/runs/{run_id}").json()["logs"] for run_id in (going, waiting)}
-        assert logs[going] == ["compiling"] and logs[waiting][0].startswith("Waiting: 1 other")
+        assert logs(client, going) == ["compiling"] and logs(client, waiting)[0].startswith("Waiting: 1 other")
         for run_id in (waiting, going):
             assert stop(client, run_id).json() == {"run_id": run_id, "stopped": True}
             result = ended(client, run_id)
@@ -270,6 +275,24 @@ def test_the_agent_is_told_when_a_stopped_run_has_not_ended_yet(monkeypatch, by_
     why = "Stopped by the user" if by_user else "Stopped: it did not finish within 0.3 s. Look for a loop."
     assert told["ok"] is False and told["error"].startswith(why) and "have not ended yet" in told["error"]
     assert ("note" in told) is by_user and told["log_tail"] == "compiling"
+
+
+def test_a_run_that_ends_as_its_time_is_up_keeps_its_result(monkeypatch):
+    monkeypatch.setattr(tools, "EDA_TIMEOUT_SEC", 0.0)  # its time is up at once
+
+    async def scenario():
+        sim = _Adapter("sim")
+        sim.go.set()
+        service = RunService(_Registry(sim), workspace_dir=".")
+        run = service.start_run("sim")
+        while not run.task.done():
+            await asyncio.sleep(0)
+        assert not run.ended.is_set()  # that comes one step later
+        await tools._stop_run(service, run, "too slow")
+        return run.ended.is_set(), tools._format_run_output(run)
+
+    ended, told = asyncio.run(scenario())
+    assert ended and told["ok"] is True
 
 
 def _call(service, tool_id):

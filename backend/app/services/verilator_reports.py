@@ -230,9 +230,8 @@ def parse_coverage(report: str, base: Path, workspace: Path) -> dict:
     }
 
 
-def read_coverage(tb_dir: Path, workspace: Path) -> tuple[dict | None, list[str]]:
-    """The coverage of the simulation that just ran in tb_dir, and log lines about it."""
-    dat = next(tb_dir.rglob("coverage.dat"), None)
+def read_coverage(dat: Path | None, tb_dir: Path, workspace: Path) -> tuple[dict | None, list[str]]:
+    """The coverage in dat, which the simulation in tb_dir wrote, and log lines about it."""
     if dat is None:
         return None, ["", ("[coverage] No coverage: the simulation wrote no coverage.dat. The testbench's "
                            "Makefile must give Verilator --coverage when RTL_COVERAGE is 1.")]

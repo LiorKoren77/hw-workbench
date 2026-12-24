@@ -210,8 +210,9 @@ def _log_tail(run: RunState) -> str:
 
 async def _stop_run(run_service: RunService, run: RunState, why: str) -> None:
     """Cancel the run and wait (bounded) until its process groups are dead."""
-    if run_service.cancel_run(run.run_id, why) is not None:
-        await _set_within(run.ended, STOP_WAIT_SEC)
+    run_service.cancel_run(run.run_id, why)
+    # Also if it is done: a run that ends just now has its result a moment later.
+    await _set_within(run.ended, STOP_WAIT_SEC)
 
 
 def _format_run_output(run: RunState) -> dict[str, Any]:

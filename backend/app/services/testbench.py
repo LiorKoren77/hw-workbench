@@ -39,7 +39,11 @@ MAX_FILES = 2000
 MAX_BYTES = 256 * 1024 * 1024
 MAX_PYTHON_BYTES = 1024 * 1024  # of one file, and of all together: the check takes seconds for it
 # What a simulation writes, so an earlier one's is not copied.
-_OUTPUT_RE = re.compile(r"results\.xml|coverage\.(?:dat|info)|.+\.(?:fst|vcd|fst\.hier)")
+_OUTPUT_RE = re.compile(r"results\.xml|coverage\.(?:dat|info)|.+\.(?:fst|vcd|fst\.hier)", re.DOTALL)
+# What is kept of a run. It goes into logs, results and the workspace, so only with a plain name.
+_KEPT_RE = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.+-]*/)*(?:coverage\.dat|[A-Za-z0-9_][A-Za-z0-9_.+-]*\.(?:fst|vcd))")
+MAX_WAVES = 8
+MAX_WALKED = 20_000  # files and directories that are looked at to find them
 _COMPILED_PYTHON = tuple(s for s in importlib.machinery.all_suffixes() if s != ".py")
 
 
@@ -77,6 +81,18 @@ class Copied:
     left_out: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class Outputs:
+    coverage: Path | None = None
+    waves: list[Path] = field(default_factory=list)  # .fst before .vcd
+    not_kept: int = 0
+
+
+def _shown(path: str) -> str:
+    """path for a log or a result: some file names are not text, or have a line end in them."""
+    return path if path.isprintable() else ascii(path)
+
+
 def copy_testbench(root: Path, rel: str, into: Path, unchecked_python: bool = False,
                    stop: threading.Event | None = None) -> Copied:
     """Copy the directory root/rel to into, without hidden files, outputs of a run and compiled
@@ -92,7 +108,7 @@ def copy_testbench(root: Path, rel: str, into: Path, unchecked_python: bool = Fa
                 dirs.remove(name)
             elif (Path(here) / name).is_symlink():
                 dirs.remove(name)
-                copied.left_out[f"{rel}/{inside / name}"] = "a link to a directory"
+                copied.left_out[_shown(f"{rel}/{inside / name}")] = "a link to a directory"
         dirs.sort()
         (into / inside).mkdir(exist_ok=True)
         for name in sorted(names):
@@ -100,10 +116,15 @@ def copy_testbench(root: Path, rel: str, into: Path, unchecked_python: bool = Fa
                 raise InterruptedError
             if name.startswith(".") or _OUTPUT_RE.fullmatch(name):
                 continue
-            shown = f"{rel}/{inside / name}"
-            source = (Path(here) / name).resolve() if (Path(here) / name).is_symlink() else Path(here) / name
+            shown = _shown(f"{rel}/{inside / name}")
+            linked = (Path(here) / name).is_symlink()
+            source = (Path(here) / name).resolve() if linked else Path(here) / name
             if not source.is_relative_to(root):
                 copied.left_out[shown] = "a link to outside the workspace"
+                continue
+            real = source.relative_to(root).parts
+            if linked and (real[0] == "build" or any(p.startswith(".") for p in real)):
+                copied.left_out[shown] = "a link to a hidden file, or to a file of another run"
                 continue
             if copied.files >= MAX_FILES:
                 raise TestbenchError(f"{rel}/ has more than {MAX_FILES} files.")
@@ -114,17 +135,17 @@ def copy_testbench(root: Path, rel: str, into: Path, unchecked_python: bool = Fa
                 continue
             try:
                 if check:
-                    data = read_beneath(root, from_root, python_left)
+                    data = read_beneath(root, from_root, min(python_left, left))
                     python_left -= len(data)
+                    left -= len(data)
                     if why := _refusal(shown, data):
                         copied.left_out[shown] = why
                         continue
                     (into / inside / name).write_bytes(data)
-                    left -= len(data)
                 else:
                     left -= copy_beneath(root, from_root, into / inside / name, left)
             except TooLarge as exc:
-                what, limit = ("Python files", MAX_PYTHON_BYTES) if check else ("files", MAX_BYTES)
+                what, limit = ("Python files", MAX_PYTHON_BYTES) if check and python_left <= left else ("files", MAX_BYTES)
                 raise TestbenchError(f"The {what} in {rel}/ have more than {limit // 2**20} MiB in all.") from exc
             except ValueError as exc:
                 copied.left_out[shown] = str(exc)
@@ -169,6 +190,28 @@ def clear_outputs(root: Path, rel: str) -> None:
         for name in names:
             if _OUTPUT_RE.fullmatch(name):
                 (Path(here) / name).unlink(missing_ok=True)
+
+
+def outputs(stage: Stage) -> Outputs:
+    """The coverage and the waveforms that the simulation wrote; of several, those in the testbench's
+    own directory first. It can have written anything, so the search has an end."""
+    found: list[Path] = []
+    seen = strange = 0
+    for here, dirs, names in os.walk(stage.tb):  # which does not follow links, nor call itself
+        for name in names:
+            if name == "coverage.dat" or name.endswith((".fst", ".vcd")):
+                path = Path(here) / name
+                if _KEPT_RE.fullmatch(path.relative_to(stage.tb).as_posix()) and not path.is_symlink() and path.is_file():
+                    found.append(path)
+                else:
+                    strange += 1
+        seen += len(dirs) + len(names)
+        if seen > MAX_WALKED:
+            break
+    found.sort(key=lambda p: (p.suffix == ".vcd", len(p.parts), p.as_posix()))
+    waves = [p for p in found if p.name != "coverage.dat"]
+    return Outputs(next((p for p in found if p.name == "coverage.dat"), None), waves[:MAX_WAVES],
+                   strange + len(waves[MAX_WAVES:]))
 
 
 def publish(stage: Stage, source: Path, root: Path, rel: str) -> None:

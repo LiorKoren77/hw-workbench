@@ -50,9 +50,10 @@ UNSHARE_ARGS = ("--net", "--ipc", "--pid", "--fork", "--kill-child", "--map-root
 MAX_FILE_BYTES = 1024**3
 
 
-def _with_limits(cmd: list[str]) -> list[str]:
+def _with_limits(cmd: list[str], memory_cap: int | None = None) -> list[str]:
     if shutil.which("prlimit"):
-        return ["prlimit", f"--fsize={MAX_FILE_BYTES}", "--core=0", "--", *cmd]
+        cap = [f"--as={memory_cap}"] if memory_cap else []
+        return ["prlimit", f"--fsize={MAX_FILE_BYTES}", *cap, "--core=0", "--", *cmd]
     return cmd
 
 
@@ -70,13 +71,14 @@ def _unshare_works() -> bool:
     return probe.returncode == 0
 
 
-def without_network(cmd: list[str]) -> list[str]:
+def without_network(cmd: list[str], memory_cap: int | None = None) -> list[str]:
     """Wrap cmd so it runs with no network access (loopback only, and it is down), in its
-    own PID and IPC namespaces, with a per-file size limit."""
+    own PID and IPC namespaces, with a per-file size limit, and with memory_cap bytes of address
+    space for each of its processes."""
     if _unshare_works():
-        return ["unshare", *UNSHARE_ARGS, "--", *_with_limits(cmd)]
+        return ["unshare", *UNSHARE_ARGS, "--", *_with_limits(cmd, memory_cap)]
     if os.getenv(ALLOW_NETWORK_ENV) == "1":
-        return _with_limits(cmd)
+        return _with_limits(cmd, memory_cap)
     raise SandboxError(
         f"Cannot isolate the tool from the network: `unshare {' '.join(UNSHARE_ARGS)}` is not "
         f"available. Enable unprivileged user namespaces, or set {ALLOW_NETWORK_ENV}=1 to run "

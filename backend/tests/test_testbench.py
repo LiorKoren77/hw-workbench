@@ -91,7 +91,10 @@ def test_a_link_is_followed_only_to_a_file_of_the_workspace(ws, stage, tmp_path)
     (ws / "data").mkdir()
     (ws / "data/rom.hex").write_text("02\n")
     (ws / "data/bad.py").write_text("import os\n")
-    links = {"in.hex": "../data/rom.hex", "bad.py": "../data/bad.py", "out.txt": tmp_path / "secret",
+    (ws / ".env").write_text("KEY=1")
+    (ws / "build/formal/r1").mkdir(parents=True)
+    (ws / "build/formal/r1/rom.hex").write_text("03")
+    links = {"env.txt": "../.env", "run.hex": "../build/formal/r1/rom.hex", "in.hex": "../data/rom.hex", "bad.py": "../data/bad.py", "out.txt": tmp_path / "secret",
              "etc.txt": "/etc/passwd", "gone.txt": "nowhere", "dir": "../data", "etc": "/etc"}
     for name, target in links.items():
         (ws / "tb" / name).symlink_to(target)
@@ -122,6 +125,43 @@ def test_a_testbench_that_is_too_large_is_not_run(ws, stage, monkeypatch, limit,
         (ws / "tb" / name).write_text("#" * 600_000)
     with pytest.raises(TestbenchError, match=message):
         copy_testbench(ws, "tb", stage.tb)
+
+
+def test_no_file_name_ends_a_line_of_the_log(ws, stage):
+    (ws / "tb/a\nb.py").write_text("import os")
+    (ws / "tb" / os.fsdecode(b"\xff.py")).write_text("import os")
+    left = copy_testbench(ws, "tb", stage.tb).left_out
+    assert len(left) == 2 and all(name.isprintable() and name.encode() for name in left)
+
+
+def test_what_is_kept_of_a_run(stage):
+    made = ("dump.fst", "a.vcd", "sub/coverage.dat", "sub/x.fst", "sub/deep/a.fst")
+    refused = (".fst", ".h.fst", "a\nb.fst", "a b.fst", ".sub/a.fst", os.fsdecode(b"\xff.fst"))
+    for name in (*made, *refused, "results.xml", "notes.txt"):
+        (stage.tb / name).parent.mkdir(parents=True, exist_ok=True)
+        (stage.tb / name).write_text("x")
+    (stage.tb / "link.fst").symlink_to("/etc/passwd")
+    (stage.tb / "dir.fst").mkdir()
+    os.mkfifo(stage.tb / "fifo.fst")
+    kept = testbench.outputs(stage)
+    assert [p.relative_to(stage.tb).as_posix() for p in kept.waves] == ["dump.fst", "sub/x.fst", "sub/deep/a.fst", "a.vcd"]
+    assert kept.coverage == stage.tb / "sub/coverage.dat"
+    assert kept.not_kept == len(refused) + 2  # the link and the FIFO
+    (stage.tb / "coverage.dat").write_text("x")
+    for i in range(20):
+        (stage.tb / f"many{i}.fst").write_text("x")
+    kept = testbench.outputs(stage)
+    assert kept.coverage == stage.tb / "coverage.dat" and len(kept.waves) == testbench.MAX_WAVES
+
+
+def test_the_search_for_what_is_kept_has_an_end(stage, monkeypatch):
+    monkeypatch.setattr(testbench, "MAX_WALKED", 50)
+    for i in range(30):
+        (stage.tb / f"d{i:02}").mkdir()
+        for j in range(5):
+            (stage.tb / f"d{i:02}/{j}.fst").write_text("x")
+    kept = testbench.outputs(stage)
+    assert 0 < len(kept.waves) + kept.not_kept < 40
 
 
 def test_the_copy_stops_when_it_is_told_to(ws, stage):

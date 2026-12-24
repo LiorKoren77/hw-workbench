@@ -20,6 +20,7 @@ kernel without Landlock makes it exit with LANDLOCK_UNAVAILABLE before CMD runs:
 runs CMD unconfined. Standard library only: it runs as a script, before the app's imports.
 """
 
+import contextlib
 import ctypes
 import os
 import stat
@@ -162,6 +163,13 @@ def keep_metadata() -> None:
         _fail(f"the seccomp filter was refused (errno {ctypes.get_errno()})", 1)
 
 
+def end_first() -> None:
+    """When the memory of the container runs out, the kernel ends a process by its size: make it
+    take this one, or what it starts, and not the server."""
+    with contextlib.suppress(OSError), open("/proc/self/oom_score_adj", "w") as f:
+        f.write("1000")
+
+
 def main(argv: list[str]) -> None:
     paths: list[tuple[str, str]] = []
     i = 0
@@ -174,6 +182,7 @@ def main(argv: list[str]) -> None:
     cmd = argv[i + 1:]
     if not cmd:
         _fail("no command given", 2)
+    end_first()
     try:
         restrict(paths)
     except OSError as exc:

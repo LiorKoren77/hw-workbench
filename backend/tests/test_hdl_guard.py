@@ -727,7 +727,7 @@ def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=(), top="rtl/top.sv"):
         seen["lib_dirs"] = lib_dirs
         return []
 
-    async def spawn(self, stage, cmd, build, lib):
+    async def spawn(self, stage, cmd, build, lib, cached):
         seen["cmd"] = cmd
         raise FileNotFoundError("make")
 
@@ -787,8 +787,9 @@ def test_the_two_steps_of_a_simulation_reach_only_what_they_need(monkeypatch, tm
     monkeypatch.setattr(verilator_sim, "spawn_contained", spawn)
     monkeypatch.setattr(verilator_sim, "verilator_files", lambda: [Path("/usr"), Path("/opt/verilator")])
     monkeypatch.setattr(verilator_sim.shutil, "which", lambda name, path=None: ccache)
-    for build in (True, False):
-        asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(stage, ["make", "-C", "tb"], build, lib))
+    monkeypatch.setenv("PYTHONPATH", ".")
+    for build, cached in ((True, True), (False, True), (True, False)):
+        asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(stage, ["make", "-C", "tb"], build, lib, cached))
 
     def reach(cmd):
         assert cmd[0] == "unshare" and cmd[3] == landlock_exec.__file__
@@ -796,7 +797,7 @@ def test_the_two_steps_of_a_simulation_reach_only_what_they_need(monkeypatch, tm
         assert inner == ["make", "-C", "tb"]
         return {flag: {p for f, p in zip(jail[::2], jail[1::2]) if f == flag} for flag in ("--ro", "--rw", "--cache")}
 
-    (build_cmd, build_kw), (run_cmd, run_kw) = calls
+    (build_cmd, build_kw), (run_cmd, run_kw), (unchecked_cmd, unchecked_kw) = calls
     tools = {"/usr", "/opt/verilator", sys.prefix, sys.base_prefix}
     own = {str(stage.tb), str(stage.tmp), "/dev/null"}
     assert reach(build_cmd) == {"--ro": tools | {str(stage.design), str(lib)}, "--rw": own | {str(stage.build)},
@@ -805,12 +806,15 @@ def test_the_two_steps_of_a_simulation_reach_only_what_they_need(monkeypatch, tm
     assert reach(run_cmd) == {"--ro": tools | {str(stage.design), str(stage.build)}, "--rw": own, "--cache": set()}
     # In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command line
     # it would replace the Makefile's.
-    env = {**sandbox.tool_env(), "EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp),
-           "PWD": str(stage.tb)}
+    env = {k: v for k, v in sandbox.tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+    env |= {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb)}
     cache = {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(tmp_path / "cc"),
              "CCACHE_TEMPDIR": str(tmp_path / "cc/tmp")} if ccache else {}
     assert build_kw["env"] == env | {"PYTHONSAFEPATH": "1"} | cache  # and still no secrets
     assert run_kw["env"] == env
+    # Python that nobody checked does not get near the cache that other runs trust.
+    assert reach(unchecked_cmd) == reach(build_cmd) | {"--cache": set()}
+    assert unchecked_kw["env"] == env | {"PYTHONSAFEPATH": "1"}
 
 
 def test_sim_refuses_a_source_name_make_would_split(tmp_path, monkeypatch):
@@ -830,7 +834,7 @@ def _lint_cmd(tmp_path, monkeypatch, params):
         raise FileNotFoundError("verilator")
 
     monkeypatch.setattr(verilator_lint, "bsc_verilog_lib", lambda: Path("/opt/bsc/lib/Verilog"))
-    monkeypatch.setattr(verilator_lint, "without_network", lambda c: c)
+    monkeypatch.setattr(verilator_lint, "without_network", lambda c, cap: c)
     monkeypatch.setattr(verilator_lint, "verilator_jail", lambda c, ro, rw: c)
     monkeypatch.setattr(verilator_lint, "spawn_contained", spawn)
 
@@ -839,6 +843,30 @@ def _lint_cmd(tmp_path, monkeypatch, params):
 
     asyncio.run(go())
     return seen["cmd"]
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+def test_a_design_that_takes_too_much_memory_is_said_to(tmp_path, monkeypatch):
+    from app.adapters import verilator_lint
+
+    ws, tb = _workspace(tmp_path)
+    (ws / "rtl/huge.sv").write_text("""module leaf_ #(parameter N = 0) (input logic [63:0] a, output logic [63:0] b);
+        assign b = a * 64'(N); endmodule
+        module huge(input logic [63:0] a, output logic [63:0] q [0:299][0:299]);
+        for (genvar i = 0; i < 300; i++) begin : g for (genvar j = 0; j < 300; j++) begin : h
+            leaf_ #(.N(i * 300 + j)) u(.a, .b(q[i][j])); end end endmodule""")
+    monkeypatch.setattr(hdl_guard, "PARSE_MEMORY_BYTES", 128 * 2**20)
+    monkeypatch.setattr(verilator_lint, "MEMORY_CAP_BYTES", 128 * 2**20)
+    (problem,) = _check(ws, tb)
+    assert "too large to check: Verilator needs more than 128 MB" in problem
+
+    async def lint():
+        return [x async for x in verilator_lint.VerilatorLintAdapter().run("r1", str(ws), {})][-1]
+
+    res = asyncio.run(lint())
+    assert res.status == "failed" and res.summary.startswith("Lint did not finish: the design needs more than 128 MB")
+    assert res.summary in [d.message for d in res.diagnostics]
 
 
 def test_lint_searches_rtl_gen_and_bsc_library(tmp_path, monkeypatch):

@@ -464,6 +464,47 @@ def test_a_jailed_tool_cannot_change_a_file_s_metadata(tmp_path):
     assert os.listxattr(rw) == []
 
 
+@needs_landlock
+def test_the_kernel_ends_a_tool_before_the_server_when_memory_runs_out(tmp_path):
+    proc = subprocess.Popen(jailed(["/bin/sh", "-c", "echo; read x"], [Path("/usr"), Path("/bin"), Path("/lib"),
+                            *(p for p in (Path("/lib64"),) if p.exists())], []),
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        assert proc.stdout.readline() == b"\n"
+        assert Path(f"/proc/{proc.pid}/oom_score_adj").read_text().strip() == "1000"
+    finally:
+        proc.communicate(b"\n", timeout=10)
+
+
+@needs_landlock
+def test_a_cache_directory_is_written_but_no_program_is_run_from_it(tmp_path):
+    cache, rw, ro = tmp_path / "cache", tmp_path / "rw", tmp_path / "ro"
+    for d in (cache, rw, ro):
+        (d / "sub").mkdir(parents=True)
+        (d / "f").write_text("x")
+    shutil.copy("/bin/true", cache / "prog")
+    code = textwrap.dedent(f"""
+        import os
+        def attempt(f):
+            try:
+                f(); return "allowed"
+            except OSError:
+                return "denied"
+        cache, rw, ro = {str(cache)!r}, {str(rw)!r}, {str(ro)!r}
+        print(attempt(lambda: os.rename(cache + "/f", cache + "/sub/f")))
+        print(attempt(lambda: os.symlink("x", cache + "/link")))
+        print(attempt(lambda: os.rename(rw + "/f", rw + "/sub/f")))
+        print(attempt(lambda: os.symlink("x", rw + "/link")))
+        print(attempt(lambda: os.rename(cache + "/sub/f", ro + "/f2")))
+        print(attempt(lambda: os.execv(cache + "/prog", ["prog"])))
+    """)
+    libs = [Path(sys.base_prefix), Path(sys.prefix), Path("/usr"), ro]
+    r = subprocess.run(jailed([sys.executable, "-I", "-S", "-c", code], libs, [rw], [cache]),
+                       capture_output=True, text=True, check=False, timeout=30)
+    first = "allowed" if _landlock_abi() >= 2 else "denied"  # moving between directories came with ABI 2
+    assert r.returncode == 0 and r.stdout.split() == [first, "allowed"] + ["denied"] * 4, r
+
+
 def test_bsc_landlock_wrapper_fails_closed(tmp_path, monkeypatch):
     """Without Landlock the wrapper exits 97 and never runs the command."""
     marker = tmp_path / "ran"

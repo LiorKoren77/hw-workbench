@@ -4,6 +4,8 @@ services:
     build: ..
     restart: unless-stopped
     mem_limit: 1500m
+    # The same, so none of it is swap: a tool that needs more is ended, and does not make the VM slow.
+    memswap_limit: 1500m
     # Caps processes and threads in the container: a fork bomb in a simulation cannot take
     # the VM down.
     pids_limit: 512

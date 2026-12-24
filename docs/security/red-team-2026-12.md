@@ -89,9 +89,9 @@ its own namespace, the kernel kills everything left in it when it exits, and out
 processes cannot be named. `tools.yaml` is root-owned in the image. Compose sets
 `pids_limit: 512`.
 
-**Not capped:** the total disk and memory one run can use. The sandbox can still read
-world-readable files in the container; none of them hold secrets (the env files live on
-the VM, outside the container).
+**Not capped then:** the total disk and memory one run can use, and the sandbox could still read
+world-readable files in the container; none of them held secrets (the env files live on
+the VM, outside the container). Memory and files are covered since the second pass below.
 
 ### F4 (Low, accepted): one workspace for every demo visitor
 
@@ -196,3 +196,32 @@ The demo link opened from LinkedIn showed `ERR_HTTP_RESPONSE_CODE_FAILURE`. In-a
 browsers cannot show the basic-auth dialog, and the 401 had an empty body. Caddy now sends
 a short page with the 401 (open in Chrome or Safari, or request access); the login
 challenge is unchanged, so normal browsers still show the dialog.
+
+## Second pass (2026-12-24): simulations, bsc, SymbiYosys and the solvers
+
+**Method:** the tools' adapters called directly in a throwaway container with the production limits
+(1500 MB, 512 processes, the seccomp profile), with hostile inputs, and where a check refuses an
+input also with that check switched off, to see what is behind it.
+
+| Attack | Result |
+|---|---|
+| A testbench that runs freely: files of the workspace, the app, `/etc`, `/proc`, the network, signals to the server, its own program, the compiler's cache, links, a program of its own (21 attempts) | **Before: the workspace and all readable files were open to it.** Now only its own copy of the testbench is (`tests/test_simulation_jail.py`) |
+| The same from the build (`$(shell ...)` in a Makefile) | nothing outside the copy |
+| `$readmemh` with a name that only the real top module gives | file not found: outside the copy |
+| Four lints at once of a design with 500,000 instances | **Before: memory full, swapping for more than 150 s.** Now ended in 3 s with a message |
+| A test that takes 4 GB, a design with a 3 GB memory | the kernel ends the simulation; the server and the next run are fine |
+| bsc: file handles during elaboration, with the source check off | permission denied |
+| bsc: endless recursion, 2^30 registers, 1,500 rules that conflict | ended by its step, heap and time limits |
+| bsc: text in a `$display` that tries to end the string | escaped by bsc |
+| SymbiYosys: paths and top names with line ends, spaces, `;`, `..`, options | refused |
+| SymbiYosys: a `$display` that prints a forged `DONE (PASS)` line, with line ends, carriage returns and Unicode line ends | never a PASS; some control characters make sby stop without a result |
+| Multiplier proofs, a design too large to elaborate | ended by the time limit, nothing left running |
+
+**Also fixed:** `sby` ends with an error of its own when its time is up while the design is still
+being read; the result now says that the time limit was reached.
+
+**What it changes for a testbench:** it sees only its own directory and the design. A Makefile that
+includes `../something`, or sets `SIM_BUILD` with `override`, no longer works. `$readmem` may take
+its file name from a parameter now, because a simulation cannot read any other file.
+
+**Not capped:** the total disk one run can use (1 GiB for each file; it is freed when the run ends).

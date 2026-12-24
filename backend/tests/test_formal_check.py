@@ -673,6 +673,19 @@ def test_out_of_memory_is_explained(tmp_path, fake_sby):
     assert res.status == "failed" and "ran out of memory" in res.summary and "768 MB" in res.summary
 
 
+def test_a_time_limit_while_the_design_is_read_is_explained(tmp_path, fake_sby):
+    """sby then ends with an error of its own."""
+    _counter(tmp_path)
+    end = _sby("Reached TIMEOUT (230 seconds). Terminating all subprocesses.", "base: terminating process")
+    fake_sby(FakeProc([end, b"AttributeError: 'NoneType' object has no attribute 'hierarchy'\n"], rc=1))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "stopped after its time limit" in res.summary
+    # What the design prints does not count.
+    fake_sby(FakeProc([_sby("base: Reached TIMEOUT (230 seconds). Terminating all subprocesses.")], rc=1))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed" and "did not report a result" in res.summary
+
+
 def test_errors_become_diagnostics(tmp_path, fake_sby):
     _counter(tmp_path)
     fake_sby(FakeProc([_sby("base: rtl/counter.sv:3: ERROR: syntax error, unexpected TOK_ID",
@@ -1127,7 +1140,7 @@ def test_what_a_killed_server_left_is_removed_by_a_later_run(tmp_path):
 
 
 @pytest.mark.parametrize(("broken", "error"), [
-    ("remove_leftovers", OSError("no")), ("_unlock_dirs", OSError("no")), ("shutil.rmtree", RecursionError("no"))])
+    ("remove_leftovers", OSError("no")), ("_empty", OSError("no"))])
 def test_a_directory_that_cannot_be_removed_stops_no_run(tmp_path, monkeypatch, caplog, broken, error):
     """Neither one that an earlier run left nor the run's own, whose result counts."""
     left = tmp_path / "build/formal/r1-0123abcd"
@@ -1144,7 +1157,27 @@ def test_a_directory_that_cannot_be_removed_stops_no_run(tmp_path, monkeypatch, 
     with monkeypatch.context() as m:
         m.setattr(f"app.services.tool_jail.{broken}", fail)
         assert asyncio.run(run())
-    assert ("could not remove" in caplog.text) == (broken == "shutil.rmtree")
+    assert ("could not remove" in caplog.text) == (broken == "_empty")
+
+
+def test_a_run_directory_of_any_depth_is_removed(tmp_path):
+    """A simulation can make directories deeper than Python's functions can call themselves, in a
+    path that is longer than the kernel takes, and with no rights for anybody."""
+    run = tmp_path / "run"
+    (run / "sub").mkdir(parents=True)
+    fd = os.open(run / "sub", os.O_RDONLY)
+    for i in range(1500):
+        os.mkdir("directory", dir_fd=fd)
+        if i % 100 == 0:
+            os.close(os.open(f"file{i}", os.O_CREAT | os.O_WRONLY, dir_fd=fd))
+        below = os.open("directory", os.O_RDONLY, dir_fd=fd)
+        os.fchmod(fd, 0)
+        os.close(fd)
+        fd = below
+    os.close(fd)
+    before = _open_fds()
+    tool_jail.remove_tree(run)
+    assert not run.exists() and _open_fds() == before
 
 
 def test_new_run_dir_refuses_a_link_anywhere_on_the_path(tmp_path):
@@ -1174,7 +1207,7 @@ def test_a_closed_simulation_is_killed_before_it_gives_up_the_slot(tmp_path, mon
     proc = FakeProc([b"compiling\n", None], hang=True)
     seen = {}
 
-    async def spawn(self, stage, cmd, build, lib):
+    async def spawn(self, stage, cmd, build, lib, cached):
         return proc
 
     async def killed(p, grace=0):
