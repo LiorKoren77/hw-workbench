@@ -34,7 +34,7 @@ from app.services.run_service import (
     RunState,
     TooManyRuns,
 )
-from app.services.sandbox import KILL_GRACE_SEC
+from app.services.sandbox import KILL_GRACE_SEC, to_the_end
 
 
 class _Adapter:
@@ -143,11 +143,11 @@ def test_a_run_that_does_not_end_is_stopped_for_the_user_too(monkeypatch):
     """Nobody waits for a run from the page: it would keep the slot for ever."""
     async def scenario():
         sim = _SlotAdapter(asyncio.Semaphore(1))
-        sim.time_limit_s = 0.4
+        sim.time_limit_s = 1.0
         service = RunService(_Registry(sim), workspace_dir=".")
         first, second = service.start_run("sim"), service.start_run("sim")
         await asyncio.wait_for(first.ended.wait(), 5)
-        await asyncio.sleep(0.2)  # the wait for the slot does not count for the second one
+        await asyncio.sleep(0.1)  # the wait for the slot does not count for the second one
         assert second.started.is_set() and not second.ended.is_set()
         sim.go.set()
         await asyncio.wait_for(second.ended.wait(), 5)
@@ -157,7 +157,7 @@ def test_a_run_that_does_not_end_is_stopped_for_the_user_too(monkeypatch):
 
     first, second, told = asyncio.run(scenario())
     assert (first.result.status, first.result.summary) == (
-        "failed", "Stopped: it did not finish within 0.4 s. Look for a loop.")
+        "failed", "Stopped: it did not finish within 1 s. Look for a loop.")
     assert first.logs == ["compiling"] and second.result.status == "passed"
     assert told["ok"] is False and told["summary"] == first.result.summary and told["log_tail"] == "compiling"
     assert "note" not in told
@@ -190,12 +190,13 @@ def test_the_user_can_stop_a_run_that_waits_or_goes_on(monkeypatch):
         sim = _SlotAdapter(asyncio.Semaphore(1))
         monkeypatch.setattr(controller, "run_service", RunService(_Registry(sim), workspace_dir="."))
         going, waiting = (client.post("/api/runs", json={"tool_id": "sim"}).json()["run_id"] for _ in range(2))
+        logs = {run_id: client.get(f"/api/runs/{run_id}").json()["logs"] for run_id in (going, waiting)}
+        assert logs[going] == ["compiling"] and logs[waiting][0].startswith("Waiting: 1 other")
         for run_id in (waiting, going):
             assert stop(client, run_id).json() == {"run_id": run_id, "stopped": True}
             result = ended(client, run_id)
             assert result["status"] == "failed" and result["summary"].startswith("Stopped by the user")
             assert stop(client, run_id).json() == {"run_id": run_id, "stopped": False}
-        assert ended(client, going)["summary"].startswith("Stopped by the user")  # the first reason stays
         assert stop(client, "00000000").status_code == 404
         assert stop(client, going, headers={"Origin": "https://evil.example"}).status_code == 403
         assert client.post(f"/api/runs/{going}/stop", content="").status_code == 415
@@ -213,6 +214,62 @@ def test_the_agent_is_told_that_the_user_stopped_its_run():
     told = asyncio.run(scenario())
     assert told["ok"] is False and told["summary"].startswith("Stopped by the user")
     assert "Do not start it again" in told["note"]
+
+
+def test_a_run_that_has_its_result_is_no_longer_stopped():
+    """It only cleans up: "stopped by the user" would contradict its result."""
+    class Slow(_Adapter):
+        async def run(self, run_id, workspace_dir, params):
+            async for item in super().run(run_id, workspace_dir, params):
+                yield item
+            await asyncio.sleep(0.2)
+
+    async def scenario():
+        sim = Slow("sim")
+        sim.go.set()
+        service = RunService(_Registry(sim), workspace_dir=".")
+        run = service.start_run("sim")
+        while run.result is None:
+            await asyncio.sleep(0.01)
+        assert not run.ended.is_set() and service.stop_run(run.run_id) is False
+        await asyncio.wait_for(run.ended.wait(), 5)
+        return tools._format_run_output(run)
+
+    told = asyncio.run(scenario())
+    assert told["ok"] is True and "note" not in told
+
+
+@pytest.mark.parametrize("by_user", [True, False])
+def test_the_agent_is_told_when_a_stopped_run_has_not_ended_yet(monkeypatch, by_user):
+    monkeypatch.setattr(tools, "EDA_TIMEOUT_SEC", 0.3)
+    monkeypatch.setattr(tools, "STOP_WAIT_SEC", 0.1)
+    free = asyncio.Event()
+
+    class Slow(_Adapter):
+        async def run(self, run_id, workspace_dir, params):
+            try:
+                async for item in super().run(run_id, workspace_dir, params):
+                    yield item
+            finally:
+                await to_the_end(free.wait())
+
+    async def scenario():
+        service = RunService(_Registry(Slow("sim", lines=["compiling"])), workspace_dir=".")
+        call = asyncio.create_task(_call(service, "sim"))
+        while not service._runs or not (run := next(iter(service._runs.values()))).logs:
+            await asyncio.sleep(0.01)
+        if by_user:
+            assert service.stop_run(run.run_id)
+        told = await asyncio.wait_for(call, 5)
+        assert not run.ended.is_set()
+        free.set()
+        await asyncio.wait_for(run.ended.wait(), 5)
+        return told
+
+    told = asyncio.run(scenario())
+    why = "Stopped by the user" if by_user else "Stopped: it did not finish within 0.3 s. Look for a loop."
+    assert told["ok"] is False and told["error"].startswith(why) and "have not ended yet" in told["error"]
+    assert ("note" in told) is by_user and told["log_tail"] == "compiling"
 
 
 def _call(service, tool_id):
@@ -250,9 +307,10 @@ def test_waiting_for_another_run_is_not_a_test_that_hangs(monkeypatch):
 
     waited, run, hung = asyncio.run(scenario())
     assert waited["ok"] is False and waited["not_started"] and "says nothing about your files" in waited["error"]
-    assert "never ends" not in str(waited)
+    assert "did not finish" not in str(waited)
     assert run.ended.is_set() and "Waiting: 1 other simulation(s)" in run.logs[0]
-    assert "not_started" not in hung and "test that never ends" in hung["error"] and hung["log_tail"].endswith("compiling")
+    assert "not_started" not in hung and hung["log_tail"].endswith("compiling")
+    assert hung["summary"] == "Stopped: it did not finish within 0.2 s. Look for a loop."
 
 
 def test_a_run_waits_only_for_those_before_it():

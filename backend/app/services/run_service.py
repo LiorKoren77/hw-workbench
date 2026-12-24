@@ -179,6 +179,9 @@ class RunService:
 
     def stop_run(self, run_id: str) -> bool:
         """The user stops a run, their own or one of the agent. False if it had ended before."""
+        run = self._runs.get(run_id)
+        if run is None or run.result is not None:  # with a result, it only cleans up
+            return False
         why = "Stopped by the user before it ended, so this says nothing about the design."
         return self.cancel_run(run_id, why, by_user=True) is not None
 
@@ -231,5 +234,10 @@ class RunService:
     async def _limit_time(self, run: RunState, adapter: ToolAdapter) -> None:
         await run.started.wait()  # the wait for the slot does not count
         await asyncio.sleep(adapter.time_limit_s)
-        hint = f" {adapter.time_limit_hint}" if adapter.time_limit_hint else ""
-        self.cancel_run(run.run_id, f"Stopped: it did not finish within {adapter.time_limit_s:g} s.{hint}")
+        self.cancel_run(run.run_id, self.too_slow(run, adapter.time_limit_s))
+
+    def too_slow(self, run: RunState, seconds: float) -> str:
+        """The summary of a run that was stopped after this time."""
+        adapter = self._registry.get(run.tool_id)
+        hint = f" {adapter.time_limit_hint}" if adapter and adapter.time_limit_hint else ""
+        return f"Stopped: it did not finish within {seconds:g} s.{hint}"

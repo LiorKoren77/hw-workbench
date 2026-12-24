@@ -48,6 +48,7 @@ from app.services.sandbox import (
     kill_process_group,
     resolve_in_workspace,
     spawn_contained,
+    to_the_end,
     tool_env,
     without_network,
 )
@@ -349,7 +350,7 @@ class BscCompileAdapter(ToolAdapter):
         finally:
             # Also after a normal exit: without a PID namespace a child left behind could
             # still be writing in <run>/out while it is published.
-            await asyncio.shield(kill_process_group(proc))
+            await to_the_end(kill_process_group(proc))
         lines, dropped, timed_out = [shown(ln) for ln in out.lines], out.dropped, out.timed_out
         if dropped:
             yield f"[bsc] ({dropped} more output line(s) not shown)"

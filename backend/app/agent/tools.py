@@ -155,7 +155,7 @@ async def _run_eda_tool(
         if on_run_started:
             await on_run_started(run.run_id, name)
         if not await _set_within(run.started, EDA_QUEUE_SEC):
-            await _stop_run(run_service, run)
+            await _stop_run(run_service, run, "Not started: the server was busy.")
             return {
                 "ok": False,
                 "not_started": True,
@@ -171,17 +171,23 @@ async def _run_eda_tool(
         run_service.cancel_run(run.run_id)
         raise
     if not finished:
-        await _stop_run(run_service, run)
-        return {
-            "ok": False,
-            "run_id": run.run_id,
-            "status": "failed",
-            "error": f"Tool '{name}' did not finish within {EDA_TIMEOUT_SEC:g}s; the run and its "
-            "processes were killed. Check for a test that never ends (e.g. a loop with no exit "
-            "condition) or a missing timeout in the testbench.",
-            "log_tail": _log_tail(run),
-        }
+        why = run_service.too_slow(run, EDA_TIMEOUT_SEC)
+        await _stop_run(run_service, run, why)
+        if not run.ended.is_set():
+            return {
+                "ok": False,
+                "run_id": run.run_id,
+                "status": "failed",
+                "error": f"{run.stopped or why} Its processes have not ended yet, so it still keeps the server busy.",
+                "log_tail": _log_tail(run),
+            } | _stopped_note(run)
     return _format_run_output(run)
+
+
+def _stopped_note(run: RunState) -> dict[str, str]:
+    if not run.stopped_by_user:
+        return {}
+    return {"note": "The user stopped this run. Do not start it again unless they ask for it."}
 
 
 async def _set_within(event: asyncio.Event, seconds: float) -> bool:
@@ -202,11 +208,10 @@ def _log_tail(run: RunState) -> str:
     return "\n".join([*left_out, log[-MAX_LOG_CHARS:]])
 
 
-async def _stop_run(run_service: RunService, run: RunState) -> None:
+async def _stop_run(run_service: RunService, run: RunState, why: str) -> None:
     """Cancel the run and wait (bounded) until its process groups are dead."""
-    task = run_service.cancel_run(run.run_id)
-    if task is not None:
-        await asyncio.wait({task}, timeout=STOP_WAIT_SEC)
+    if run_service.cancel_run(run.run_id, why) is not None:
+        await _set_within(run.ended, STOP_WAIT_SEC)
 
 
 def _format_run_output(run: RunState) -> dict[str, Any]:
@@ -237,6 +242,4 @@ def _format_run_output(run: RunState) -> dict[str, Any]:
     }
     if (result.status != "passed" or not diagnostics) and run.logs:
         payload["log_tail"] = log_tail
-    if run.stopped_by_user:
-        payload["note"] = "The user stopped this run. Do not start it again unless they ask for it."
-    return payload
+    return payload | _stopped_note(run)

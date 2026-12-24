@@ -103,6 +103,10 @@ test("Stop ends the run that is shown, and the other one goes on", async (t) => 
   await stop.click();
   await tools.getByRole("button", { name: "Stopping..." }).waitFor();
   assert.ok(await becomes(async () => mine.stops === 1, 2000));
+  await tools.getByRole("button", { name: "Agent's run #77aa77aa: running" }).click();
+  assert.ok(await stop.isEnabled(), "the agent's run was not asked to stop");
+  await tools.getByRole("button", { name: `Your run #${mine.id}: running` }).click();
+  assert.ok(await tools.getByRole("button", { name: "Stopping..." }).isDisabled(), "asked once is enough");
   mine.finish("failed", "Stopped by the user before it ended.");
   await tools.getByText("Stopped by the user before it ended.").waitFor();
   assert.equal(await stop.count(), 0, "it has ended");
@@ -121,6 +125,9 @@ test("Stop says when the server did not take it, and can be used again", async (
   const run = await fake.nextRun();
   fake.answers[`POST /api/runs/${run.id}/stop`] = () => ({ status: 502, body: "" });
   await tools.getByRole("button", { name: "Stop" }).click();
+  await tools.getByText("Could not stop it: the server answered 502").waitFor();
+  await tool("Verilator + cocotb").click();
+  await tool("Verilator Lint").click();
   await tools.getByText("Could not stop it: the server answered 502").waitFor();
 
   delete fake.answers[`POST /api/runs/${run.id}/stop`];

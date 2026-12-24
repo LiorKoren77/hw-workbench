@@ -37,7 +37,7 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
   const [rawParamsByTool, setRawParamsByTool] = useState<
     Record<string, Record<string, string>>
   >({});
-  const { getSession, runTool, attachRun, showRun } = useToolRun();
+  const { getSession, runTool, attachRun, showRun, stopRun } = useToolRun();
 
   // Whenever the agent starts a run (or user clicks a #runId badge in chat),
   // focus that tool's tab. Done during render when the prop changes, so React
@@ -121,7 +121,11 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
         <div className="error-text">{error}</div>
       ) : (
         <>
-          <RunBar session={activeSession} onShow={(owner) => showRun(activeToolId, owner)} />
+          <RunBar
+            session={activeSession}
+            onShow={(owner) => showRun(activeToolId, owner)}
+            onStop={(owner, runId) => void stopRun(activeToolId, owner, runId)}
+          />
           <LogConsole key={`${activeToolId} ${activeSession.shown}`} run={activeSession[activeSession.shown]} />
         </>
       )}

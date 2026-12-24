@@ -11,6 +11,8 @@ export interface RunView {
   state: "running" | "lost" | "ended";
   /** Why there is no result, or why the log is not live. */
   note: string | null;
+  /** The user's request to stop it, and why the server did not take it. */
+  stop?: { asked: boolean; problem?: string };
 }
 
 export type UpdateRun = (change: (prev: RunView) => RunView) => void;

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { startToolRun } from "../services/apiClient";
+import { startToolRun, stopToolRun } from "../services/apiClient";
 import { followRun, type RunView } from "./followRun";
 
 export type RunOwner = "user" | "agent";
@@ -81,7 +81,25 @@ export function useToolRun() {
     [takePlace, showRun],
   );
 
+  /** Ask the server to stop the run shown. The run says itself when it has ended. */
+  const stopRun = useCallback(
+    async (toolId: string, owner: RunOwner, runId: string) => {
+      const note = (stop: RunView["stop"]) =>
+        updateSession(toolId, (s) => {
+          const run = s[owner];
+          return run?.runId === runId ? { ...s, [owner]: { ...run, stop } } : s;
+        });
+      note({ asked: true });
+      try {
+        await stopToolRun(runId);
+      } catch (err) {
+        note({ asked: false, problem: `Could not stop it: ${(err as Error).message}` });
+      }
+    },
+    [updateSession],
+  );
+
   const getSession = (toolId: string): ToolSession => sessions[toolId] ?? EMPTY_SESSION;
 
-  return { getSession, runTool, attachRun, showRun };
+  return { getSession, runTool, attachRun, showRun, stopRun };
 }

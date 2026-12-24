@@ -267,14 +267,15 @@ class _HangingAdapter:
     tool_id = "hang"
     capability = ToolCapability.SIMULATOR
 
-    def __init__(self) -> None:
+    def __init__(self, ignore_term: bool = False) -> None:
         self.pids: list[int] = []
+        self.ignore_term = ignore_term
 
     params_model = EmptyParams
     time_limit_s, time_limit_hint = 295.0, ""
 
     async def run(self, run_id: str, workspace_dir: str, params: dict) -> AsyncIterator[str | ToolRunResult]:
-        proc = await sandbox.spawn_contained(_tree_cmd(), stdout=asyncio.subprocess.PIPE)
+        proc = await sandbox.spawn_contained(_tree_cmd(self.ignore_term), stdout=asyncio.subprocess.PIPE)
         self.pids.extend(await _read_tree_pids(proc))
         yield "started"
         await proc.wait()
@@ -303,7 +304,7 @@ def test_agent_timeout_cancels_run_and_kills_processes(monkeypatch, tmp_path):
 
     out, run = asyncio.run(main())
     assert out["ok"] is False and out["status"] == "failed"
-    assert "killed" in out["error"]
+    assert out["summary"] == "Stopped: it did not finish within 0.5 s."
     assert "started" in out["log_tail"]
     assert run.task is not None and run.task.done() and run.task.cancelled()
     assert len(adapter.pids) == 3
@@ -331,24 +332,56 @@ def test_cancelled_agent_cancels_run(monkeypatch, tmp_path):
     assert _wait_dead(adapter.pids, timeout=3.0)
 
 
-def test_two_requests_to_stop_a_run_still_end_all_its_processes(monkeypatch, tmp_path):
-    """The second must not cut short how the first one waits for them."""
-    monkeypatch.setattr(sandbox, "KILL_GRACE_SEC", 0.5)
-    adapter = _HangingAdapter()
+@pytest.mark.parametrize("again", [
+    lambda service, run: service.cancel_run(run.run_id, "Another reason"),
+    lambda service, run: run.task.cancel(),
+], ids=["cancel_run", "cancel of the task"])
+def test_a_run_that_is_stopped_again_ends_when_all_its_processes_have(monkeypatch, tmp_path, again):
+    """The later ones must not cut short how the first one waits for them."""
+    monkeypatch.setattr(sandbox.kill_process_group, "__defaults__", (0.4,))
+    adapter = _HangingAdapter(ignore_term=True)
     service = RunService(_Registry(adapter), workspace_dir=tmp_path)
 
     async def main():
         run = service.start_run("hang")
-        while len(adapter.pids) < 3:
+        while not run.logs:
             await asyncio.sleep(0.02)
         assert service.stop_run(run.run_id)
-        await asyncio.sleep(0)
-        assert service.stop_run(run.run_id)
+        asked = time.monotonic()
+        for _ in range(3):
+            await asyncio.sleep(0.05)
+            again(service, run)
+        assert not run.ended.is_set()
         await asyncio.wait_for(run.ended.wait(), 5)
+        assert time.monotonic() - asked > 0.35  # they had their time to end by themselves
         assert not any(map(_alive, adapter.pids))  # when it says it has ended, they are gone
         return run
 
-    assert asyncio.run(main()).result.summary.startswith("Stopped by the user")
+    run = asyncio.run(main())
+    assert run.stopped_by_user and run.result.summary.startswith("Stopped by the user")
+
+
+def test_what_a_run_does_last_is_done_before_it_ends(tmp_path):
+    """Its directory is removed, and the slot is free, only when its processes are gone."""
+    order = []
+
+    async def work():
+        await asyncio.sleep(0.1)
+        order.append("done")
+        return 7
+
+    async def main():
+        assert await sandbox.to_the_end(work()) == 7
+        task = asyncio.create_task(sandbox.to_the_end(work(), lambda: order.append("asked")))
+        for _ in range(2):
+            await asyncio.sleep(0.02)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        order.append("passed on")
+
+    asyncio.run(main())
+    assert order == ["done", "asked", "asked", "done", "passed on"]
 
 
 def test_cancel_run_unknown_or_finished(tmp_path):

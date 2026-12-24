@@ -21,7 +21,7 @@ import shutil
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Callable, Coroutine, Mapping
 from pathlib import Path
 
 # Escape hatch for machines without unprivileged user namespaces. Off by default: fail closed.
@@ -151,6 +151,25 @@ def _signal_group(pgid: int, sig: int) -> bool:
         return False
 
 
+async def to_the_end(work: Coroutine, on_cancel: Callable[[], None] | None = None):
+    """Await work, but pass a cancel (or several) on only once it is done, unlike asyncio.shield:
+    the caller does not go on, or give up what work still uses, before that. on_cancel can tell
+    work to stop early."""
+    task = asyncio.ensure_future(work)
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            if on_cancel is not None:
+                on_cancel()
+    error = task.exception()
+    if cancelled or error:
+        raise cancelled or error
+    return task.result()
+
+
 async def kill_process_group(proc: asyncio.subprocess.Process, grace: float = KILL_GRACE_SEC) -> None:
     """SIGTERM the process group of proc, wait up to grace seconds, then SIGKILL it.
 
@@ -178,4 +197,8 @@ async def process_scope() -> AsyncIterator[set[asyncio.subprocess.Process]]:
     finally:
         _scope.reset(token)
         if procs:
-            await asyncio.gather(*(kill_process_group(p) for p in procs), return_exceptions=True)
+            await to_the_end(_kill_all(procs))
+
+
+async def _kill_all(procs: set[asyncio.subprocess.Process]) -> None:
+    await asyncio.gather(*(kill_process_group(p) for p in procs), return_exceptions=True)
