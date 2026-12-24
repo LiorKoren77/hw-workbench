@@ -25,12 +25,14 @@ from app.services.sandbox import (
 )
 from app.services.tool_jail import (
     MAX_LINE_BYTES,
+    cut,
     heavy_tool_slot,
     read_lines,
     remove_tree,
     to_thread_to_the_end,
 )
 from app.services.verilator_reports import (
+    MAX_TEST_NAME_CHARS,
     parse_cocotb_results,
     read_coverage,
 )
@@ -42,8 +44,23 @@ VERILATOR_DIAG_RE = re.compile(
     r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:\s][^:]*):(\d{1,9})(?::\d+)?:\s+(.*)$"
 )
 NO_DATA_FILE_RE = re.compile(r"^%Warning: (.+):0: \$readmem file not found$")
-# What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
-ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
+# An error that has no file: "%Error: No top level module found". The count at the end is not one.
+NO_PLACE_RE = re.compile(r"^%Error(?:-[A-Z0-9_]+)?: +(?!Exiting due to )(\S.*)$")
+# What $error, $warning or a failed assertion of the RTL prints during the simulation:
+# "[time] %Error: file:line: Assertion failed in top: text", "[time] %Warning: file:line: top: text".
+RUNTIME_RE = re.compile(r"^\[[^\]]*\] %(Error|Fatal|Warning): ([^:\s][^:]*):(\d{1,9}): (.*)$")
+# cocotb's rule ignores how the simulator ended, and make then says it.
+SIM_EXIT_RE = re.compile(r"^make(?:\[\d+\])?: \[(?:[^\]]*[ /])?results\.xml\] (.+) \(ignored\)$")
+# results.xml has a test that failed as its author said it would (expect_fail, expect_error, xfail)
+# as passed; only the log tells.
+EXPECTED_RE = re.compile(
+    r"^[ \d.-]{1,40}ns INFO +cocotb\.regression +(\S.*) passed: (?:failed|errored) as expected \(result was ")
+MAX_EXPECTED = 100  # listed
+
+
+def error_without_place(line: str) -> Diagnostic | None:
+    match = NO_PLACE_RE.match(line)
+    return Diagnostic(severity="error", message=match.group(1)) if match else None
 
 
 def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
@@ -235,6 +252,8 @@ class VerilatorSimAdapter(ToolAdapter):
             return
 
         diagnostics = DiagnosticList()
+        expected = 0
+        expected_names: list[str] = []
         assert proc.stdout is not None
         try:
             async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
@@ -242,6 +261,10 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield line
                     if diag := self._parse_diagnostic(line, by_name):
                         diagnostics.add(diag)
+                    elif match := EXPECTED_RE.match(line):
+                        expected += 1
+                        if expected <= MAX_EXPECTED:
+                            expected_names.append(cut(match.group(1), MAX_TEST_NAME_CHARS))
             rc = await proc.wait()
         finally:
             # On cancellation or an early close: the build and the simulation are gone
@@ -250,6 +273,8 @@ class VerilatorSimAdapter(ToolAdapter):
                 await asyncio.shield(kill_process_group(proc))
 
         tests = await asyncio.to_thread(parse_cocotb_results, tb_dir / "results.xml")
+        if tests is not None and expected:
+            tests |= {"expected_failures": expected, "expected_failure_names": expected_names}
         if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
             # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
             msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
@@ -284,7 +309,8 @@ class VerilatorSimAdapter(ToolAdapter):
             yield log_line
 
         yield fresh.mark(self._build_result(
-            run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage, cfg.testcase
+            run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage, cfg.testcase,
+            no_coverage=bool(coverage_logs) and coverage is None,
         ))
 
     def _clear_stale_outputs(self, tb_dir: Path) -> None:
@@ -333,11 +359,11 @@ class VerilatorSimAdapter(ToolAdapter):
         )
 
     def _parse_diagnostic(self, line: str, by_name: dict[str, Path]) -> Diagnostic | None:
-        if match := ASSERTION_RE.match(line):
-            name, line_no, text = match.groups()
+        if match := RUNTIME_RE.match(line):
+            level, name, line_no, text = match.groups()
             # Verilator prints the file without its directory here.
             return Diagnostic(
-                severity="error",
+                severity="warning" if level == "Warning" else "error",
                 file=str(by_name.get(name, name)),
                 line=int(line_no),
                 message=text,
@@ -346,9 +372,11 @@ class VerilatorSimAdapter(ToolAdapter):
             # Verilator only warns, and the memory stays empty: the tests are of another design.
             return Diagnostic(severity="error", file=match.group(1), message=(
                 "$readmem file not found (its name is relative to the testbench's directory)"))
+        if match := SIM_EXIT_RE.match(line):
+            return Diagnostic(severity="error", message=f"The simulator did not end normally: {match.group(1)}")
         match = VERILATOR_DIAG_RE.match(line)
         if not match:
-            return None
+            return error_without_place(line)
         level, file_path, line_no, text = match.groups()
         return Diagnostic(
             severity="error" if level == "Error" else "warning",
@@ -388,8 +416,9 @@ class VerilatorSimAdapter(ToolAdapter):
         tests: dict | None,
         coverage: dict | None,
         testcase: str | None = None,
+        no_coverage: bool = False,
     ) -> ToolRunResult:
-        has_errors = diagnostics.counts["error"] > 0
+        errors = diagnostics.counts["error"]
         failure_reason = None
         if tests is None:
             failure_reason = "no tests ran (results.xml missing, unreadable or too large)"
@@ -399,13 +428,21 @@ class VerilatorSimAdapter(ToolAdapter):
                 else "results.xml reports 0 tests)")
         elif tests["failed"] > 0:
             failure_reason = f"{tests['failed']}/{tests['total']} tests failed"
-        passed = rc == 0 and not has_errors and failure_reason is None
+        elif errors:
+            first = next(d for d in diagnostics.listed if d.severity == "error")
+            place = f"{first.file}:{first.line}: " if first.file and first.line else ""
+            failure_reason = f"{errors} error(s) in the output, the first: {cut(place + first.message, 300)}"
+        passed = rc == 0 and not errors and failure_reason is None
 
         # A run of one test says little about the rest: neither its pass nor its coverage does.
         only = testcase if tests and tests["total"] else None
         parts = [f"ONLY {only} was run"] if only else []
         if tests and tests["total"]:
-            parts.append(f"{tests['passed']}/{tests['total']} tests passed")
+            expected = tests.get("expected_failures", 0)
+            parts.append(f"{tests['passed'] - expected}/{tests['total']} tests passed")
+            if expected:
+                names = tests["expected_failure_names"]
+                parts.append(f"{expected} FAILED AS EXPECTED: " + ", ".join(names[:5]) + (", ..." if expected > 5 else ""))
         if tests and tests.get("skipped"):
             parts.append(f"{tests['skipped']} skipped")
         if coverage:
@@ -416,6 +453,8 @@ class VerilatorSimAdapter(ToolAdapter):
             ):
                 if found:
                     parts.append(f"{pct:.1f}% {what} coverage" + (" by it" if only else ""))
+        if no_coverage:
+            parts.append("no coverage: see the log")
         detail = f" ({', '.join(parts)})" if parts else ""
         if passed:
             summary = f"Simulation passed{detail}."

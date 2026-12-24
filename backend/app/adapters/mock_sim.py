@@ -9,6 +9,7 @@ class MockSimAdapter(ToolAdapter):
     tool_id = "mock_sim"
     display_name = "Mock Simulator"
     capability = ToolCapability.SIMULATOR
+    enabled_by_default = False  # it runs nothing and always passes
 
     async def run(
         self, run_id: str, workspace_dir: str, params: dict

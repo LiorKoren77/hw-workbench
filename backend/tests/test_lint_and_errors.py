@@ -78,8 +78,22 @@ def test_lint_keeps_its_result_when_a_line_is_very_long(tmp_path, monkeypatch):
     out, res = run_lint(tmp_path, {})
     assert res.status == "failed" and res.metadata["return_code"] == 1
     assert [(d.severity, d.file, d.line) for d in res.diagnostics] == [
-        ("warning", "rtl/a.sv", 1), ("error", "rtl/a.sv", 7)]
+        ("warning", "rtl/a.sv", 1), ("error", None, None), ("error", "rtl/a.sv", 7)]
     assert max(len(x) for x in out if isinstance(x, str)) == MAX_LINE_BYTES
+
+
+def test_an_error_that_has_no_file_is_in_the_result(tmp_path, monkeypatch):
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl/a.sv").write_text("")
+
+    async def fake_spawn(cmd, **kw):
+        return FakeProc(b"%Error: No top level module found\n        ... See the manual\n"
+                        b"%Error: Exiting due to 1 error(s)\n", rc=1)
+
+    monkeypatch.setattr(verilator_lint, "spawn_contained", fake_spawn)
+    _, res = run_lint(tmp_path, {})
+    assert res.summary == "Lint finished with 1 diagnostic(s) (exit code 1)."
+    assert [(d.severity, d.file, d.message) for d in res.diagnostics] == [("error", None, "No top level module found")]
 
 
 def test_lint_only_warns_of_out_of_date_verilog(tmp_path, monkeypatch):

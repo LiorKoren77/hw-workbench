@@ -7,7 +7,11 @@ from pathlib import Path
 from pydantic import Field
 
 from app.adapters.base import DiagnosticList, ToolAdapter, ToolParams
-from app.adapters.verilator_sim import BSC_WARNINGS_OFF, VERILATOR_DIAG_RE
+from app.adapters.verilator_sim import (
+    BSC_WARNINGS_OFF,
+    VERILATOR_DIAG_RE,
+    error_without_place,
+)
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib
@@ -109,6 +113,8 @@ class VerilatorLintAdapter(ToolAdapter):
                             message=text,
                         )
                     )
+                elif error := error_without_place(line):
+                    diagnostics.add(error)
 
         rc = await proc.wait()
         passed = rc == 0 and not diagnostics.total

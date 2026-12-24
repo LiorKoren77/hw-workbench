@@ -139,7 +139,12 @@ def test_build_nonzero_rc(tmp_path):
 
 def test_build_error_diagnostic(tmp_path):
     diag = Diagnostic(severity="error", message="x")
-    assert _build(_tests(tmp_path, '<testcase name="a"/>'), diags=[diag]).status == "failed"
+    res = _build(_tests(tmp_path, '<testcase name="a"/>'), diags=[diag, diag])
+    assert res.status == "failed"
+    assert res.summary == "Simulation failed: 2 error(s) in the output, the first: x (1/1 tests passed) (exit code 0)."
+    at = Diagnostic(severity="error", file="rtl/a.sv", line=3, message="y" * 1000)
+    summary = _build(_tests(tmp_path, '<testcase name="a"/>'), diags=[at]).summary
+    assert "the first: rtl/a.sv:3: yyy" in summary and len(summary) < 450
 
 
 def test_clear_stale_outputs(tmp_path):
@@ -249,8 +254,11 @@ def test_a_very_long_line_is_cut_and_the_run_keeps_its_result(tmp_path, monkeypa
 def test_a_long_line_does_not_stop_the_server():
     """Matching is on the event loop, and a design can print any line."""
     start = time.monotonic()
-    for line in ("%Error: " + " " * MAX_LINE_BYTES + "x", "%Warning-" + "A" * MAX_LINE_BYTES,
-                 "%Error: a:" + "1" * MAX_LINE_BYTES, "[" + " " * MAX_LINE_BYTES + "] %Error: a"):
+    for line in ("%Error: " + " " * MAX_LINE_BYTES + "x", "%Error: a:" + "1" * MAX_LINE_BYTES):
+        assert VerilatorSimAdapter()._parse_diagnostic(line, {}).file is None
+    for line in ("%Warning: " + " " * MAX_LINE_BYTES + "x", "%Warning-" + "A" * MAX_LINE_BYTES,
+                 "[" + " " * MAX_LINE_BYTES + "] %Error: a",
+                 "make: [" + "/" * MAX_LINE_BYTES + "results.xml] x", "1ns INFO cocotb.regression " + "x passed: " * 10_000):
         assert VerilatorSimAdapter()._parse_diagnostic(line, {}) is None
     assert time.monotonic() - start < 1  # it was 10 s
 
@@ -336,6 +344,12 @@ def test_failed_assertion_is_a_diagnostic():
     # $timeformat's units; $fatal; a message with colons
     assert parse("[35.00 ns] %Fatal: ram.sv:4: Assertion failed in top: a is 3: bad") == (
         "error", "/ws/rtl/ram.sv", 4, "Assertion failed in top: a is 3: bad")
+    # $warning, and $error in a final block
+    assert parse("[20000] %Warning: ram.sv:5: top: getting 2") == ("warning", "/ws/rtl/ram.sv", 5, "top: getting 2")
+    assert parse("[40000] %Warning: ram.sv:7: top") == ("warning", "/ws/rtl/ram.sv", 7, "top")
+    assert parse("[30000] -Info: ram.sv:6: top: info 3") is None
+    assert parse("%Error: No top level module found") == ("error", None, None, "No top level module found")
+    assert parse("%Error: Exiting due to 1 error(s)") is None
     # The line names the file without its directory: left alone unless it is known.
     assert parse("[1] %Error: two.v:4: Assertion failed in two: x")[1] == "two.v"
     assert parse("[1] %Error: inc.svh:4: Assertion failed in top: x")[1] == "inc.svh"
@@ -344,7 +358,43 @@ def test_failed_assertion_is_a_diagnostic():
     assert parse("  12.00ns INFO  test  [1] %Error: ram.sv:4: Assertion failed in top: x") is None
     # A forged line number too long for int() is not a diagnostic, and does not raise.
     assert parse(f"[1] %Error: ram.sv:{'9' * 5000}: Assertion failed in top: x") is None
-    assert parse(f"%Error: ram.sv:{'9' * 5000}: x") is None
+    assert parse(f"%Error: ram.sv:{'9' * 5000}: x")[:3] == ("error", None, None)
+
+
+MAKE_LINE = "make: [/x/cocotb_tools/makefiles/simulators/Makefile.verilator:73: results.xml] {} (ignored)"
+
+
+@pytest.mark.parametrize("how", ["Aborted (core dumped)", "Segmentation fault", "Error 1"])
+def test_a_simulator_that_crashes_after_the_tests_fails_the_run(tmp_path, monkeypatch, how):
+    """cocotb's rule ignores its exit code, so results.xml and make's own code are those of a pass."""
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr(MAKE_LINE.format(how)))
+    assert res.metadata["return_code"] == 0 and res.status == "failed"
+    assert f"the first: The simulator did not end normally: {how} (1/1 tests passed)" in res.summary
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr("make: [Makefile:3: clean] Error 1 (ignored)"))
+    assert res.status == "passed"
+
+
+COCOTB_LINE = "    20.00ns INFO     cocotb.regression                  "
+
+
+def test_tests_that_fail_as_expected_are_not_counted_as_passed(tmp_path, monkeypatch):
+    """results.xml has them as passed."""
+    lines = [COCOTB_LINE + "test_top.known_bug passed: failed as expected (result was AssertionError)",
+             COCOTB_LINE + "test_top.known_error/n=1 passed: errored as expected (result was ValueError)",
+             COCOTB_LINE + "test_top.good passed", "note: x passed: failed as expected (result was y)"]
+
+    def build(tb):
+        _passing_build(tb)
+        _xml(tb, "".join(f'<testcase name="{n}"/>' for n in ("known_bug", "known_error/n=1", "good")))
+
+    res = _run_with_fake_make(tmp_path, monkeypatch, build, repr("\n".join(lines)))
+    assert res.summary == ("Simulation passed (1/3 tests passed, 2 FAILED AS EXPECTED: test_top.known_bug, "
+                           "test_top.known_error/n=1).")
+    assert res.metadata["tests"]["expected_failures"] == 2
+
+
+def test_a_run_without_the_coverage_that_was_asked_for_says_so(tmp_path, monkeypatch):
+    assert "no coverage: see the log" in _run_with_fake_make(tmp_path, monkeypatch, _passing_build, coverage=True).summary
 
 
 def test_only_file_names_used_once_are_resolved(tmp_path):
@@ -543,6 +593,10 @@ async def test_bad(dut):
 @cocotb.parametrize(ns=[100, 200])
 async def test_also_ok(dut, ns):
     await go(dut, ns)
+
+@cocotb.test(expect_fail=True)
+async def test_known_bug(dut):
+    assert False
 """)
 
     def run(**params):
@@ -552,7 +606,7 @@ async def test_also_ok(dut, ns):
         return result, "\n".join(map(str, log))[-3000:]
 
     result, log = run()
-    assert "1/4 tests failed" in result.summary and "ONLY" not in result.summary, (result, log)
+    assert "1/5 tests failed" in result.summary and "1 FAILED AS EXPECTED: test_cnt.test_known_bug" in result.summary and "ONLY" not in result.summary, (result, log)
     (failure,) = result.metadata["tests"]["failures"]
     table = result.metadata["waveform_slice"].splitlines()
     assert table[0] == f"The last time steps of test_bad, which failed at {failure['ended_at_ns']} ns:", table

@@ -60,11 +60,12 @@ class ToolRegistry:
             raw = yaml.safe_load(self._config_path.read_text(encoding="utf-8")) or {}
             config = raw.get("tools", {})
 
-        # 3. Add newly discovered tools with default = True
+        # 3. Add newly discovered tools. Without a tools.yaml too, the mock simulator is off: its
+        # result is always "passed".
         updated = False
         for tool_id in sorted(self._adapters):
             if tool_id not in config:
-                config[tool_id] = True
+                config[tool_id] = self._adapters[tool_id].enabled_by_default
                 updated = True
 
         self._enabled = config

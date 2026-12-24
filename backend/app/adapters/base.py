@@ -68,6 +68,7 @@ class ToolAdapter(ABC):
     capability: ToolCapability
     params_model: type[BaseModel] = EmptyParams
     heavy: bool = False  # runs under tool_jail.heavy_tool_slot, so one at a time
+    enabled_by_default: bool = True  # when tools.yaml does not name it
 
     @classmethod
     def params_schema(cls) -> dict:

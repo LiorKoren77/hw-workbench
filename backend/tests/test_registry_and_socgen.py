@@ -40,6 +40,17 @@ def test_discover_does_not_write(tmp_path):
     assert reg.get("soc_generator") is not None
 
 
+def test_the_mock_simulator_is_on_only_if_the_file_says_so(tmp_path):
+    """Its result is always "passed"."""
+    cfg = tmp_path / "tools.yaml"
+    reg = ToolRegistry(cfg)
+    reg.discover_and_sync()
+    assert reg.get("mock_sim") is None and yaml.safe_load(cfg.read_text())["tools"]["mock_sim"] is False
+    cfg.write_text(yaml.safe_dump({"tools": {"mock_sim": True}}))
+    reg.discover()
+    assert reg.get("mock_sim") is not None
+
+
 def test_discover_respects_existing_flags(tmp_path):
     cfg = tmp_path / "tools.yaml"
     cfg.write_text(yaml.safe_dump({"tools": {"soc_generator": False}}))
