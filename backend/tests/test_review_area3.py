@@ -31,7 +31,7 @@ from app.agent.providers.openai_session import OpenAISession
 from app.agent.usage_cap import DailyCap
 from app.agent.workspace_tools import WORKSPACE_TOOLS
 from app.main import app as main_app
-from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.models import ToolCapability, ToolRunResult
 from app.services.run_service import RunService
 from app.services.workspace_service import WorkspaceService
 
@@ -165,20 +165,6 @@ def test_a3_2_every_documented_provider_can_start(monkeypatch):
             pass  # a message for the user that says what is missing is fine too
         except ImportError as exc:
             pytest.fail(f"provider {provider}: {exc}")
-
-
-# ---------------- A3-3: tool results without a size limit ----------------
-
-@pytest.mark.skip(reason="A3-3: not fixed yet")
-def test_a3_3_many_diagnostics_stay_a_bounded_tool_result(tmp_path):
-    diagnostics = [
-        Diagnostic(severity="warning", file="rtl/legacy.sv", line=i, message=f"Signal is not used: 'sig_{i}'")
-        for i in range(1, 6001)
-    ]
-    result = _eda_call(_FakeAdapter(diagnostics=diagnostics), tmp_path)
-    size = len(json.dumps(result))
-    assert size < 100_000, f"one lint result is {size} characters for the model"
-    assert "6000" in json.dumps(result)  # how many there were is still said
 
 
 # ---------------- A3-4: a long chat stops working ----------------

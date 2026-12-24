@@ -3,7 +3,7 @@ import re
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
 from app.adapters.base import ToolAdapter
 from app.agent.policy import PolicyError, check_hdl_source
@@ -16,10 +16,12 @@ from app.models import (
     ToolRunResult,
 )
 from app.services.sandbox import SandboxError, resolve_in_workspace
+from app.services.tool_jail import read_regular
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
 SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
+MAX_SPEC_BYTES = 1024 * 1024  # the path may name any file of the workspace
 
 class SocGeneratorParams(BaseModel):
     spec_path: str = Field(
@@ -127,9 +129,9 @@ class SocGeneratorAdapter(ToolAdapter):
         if not spec_path.is_file():
             return None, f"Spec file not found: {spec_path}"
         try:
-            raw = json.loads(spec_path.read_text(encoding="utf-8"))
+            raw = json.loads(read_regular(str(spec_path), MAX_SPEC_BYTES))
             return SoCSpec.model_validate(raw), None
-        except (json.JSONDecodeError, ValidationError) as exc:
+        except ValueError as exc:  # also not JSON, not the schema, or too large
             return None, f"Invalid SoC spec: {exc}"
 
     def _load_protocols(
@@ -138,7 +140,7 @@ class SocGeneratorAdapter(ToolAdapter):
         if not protocols_path.is_file():
             return None, f"Protocols file not found: {protocols_path}"
         try:
-            raw = json.loads(protocols_path.read_text(encoding="utf-8"))
+            raw = json.loads(read_regular(str(protocols_path), MAX_SPEC_BYTES))
             if not isinstance(raw, dict):
                 return None, "protocols.json must be a JSON object keyed by protocol name."
             bad = [k for k in raw if not IDENT_RE.fullmatch(k)]
@@ -147,7 +149,7 @@ class SocGeneratorAdapter(ToolAdapter):
                     f"Invalid protocols.json: protocol names must be plain identifiers: {bad[:3]}"
                 )
             return {k: ProtocolSpec.model_validate(v) for k, v in raw.items()}, None
-        except (json.JSONDecodeError, ValidationError) as exc:
+        except ValueError as exc:
             return None, f"Invalid protocols.json: {exc}"
 
     def _validate_spec(self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec]) -> list[Diagnostic]:

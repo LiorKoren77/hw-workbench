@@ -1,12 +1,19 @@
+import io
 import json
 import os
 from collections.abc import Callable
 from pathlib import Path
 
 from app.models import FileNode, SoCSpec
+from app.services.tool_jail import read_beneath
 
 IGNORED_DIRS = {".git", "__pycache__", "build", "node_modules", ".venv"}
 ALLOWED_WRITE_EXTENSIONS = {".sv", ".svh", ".v", ".vh", ".bs", ".py", ".json", ".md", ".txt"}
+# A tool can leave a waveform or report of up to 1 GiB in the workspace, and a file is read whole
+# (also for a few of its lines). Hand-written sources are far below this.
+MAX_READ_BYTES = 1024 * 1024
+# Lower: the write checks take seconds for a megabyte, and nothing else runs meanwhile.
+MAX_WRITE_BYTES = 256 * 1024
 
 # Repo root is four levels up from this file: services -> app -> backend -> repo.
 # Anchoring here keeps the workspace the same no matter which directory the server starts in.
@@ -68,11 +75,25 @@ class WorkspaceService:
         """Normalized workspace-relative path (symlink-free), for policy checks."""
         return self._safe_path(rel_path).relative_to(self._root).as_posix()
 
-    def read_file(self, rel_path: str) -> str:
+    def read_file(self, rel_path: str, errors: str = "replace") -> str:
+        """The text of a file; ValueError if it is over MAX_READ_BYTES or a binary file."""
         target = self._safe_path(rel_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
-        return target.read_text(encoding="utf-8", errors="replace")
+        data = read_beneath(self._root, target.relative_to(self._root).as_posix(), MAX_READ_BYTES)
+        if b"\0" in data:
+            raise ValueError(f"{target.name}: a binary file, not text")
+        # As open() reads text: \r\n becomes \n.
+        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors=errors).read()
+
+    @staticmethod
+    def _check_size(target: Path, content: str) -> None:
+        size = len(content.encode("utf-8", errors="replace"))
+        if size > MAX_WRITE_BYTES:
+            raise ValueError(
+                f"{target.name} would have {size // 1024} KiB; the limit for a written or edited "
+                f"file is {MAX_WRITE_BYTES // 1024} KiB. Split it into several files."
+            )
 
     def _resolve_writable_path(self, rel_path: str) -> Path:
         target = self._safe_path(rel_path)
@@ -90,6 +111,7 @@ class WorkspaceService:
     def write_file(self, rel_path: str, content: str, check: WriteCheck | None = None) -> dict:
         """Create a new file or overwrite an existing file inside workspace/."""
         target = self._resolve_writable_path(rel_path)
+        self._check_size(target, content)
         if check:
             check(target.relative_to(self._root).as_posix(), content)
         created = not target.exists()
@@ -111,7 +133,7 @@ class WorkspaceService:
         if not old_text:
             raise ValueError("old_text must not be empty.")
 
-        content = target.read_text(encoding="utf-8")
+        content = self.read_file(rel_path, errors="strict")
         occurrences = content.count(old_text)
         if occurrences == 0:
             raise ValueError(
@@ -123,6 +145,7 @@ class WorkspaceService:
             )
 
         updated = content.replace(old_text, new_text, 1)
+        self._check_size(target, updated)
         if check:
             check(target.relative_to(self._root).as_posix(), updated)
         target.write_text(updated, encoding="utf-8")
@@ -135,5 +158,5 @@ class WorkspaceService:
         spec_path = self._root / "spec" / "soc_spec.json"
         if not spec_path.is_file():
             raise FileNotFoundError("spec/soc_spec.json not found in workspace")
-        data = json.loads(spec_path.read_text(encoding="utf-8"))
+        data = json.loads(self.read_file("spec/soc_spec.json", errors="strict"))
         return SoCSpec.model_validate(data)

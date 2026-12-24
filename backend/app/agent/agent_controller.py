@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
 from starlette.types import Send
 
@@ -59,9 +59,12 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
+    """The provider and the model are the server's settings (AGENT_PROVIDER, AGENT_MODEL): the
+    caps on requests and steps are set for them. A request that names one is refused, rather
+    than answered by another model than it asked for."""
+
+    model_config = ConfigDict(extra="forbid")
     messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=MAX_MESSAGES)]
-    provider: Literal["gemini", "anthropic", "openai"] | None = None
-    model: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/-]{1,100}$")] | None = None
 
 
 async def chat_request(request: Request) -> ChatRequest:
@@ -111,8 +114,6 @@ async def _agent_events(req: ChatRequest) -> AsyncIterator[str]:
         run_service=run_service,
         workspace_service=workspace_service,
         app_dir=APP_DIR,
-        provider=req.provider,
-        model=req.model,
     )
     try:
         # aclosing: closing this stream closes the agent turn now, which cancels a running tool.

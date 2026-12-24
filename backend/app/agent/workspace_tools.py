@@ -4,6 +4,7 @@ Each tool's JSON schema comes from its pydantic args model, so the schema the LL
 and the validation applied to its calls cannot drift apart. Unknown arguments are refused.
 """
 
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -16,6 +17,7 @@ from app.models import FileNode
 from app.services.workspace_service import WorkspaceService
 
 MAX_READ_CHARS = 12000
+MAX_LINE_CHARS = 2000  # of one line in read_file
 
 
 class _Args(BaseModel):
@@ -105,16 +107,22 @@ def _list_files(args: ListFilesArgs, ws: WorkspaceService) -> dict[str, Any]:
 
 
 def _numbered_slice(lines: list[str], start: int, end: int) -> tuple[str, int, bool]:
-    """Numbered lines start..end, cut on a whole line at MAX_READ_CHARS.
+    """Numbered lines start..end, cut on a whole line at MAX_READ_CHARS. A line is cut at
+    MAX_LINE_CHARS, and says so.
 
     Returns (text, last line included, truncated). At least one line is always included.
     """
     out: list[str] = []
-    size = 0
+    size = escaped = 0
     last = start - 1
     for idx in range(start, end + 1):
-        row = f"{idx}: {lines[idx - 1]}"
-        if out and size + len(row) + 1 > MAX_READ_CHARS:
+        line = lines[idx - 1]
+        if len(line) > MAX_LINE_CHARS:
+            line = f"{line[:MAX_LINE_CHARS]} [... {len(line) - MAX_LINE_CHARS} more characters]"
+        row = f"{idx}: {line}"
+        # In the request to the model a character outside ASCII takes 6 or 12.
+        escaped += len(json.dumps(row))
+        if out and (size + len(row) + 1 > MAX_READ_CHARS or escaped > 2 * MAX_READ_CHARS):
             return "\n".join(out), last, True
         out.append(row)
         size += len(row) + 1

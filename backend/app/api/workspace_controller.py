@@ -42,3 +42,5 @@ def get_schema():
         )
     except OSError as e:
         raise HTTPException(status_code=404, detail=f"Cannot read spec/soc_spec.json: {e}")
+    except ValueError as e:  # too large, or not text
+        raise HTTPException(status_code=422, detail=f"Cannot read spec/soc_spec.json: {e}")

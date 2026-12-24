@@ -6,6 +6,7 @@ in tools.yaml. Any other name is refused before anything runs.
 """
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -23,6 +24,8 @@ from app.services.workspace_service import WorkspaceService
 EDA_TIMEOUT_SEC = 300.0
 STOP_WAIT_SEC = 10.0  # how long to wait for a timed-out run to be killed
 MAX_LOG_CHARS = 12000
+# Of one tool result, as JSON. The model gets it again in every later step of the request.
+MAX_RESULT_CHARS = 30_000
 
 RunStarted = Callable[[str, str], Awaitable[None]]
 
@@ -61,7 +64,48 @@ async def dispatch_tool(
     workspace_service: WorkspaceService,
     on_run_started: RunStarted | None = None,
 ) -> dict[str, Any]:
-    """Run one tool call from the model. Errors come back as {"ok": False, ...} so it can self-correct."""
+    """Run one tool call from the model. Errors come back as {"ok": False, ...} so it can
+    self-correct. A long result is shortened (fit_result)."""
+    return fit_result(await _call_tool(name, args, allowed, run_service, workspace_service, on_run_started))
+
+
+def fit_result(result: dict[str, Any]) -> dict[str, Any]:
+    """result, shortened until it has at most MAX_RESULT_CHARS as JSON: lists to their first
+    entries and texts to their first characters (of the log, the last). "shortened" says what."""
+    if len(json.dumps(result)) <= MAX_RESULT_CHARS:
+        return result
+    for items, chars in ((500, 12000), (200, 8000), (100, 4000), (50, 2000), (20, 1000), (10, 300), (3, 100)):
+        cut: dict[str, str] = {}
+        shorter = {k: _shorten(v, k, items, chars, cut) for k, v in result.items()}
+        shorter["shortened"] = "This result was too long. " + "; ".join(f"{k}: {v}" for k, v in list(cut.items())[:20])
+        if len(json.dumps(shorter)) <= MAX_RESULT_CHARS:
+            break
+    return shorter
+
+
+def _shorten(value: Any, name: str, items: int, chars: int, cut: dict[str, str]) -> Any:
+    if isinstance(value, str) and len(value) > chars:
+        cut[name] = f"cut to {chars} characters"
+        return "[...] " + value[-chars:] if name == "log_tail" else value[:chars] + " [...]"
+    if isinstance(value, dict):
+        if len(value) > items:
+            cut[name] = f"the first {items} of {len(value)}"
+        return {k: _shorten(v, str(k), items, chars, cut) for k, v in list(value.items())[:items]}
+    if isinstance(value, list | tuple):
+        if len(value) > items:
+            cut[name] = f"the first {items} of {len(value)}"
+        return [_shorten(v, name, items, chars, cut) for v in value[:items]]
+    return value
+
+
+async def _call_tool(
+    name: str,
+    args: dict[str, Any],
+    allowed: frozenset[str],
+    run_service: RunService,
+    workspace_service: WorkspaceService,
+    on_run_started: RunStarted | None,
+) -> dict[str, Any]:
     if name not in allowed:
         return {"ok": False, "error": f"Tool '{name}' is not available. Available tools: {', '.join(sorted(allowed))}"}
     if not isinstance(args, dict):
@@ -130,7 +174,9 @@ def _format_run_output(run: RunState) -> dict[str, Any]:
             "log_tail": log_tail,
         }
 
-    diagnostics = [d.model_dump() if hasattr(d, "model_dump") else d for d in result.diagnostics]
+    # Errors first, so they are what is left when the result is too long.
+    found = sorted(result.diagnostics, key=lambda d: d.severity != "error")
+    diagnostics = [d.model_dump() for d in found]
     payload: dict[str, Any] = {
         "ok": result.status == "passed",
         "run_id": result.run_id,
