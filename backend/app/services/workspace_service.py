@@ -5,7 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from app.models import FileNode, SoCSpec
-from app.services.tool_jail import read_beneath
+from app.services.tool_jail import is_temporary, read_beneath, write_beneath
 
 IGNORED_DIRS = {".git", "__pycache__", "build", "node_modules", ".venv"}
 ALLOWED_WRITE_EXTENSIONS = {".sv", ".svh", ".v", ".vh", ".bs", ".py", ".json", ".md", ".txt"}
@@ -42,7 +42,7 @@ class WorkspaceService:
         children: list[FileNode] = []
         for entry in sorted(path.iterdir(), key=lambda p: (p.is_file(), p.name)):
             # Symlinks are skipped entirely: following them can loop forever or leave the workspace.
-            if entry.name in IGNORED_DIRS or entry.is_symlink():
+            if entry.name in IGNORED_DIRS or entry.is_symlink() or is_temporary(entry.name):
                 continue
             rel = entry.relative_to(self._root).as_posix()
             if entry.is_dir():
@@ -114,9 +114,10 @@ class WorkspaceService:
         self._check_size(target, content)
         if check:
             check(target.relative_to(self._root).as_posix(), content)
+        data = content.encode("utf-8")  # first: half of an emoji fails here
         created = not target.exists()
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        write_beneath(self._root, target.relative_to(self._root).as_posix(), data)
         return {
             "path": target.relative_to(self._root).as_posix(),
             "created": created,
@@ -148,7 +149,7 @@ class WorkspaceService:
         self._check_size(target, updated)
         if check:
             check(target.relative_to(self._root).as_posix(), updated)
-        target.write_text(updated, encoding="utf-8")
+        write_beneath(self._root, target.relative_to(self._root).as_posix(), updated.encode("utf-8"))
         return {
             "path": target.relative_to(self._root).as_posix(),
             "lines": len(updated.splitlines()),

@@ -9,6 +9,7 @@ read in chunks with line and count caps, and the run directory is removed afterw
 
 import asyncio
 import contextlib
+import errno
 import logging
 import os
 import re
@@ -117,6 +118,43 @@ def read_beneath(root: Path, rel: str, limit: int) -> bytes:
     fd, name = _parent_beneath(root, rel)
     try:
         return read_regular(name, limit, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
+def is_temporary(name: str) -> bool:
+    """A file that write_beneath, or bsc_compile when it publishes, renames when it is complete."""
+    return name.startswith(".") and name.endswith(".tmp")
+
+
+def write_beneath(root: Path, rel: str, data: bytes) -> None:
+    """Create or replace the file root/rel, reached as read_beneath does; its directory must
+    exist and be writable. The file has the old content or all of the new one, also when the
+    write fails (disk full) or the server is killed in the middle, which can leave a
+    temporary file behind (is_temporary)."""
+    fd, name = _parent_beneath(root, rel)
+    tmp = f".{secrets.token_hex(8)}.tmp"
+    try:
+        mode = None
+        with contextlib.suppress(FileNotFoundError):
+            old = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not stat.S_ISREG(old.st_mode):
+                raise ValueError(f"{name}: not a regular file")
+            if not os.access(name, os.W_OK, dir_fd=fd):  # a rename would not ask
+                raise PermissionError(errno.EACCES, "The file is read-only", name)
+            mode = stat.S_IMODE(old.st_mode)
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                      0o666 if mode is None else 0o600, dir_fd=fd)
+        try:
+            with os.fdopen(out, "wb") as f:
+                f.write(data)
+                if mode is not None:
+                    os.fchmod(f.fileno(), mode)
+            os.replace(tmp, name, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp, dir_fd=fd)
+            raise
     finally:
         os.close(fd)
 

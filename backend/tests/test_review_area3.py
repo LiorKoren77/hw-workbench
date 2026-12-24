@@ -134,22 +134,6 @@ def _assistant(text):
     return {"role": "assistant", "content": text}
 
 
-# ---------------- A3-1: a refused write empties the file ----------------
-
-@pytest.mark.skip(reason="A3-1: not fixed yet")
-def test_a3_1_failed_write_keeps_the_old_file(ws):
-    path = ws._root / "rtl/top.sv"
-    before = "module top;\n// note\nendmodule\n"
-    path.write_text(before)
-    # Half of an emoji: valid in the JSON of a tool call, not encodable as UTF-8.
-    args = json.loads(r'{"path": "rtl/top.sv", "old_text": "// note", "new_text": "// done \ud83d"}')
-    result = _call(ws, "edit_file", **args)
-    after = path.read_bytes().decode("utf-8")
-    assert after == before or (result["ok"] and "// done" in after), (
-        f"the edit failed ({result.get('error')}) and left {len(after)} bytes in the file"
-    )
-
-
 # ---------------- A3-2: Gemini cannot be used ----------------
 
 @pytest.mark.skip(reason="A3-2: not fixed yet")

@@ -16,7 +16,7 @@ from app.models import (
     ToolRunResult,
 )
 from app.services.sandbox import SandboxError, resolve_in_workspace
-from app.services.tool_jail import read_beneath
+from app.services.tool_jail import read_beneath, write_beneath
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
@@ -111,7 +111,7 @@ class SocGeneratorAdapter(ToolAdapter):
             yield self._failed_result(run_id, str(exc))
             return
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(sv_code, encoding="utf-8")
+        write_beneath(root, out_path.relative_to(root).as_posix(), sv_code.encode("utf-8"))
 
         yield f"[soc-gen] Generated {rel_out} ({len(sv_code.splitlines())} lines)."
 
