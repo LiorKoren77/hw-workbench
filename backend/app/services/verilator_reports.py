@@ -1,8 +1,9 @@
-import asyncio
+import os
+import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from urllib.parse import unquote
 
-from app.services.sandbox import spawn_contained
 from app.services.tool_jail import cut, read_regular
 
 # The testbench writes the report, so its size, its depth and every text in it can be anything.
@@ -86,116 +87,163 @@ def parse_cocotb_results(results_xml: Path) -> dict | None:
     }
 
 
-async def collect_verilator_coverage(tb_dir: Path) -> tuple[dict | None, list[str]]:
-    """Converts coverage.dat to LCOV info and returns coverage stats + log lines."""
-    cov_dat = next(tb_dir.rglob("coverage.dat"), None)
-    if cov_dat is None:
-        return None, []
+# coverage.dat is written by the simulation too. The stock design's has 50 KB.
+MAX_COVERAGE_BYTES = 16 * 1024 * 1024
+MAX_COVERED_LINES = 1_000_000  # over all the line ranges in it
+MAX_MISSED = 200  # listed; the totals count them all
+MAX_MISSED_DETAIL = 50  # toggles, expressions and cover statements: long lists, less often needed
+MAX_POINT_NAME_CHARS = 200
 
-    info_path = tb_dir / "coverage.info"
-    # Same containment as the simulation: stripped env, killed with the run.
-    proc = await spawn_contained(
-        ["verilator_coverage", "--write-info", str(info_path), str(cov_dat)],
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
-    await proc.wait()
-
-    if proc.returncode != 0 or not info_path.is_file():
-        return None, ["[coverage] Failed to run verilator_coverage."]
-
-    stats = await asyncio.to_thread(_parse_lcov_info, info_path)
-    logs = [
-        "",
-        (
-            f"[coverage] Line coverage: {stats['line_pct']:.1f}% "
-            f"({stats['lines_hit']}/{stats['lines_found']} lines)"
-        ),
-    ]
-    logs.append(
-        f"[coverage] Branch coverage: {stats['branch_pct']:.1f}% "
-        f"({stats['branches_hit']}/{stats['branches_found']} branch points)"
-    )
-    if stats["uncovered"]:
-        logs.append(f"[coverage] Uncovered lines: {', '.join(stats['uncovered'][:10])}")
-    if stats["uncovered_branches"]:
-        logs.append(
-            "[coverage] Partially covered branches: "
-            f"{', '.join(stats['uncovered_branches'][:10])}"
-        )
-    if stats.get("malformed_lines"):
-        logs.append(
-            f"[coverage] Skipped {stats['malformed_lines']} malformed line(s) in coverage.info; "
-            "coverage numbers may be incomplete."
-        )
-    return stats, logs
+_COVERAGE_RECORD_RE = re.compile(r"C '(.*)' (\d{1,20})")
+# Verilator's names for the arms of if and case, and the ones shown. In a chain of else-ifs
+# it calls every `if` but the last "elsif". It files a chain's arms and those of a case under
+# v_line, the others under v_branch.
+_ARMS = {"if": "if", "elsif": "if", "else": "else", "case": "case arm"}
 
 
-_MAX_REPORTED = 200
+def percent(hit: int, found: int) -> float:
+    """Rounded down, so 100.0 means all of them."""
+    return hit * 1000 // found / 10 if found else 0.0
 
 
-def _parse_lcov_info(info_path: Path) -> dict:
-    """Parse lcov info; malformed DA/BRDA lines are skipped and counted, never raised."""
-    current_file = ""
-    lines_found = 0
-    lines_hit = 0
-    uncovered: list[str] = []
-    branches_found = 0
-    branches_hit = 0
-    uncovered_branches: list[str] = []
-    seen_branch_lines: set[str] = set()
-    malformed = 0
+def _line_numbers(ranges: str) -> list[range]:
+    """The lines of a record's "S" field: "12,14-16"."""
+    out = []
+    for part in ranges.split(","):
+        first, _, last = part.partition("-")
+        if len(part) > 19:
+            raise ValueError("not line numbers")
+        out.append(range(int(first), int(last or first) + 1))
+    return out
 
-    try:
-        text = info_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        text = ""
-    for line in text.splitlines():
-        if line.startswith("SF:"):
-            current_file = Path(line[3:]).name
-        elif line.startswith("DA:"):
-            parts = line[3:].split(",")
-            try:
-                line_no, hits = str(int(parts[0])), int(parts[1])
-            except (ValueError, IndexError):
-                malformed += 1
-                continue
-            lines_found += 1
-            if hits > 0:
-                lines_hit += 1
-            else:
-                uncovered.append(f"{current_file}:{line_no}")
-        elif line.startswith("BRDA:"):
-            # BRDA:<line>,<block>,<branch>,<taken>; <taken> is an int or "-" (not executed).
-            parts = line[5:].split(",")
-            try:
-                line_no = str(int(parts[0]))
-                taken_str = parts[3].strip()
-                taken = 0 if taken_str == "-" else int(taken_str)
-            except (ValueError, IndexError):
-                malformed += 1
-                continue
-            branches_found += 1
-            if taken > 0:
-                branches_hit += 1
-            else:
-                key = f"{current_file}:{line_no}"
-                if key not in seen_branch_lines:
-                    seen_branch_lines.add(key)
-                    uncovered_branches.append(key)
 
-    pct = (lines_hit / lines_found * 100.0) if lines_found > 0 else 0.0
-    branch_pct = (branches_hit / branches_found * 100.0) if branches_found > 0 else 0.0
+def parse_coverage(report: str, base: Path, workspace: Path) -> dict:
+    """Line, branch, toggle and expression coverage, and the cover statements reached, from
+    Verilator's coverage.dat. Its own LCOV export mixes them: there a line counts as covered
+    when a signal declared on it changed, and every bit of a signal is a "branch".
+
+    Each point of the source counts once, and is hit if it is in any instance of its module.
+    base is where relative file names start. Raises ValueError if the report is too large."""
+    counts: dict[tuple, int] = {}  # (kind, file, line, column, name) -> hits
+    ranges: dict[tuple, dict[str, int]] = {}  # the lines that run with a point -> hits
+    paths: dict[str, str] = {}  # as in the report -> absolute
+    skipped = 0
+    for record in report.split("\n"):
+        if not record or record.startswith("#"):
+            continue
+        try:
+            text, hits = _COVERAGE_RECORD_RE.fullmatch(record).groups()
+            fields = dict(f.split("\x02", 1) for f in text.split("\x01")[1:])
+            kind = fields["page"].partition("/")[0]
+            line, column, name, file = int(fields["l"]), int(fields["n"]), fields["o"], fields["f"]
+            if "S" in fields:
+                _line_numbers(fields["S"])
+        except (AttributeError, KeyError, ValueError):
+            skipped += 1
+            continue
+        if file not in paths:
+            paths[file] = os.path.normpath(base / unquote(file))
+        point = (kind, paths[file], line, column, name)
+        counts[point] = counts.get(point, 0) + int(hits)
+        if "S" in fields:
+            per_range = ranges.setdefault(point, {})
+            per_range[fields["S"]] = per_range.get(fields["S"], 0) + int(hits)
+
+    def place(path: str, line: int) -> str:
+        shown = os.path.relpath(path, workspace) if Path(path).is_relative_to(workspace) else path
+        return f"{cut(shown, MAX_POINT_NAME_CHARS)}:{line}"
+
+    lines: dict[tuple[str, int], bool] = {}
+    branches: list[tuple] = []
+    toggles: dict[tuple, list[int]] = {}  # (file, line, column, signal) -> [bits, bits that changed]
+    others: dict[str, list[tuple]] = {"v_expr": [], "v_user": []}
+    budget = MAX_COVERED_LINES
+    for point in sorted(counts, key=lambda p: (p[1], p[2], p[3], p[4])):
+        kind, file, line, column, name = point
+        hit = counts[point] > 0
+        if kind in ("v_line", "v_branch"):
+            ran: dict[int, bool] = {}
+            for text, hits in ranges.get(point, {}).items():
+                for numbers in _line_numbers(text):
+                    budget -= len(numbers)
+                    if budget < 0:
+                        raise ValueError(f"more than {MAX_COVERED_LINES} lines")
+                    for n in numbers:
+                        ran[n] = ran.get(n, False) or hits > 0
+            for n, did in ran.items():  # a line is covered if all the code on it ran
+                lines[file, n] = lines.get((file, n), True) and did
+            if kind == "v_branch" or name in _ARMS:
+                branches.append((file, line, f"({_ARMS.get(name, name)})", hit))
+        elif kind == "v_toggle":
+            bits = toggles.setdefault((file, line, column, re.split(r"[\[:]", name, maxsplit=1)[0]), [0, 0])
+            bits[0] += 1
+            bits[1] += hit
+        elif kind in others:
+            others[kind].append((file, line, name, hit))
+        else:
+            skipped += 1
+
+    def missed(points: list[tuple]) -> list[str]:
+        return [f"{place(f, n)} {cut(unquote(name), MAX_POINT_NAME_CHARS)}"
+                for f, n, name, hit in points if not hit]
+
+    def detail(found: int, hit: int, listed: list[str]) -> dict:
+        return {"found": found, "hit": hit, "pct": percent(hit, found),
+                "missed": listed[:MAX_MISSED_DETAIL], "missed_total": len(listed)}
+
+    uncovered = [place(f, n) for (f, n), hit in sorted(lines.items()) if not hit]
+    lines_hit = len(lines) - len(uncovered)
+    untaken = missed(branches)
+    untoggled = [(f, n, f"{signal} ({bits - hit}/{bits} bits)", bits == hit)
+                 for (f, n, _, signal), (bits, hit) in toggles.items()]
+    exprs, covers = missed(others["v_expr"]), missed(others["v_user"])
     return {
-        "lines_found": lines_found,
+        "lines_found": len(lines),
         "lines_hit": lines_hit,
-        "line_pct": round(pct, 2),
-        "uncovered": uncovered[:_MAX_REPORTED],
+        "line_pct": percent(lines_hit, len(lines)),
+        "uncovered": uncovered[:MAX_MISSED],
         "uncovered_total": len(uncovered),
-        "branches_found": branches_found,
-        "branches_hit": branches_hit,
-        "branch_pct": round(branch_pct, 2),
-        "uncovered_branches": uncovered_branches[:_MAX_REPORTED],
-        "uncovered_branches_total": len(uncovered_branches),
-        "malformed_lines": malformed,
+        "branches_found": len(branches),
+        "branches_hit": len(branches) - len(untaken),
+        "branch_pct": percent(len(branches) - len(untaken), len(branches)),
+        "uncovered_branches": untaken[:MAX_MISSED],
+        "uncovered_branches_total": len(untaken),
+        "toggle": detail(sum(b for b, _ in toggles.values()), sum(h for _, h in toggles.values()),
+                         missed(untoggled)),
+        "expression": detail(len(others["v_expr"]), len(others["v_expr"]) - len(exprs), exprs),
+        "cover_statements": detail(len(others["v_user"]), len(others["v_user"]) - len(covers), covers),
+        "skipped_records": skipped,
     }
+
+
+def read_coverage(tb_dir: Path, workspace: Path) -> tuple[dict | None, list[str]]:
+    """The coverage of the simulation that just ran in tb_dir, and log lines about it."""
+    dat = next(tb_dir.rglob("coverage.dat"), None)
+    if dat is None:
+        return None, ["", ("[coverage] No coverage: the simulation wrote no coverage.dat. The testbench's "
+                           "Makefile must give Verilator --coverage when RTL_COVERAGE is 1.")]
+    try:
+        report = read_regular(str(dat), MAX_COVERAGE_BYTES).decode("utf-8", errors="replace")
+        cov = parse_coverage(report, tb_dir, workspace)
+    except ValueError as exc:
+        return None, ["", f"[coverage] No coverage: coverage.dat cannot be used ({exc})."]
+
+    toggle, expression, covers = cov["toggle"], cov["expression"], cov["cover_statements"]
+    logs = [""]
+    for what, unit, pct, hit, found, listed in (
+        ("Line", "lines of code run", cov["line_pct"], cov["lines_hit"], cov["lines_found"], cov["uncovered"]),
+        ("Branch", "arms of if, else and case taken", cov["branch_pct"], cov["branches_hit"],
+         cov["branches_found"], cov["uncovered_branches"]),
+        ("Toggle", "signal bits changed", toggle["pct"], toggle["hit"], toggle["found"], toggle["missed"]),
+        ("Expression", "ways to decide a condition seen", expression["pct"], expression["hit"],
+         expression["found"], expression["missed"]),
+        ("Cover statement", "reached", covers["pct"], covers["hit"], covers["found"], covers["missed"]),
+    ):
+        if found:
+            logs.append(f"[coverage] {what} coverage: {pct:.1f}% ({hit}/{found} {unit})")
+            if listed:
+                logs.append(f"[coverage]   missed: {', '.join(listed[:10])}" + (", ..." if len(listed) > 10 else ""))
+    if cov["skipped_records"]:
+        logs.append(f"[coverage] {cov['skipped_records']} record(s) of coverage.dat were not understood "
+                    "and are not counted.")
+    return cov, logs

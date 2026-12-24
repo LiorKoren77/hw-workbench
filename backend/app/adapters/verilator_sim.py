@@ -27,8 +27,8 @@ from app.services.tool_jail import (
     to_thread_to_the_end,
 )
 from app.services.verilator_reports import (
-    collect_verilator_coverage,
     parse_cocotb_results,
+    read_coverage,
 )
 from app.services.waveform_slicer import slice_waveform_tail
 
@@ -239,7 +239,7 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         coverage, coverage_logs = (
-            await collect_verilator_coverage(tb_dir)
+            await to_thread_to_the_end(read_coverage, tb_dir, Path(workspace_dir).resolve())
             if (cfg.coverage and rc == 0)
             else (None, [])
         )
@@ -261,7 +261,7 @@ class VerilatorSimAdapter(ToolAdapter):
             raise OSError(f"cannot remove {build}")
         # Remove outputs from a previous run so a failed run cannot report stale results.
         (tb_dir / "results.xml").unlink(missing_ok=True)
-        (tb_dir / "coverage.info").unlink(missing_ok=True)
+        (tb_dir / "coverage.info").unlink(missing_ok=True)  # written by earlier versions
         for cov_dat in tb_dir.rglob("coverage.dat"):
             cov_dat.unlink(missing_ok=True)
         # Waveform dumps too, otherwise _preview_waveform would show an earlier run's.
@@ -359,9 +359,13 @@ class VerilatorSimAdapter(ToolAdapter):
         if tests and tests.get("skipped"):
             parts.append(f"{tests['skipped']} skipped")
         if coverage:
-            parts.append(f"{coverage['line_pct']:.1f}% line coverage")
-            if coverage.get("branches_found"):
-                parts.append(f"{coverage['branch_pct']:.1f}% branch coverage")
+            for found, pct, what in (
+                (coverage["lines_found"], coverage["line_pct"], "line"),
+                (coverage["branches_found"], coverage["branch_pct"], "branch"),
+                (coverage["toggle"]["found"], coverage["toggle"]["pct"], "toggle"),
+            ):
+                if found:
+                    parts.append(f"{pct:.1f}% {what} coverage")
         detail = f" ({', '.join(parts)})" if parts else ""
         if passed:
             summary = f"Simulation passed{detail}."

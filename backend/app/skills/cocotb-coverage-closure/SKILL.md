@@ -26,7 +26,7 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 
 1. Run `verilator_sim(tb_dir="tb", coverage=true)` (full suite).
 2. If `status` is "failed" or any test failed, stop. Diagnose with `log_tail`, `diagnostics`, and `waveform_slice` as in normal debugging. Do not add tests until the suite is green.
-3. Record `line_pct`, `branch_pct`, `uncovered`, `uncovered_branches`, and the totals (`uncovered_total`, `uncovered_branches_total`). Lists are capped at 200; if a total exceeds the list length, work through the visible gaps first and re-run to reveal more.
+3. Record `line_pct`, `branch_pct`, `uncovered`, `uncovered_branches`, and the totals (`uncovered_total`, `uncovered_branches_total`). `toggle`, `expression` and `cover_statements` have the same for signal bits, for the ways a condition can be decided, and for `cover` statements (`found`, `hit`, `pct`, `missed`, `missed_total`). Lists are capped at 200 (50 for these three); if a total exceeds the list length, work through the visible gaps first and re-run to reveal more.
 
 ## 3. Gap triage
 
@@ -36,7 +36,12 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
    - Stimulus gap: valid behavior not yet exercised (boundary addresses, back-to-back transfers, backpressure or wait-states, error responses, mid-transaction reset, full/empty conditions).
    - Testbench limitation: drivers or fixed parameters in `tb/` prevent reaching it.
    - Structurally unreachable: defensive `default:` arms, tied-off ports, constant address bits, dead code.
-4. Note that Verilator branch points include toggle-like points. A partially covered branch line may mean a signal bit never toggled both ways, not only an untaken `if`/`else`.
+4. How to read the lists:
+   - `uncovered`: a line is listed if any code on it never ran, also when other code on the same line did.
+   - `uncovered_branches`: an arm that was never taken, as `file:line (if)`, `(else)` or `(case arm)`. The line of an `(else)` is that of its `if`, and there may be no `else` in the source: then the condition was never false.
+   - `toggle`: signals with bits that never changed. This says nothing about untested code; look at it only after lines and branches, or when the user asks for toggle coverage.
+   - A point counts once however many instances the module has, and is covered if one of them reached it.
+   - An arm that leaves by `return`, `break` or `continue` is always listed, because Verilator does not count it. Do not write tests for it: report it as "not counted by the tool", after checking that a test does reach it.
 5. Prioritize by expected gain: gaps that share one scenario, larger uncovered blocks, and FSM or decode paths first. Check `spec/soc_spec.json` (`get_soc_spec`) and `spec/protocols.json` for valid addresses and protocol rules before designing stimulus.
 
 ## 4. Write tests
@@ -46,7 +51,7 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 - One scenario per test, with a descriptive name (for example `test_uart_rx_framing_error`).
 - Trace each gap back to top-level ports or the intended bus interface to derive the exact sequence.
 - Make every test self-checking: assert read-back data, response codes, flags, or outputs. Executing a line without checking it is not enough.
-- For toggle-like branch gaps, drive valid data and address patterns that flip every active bit both ways, such as `0xAAAA_AAAA` then `0x5555_5555`, where architecturally valid. Keep values within legal ranges from the spec.
+- For toggle gaps, drive valid data and address patterns that flip every active bit both ways, such as `0xAAAA_AAAA` then `0x5555_5555`, where architecturally valid. Keep values within legal ranges from the spec.
 - If a new test needs a new helper, define it in the same module and do not alter existing helpers.
 
 ## 5. Iterate
@@ -59,8 +64,8 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 ## 6. Final report
 
 Report concisely:
-1. Coverage before and after, for both line and branch (percent and hit/found counts), from the final full-suite run.
+1. Coverage before and after, for line and branch, and toggle if it was a target (percent and hit/found counts), from the final full-suite run.
 2. Tests added, with the scenario and the gaps each one closes.
-3. Remaining gaps, each with `file:line` and its classification (stimulus gap not yet closed, testbench limitation, structurally unreachable, needs human input).
+3. Remaining gaps, each with `file:line` and its classification (stimulus gap not yet closed, testbench limitation, structurally unreachable, not counted by the tool, needs human input).
 4. Waiver candidates with `file:line` and a justification. Suggest Verilator `coverage_off` / `coverage_on` pragmas or rules in a `.vlt` file, for example `coverage_off -file "rtl/foo.sv" -lines 120-124`. Do not create waiver files unless asked.
 5. Any suspected RTL bugs found along the way, described but not fixed.

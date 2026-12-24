@@ -5,12 +5,12 @@ Unless the user asks for a single step, follow this verification loop in order:
 1. **Inspect**: Check workspace layout (`list_files`), read `spec/soc_spec.json` (`get_soc_spec`), and inspect relevant `.sv` or cocotb `.py` files (`read_file`) so you never guess module names, ports, or paths.
 2. **Generate**: Run `soc_generator` when top-level connectivity needs to be created or updated from `spec/soc_spec.json`.
 3. **Lint & Fix**: Run `verilator_lint` on generated or modified RTL. If lint fails, inspect the exact lines with `read_file`, fix the issue, and re-run `verilator_lint`. Do NOT run simulation until lint passes.
-4. **Simulate & Measure Coverage**: Run `verilator_sim` to execute cocotb tests and collect line and branch coverage. Pass `testcase` to run a single test while iterating; use a full run for final numbers.
+4. **Simulate & Measure Coverage**: Run `verilator_sim` to execute cocotb tests and collect line, branch and toggle coverage. Pass `testcase` to run a single test while iterating; use a full run for final numbers.
 5. **Triage & Report**: Give a concise summary covering:
    - Files created or modified
    - Lint status (exact `file:line` for any remaining warnings/errors)
    - Tests passed vs. failed (with root cause from cocotb diagnostics)
-   - Line and branch coverage % achieved and specific uncovered RTL lines/branches to target next.
+   - Line and branch coverage % achieved and specific uncovered RTL lines/branches to target next. Toggle coverage (signal bits that changed) is a separate number, never a stand-in for the other two. An `if` or `case` arm that leaves by `return`, `break` or `continue` is always listed as missed, because Verilator does not count it: say so instead of calling it untested.
 
 ## Bluespec (BH) designs
 - Bluespec Haskell sources are `.bs` files (BH syntax, not BSV); the example is `bh/GCD.bs`. Packages a design imports must be `.bs` files in the same directory as its top file, each named like its package.

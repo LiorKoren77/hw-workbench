@@ -858,9 +858,35 @@ def test_cocotb_sim_uses_the_flags_and_the_top_of_this_run(tmp_path):
     assert res.status == "failed" and "1/1 tests failed" in res.summary, (res, log)
 
     makefile.write_text(text)
+    _write(tmp_path, "rtl/cnt.sv", """
+        module cnt(input logic clk, output logic [7:0] q, output logic [19:0] wide, output logic still);
+            initial begin q = 0; wide = 0; still = 0; end
+            always_ff @(posedge clk) begin
+                q <= q + 8'd1;
+                wide <= ~wide;
+                if (q == 8'd201) q <= 8'd7;
+                else if (q == 8'd202) q <= 8'd8;
+                case (q[7:6])
+                    2'd0: still <= 1'b0;
+                    default: still <= 1'b1;
+                endcase
+            end
+        endmodule
+    """)
     res, log = _simulate(tmp_path, coverage=True)
     assert res.status == "passed", (res, log)
-    assert res.metadata["coverage"] and res.metadata["coverage"]["lines_found"] > 0, (res, log)
+    # What did not run, by the kind of point; no declaration is a line, no bit is a branch.
+    cov = res.metadata["coverage"]
+    source = (tmp_path / "rtl/cnt.sv").read_text().splitlines()
+    line = {text: f"rtl/cnt.sv:{next(i for i, s in enumerate(source, 1) if text in s)}"
+            for text in ("module", "'d201", "'d202", "default")}
+    assert cov["uncovered"] == [line["'d201"], line["'d202"], line["default"]], (cov, log)
+    assert cov["uncovered_branches"] == [
+        line["'d201"] + " (if)", line["'d202"] + " (if)", line["default"] + " (case arm)"], (cov, log)
+    assert (cov["branches_hit"], cov["branches_found"]) == (2, 5), (cov, log)
+    assert line["module"] + " still (1/1 bits)" in cov["toggle"]["missed"], (cov, log)
+    assert not any("wide" in signal for signal in cov["toggle"]["missed"]), (cov, log)
+    assert cov["skipped_records"] == 0, (cov, log)
 
 
 @needs_cocotb

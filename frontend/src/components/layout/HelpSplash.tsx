@@ -36,7 +36,7 @@ const CAPABILITIES: Capability[] = [
   {
     title: "Simulate with Verilator + cocotb",
     tool: "verilator_sim",
-    text: "Runs the cocotb testbench, reports pass/fail per test, line and branch coverage, and a waveform.",
+    text: "Runs the cocotb testbench, reports pass/fail per test, line, branch and toggle coverage, and a waveform.",
     prompts: ["Run the simulation and summarize the test results and coverage."],
   },
   {

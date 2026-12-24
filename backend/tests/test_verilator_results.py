@@ -10,7 +10,13 @@ from app.adapters import verilator_sim
 from app.adapters.base import DiagnosticList
 from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
 from app.models import Diagnostic
-from app.services.verilator_reports import parse_cocotb_results
+from app.services import verilator_reports
+from app.services.verilator_reports import (
+    parse_cocotb_results,
+    parse_coverage,
+    percent,
+    read_coverage,
+)
 
 
 def _xml(tmp_path: Path, body: str) -> Path:
@@ -267,3 +273,106 @@ def test_only_file_names_used_once_are_resolved(tmp_path):
         (tmp_path / name).write_text("")
     sources = [tmp_path / n for n in ("rtl/ram.sv", "rtl/two.v", "rtl/inc.sv", "rtl_gen/two.v")]
     assert unambiguous(tmp_path, sources) == {"ram.sv": tmp_path / "rtl/ram.sv"}
+
+
+def _point(kind: str, line: int, name: str, hits: int, lines: str = "", file="/ws/rtl/a.sv", col=5, mod="a") -> str:
+    """A record of coverage.dat as Verilator 5.036 writes it."""
+    fields = [("f", file), ("l", line), ("n", col), ("page", f"{kind}/{mod}"), ("o", name)]
+    fields += [("S", lines)] if lines else []
+    return "C '" + "".join(f"\x01{k}\x02{v}" for k, v in [*fields, ("h", "top.u_a")]) + f"' {hits}"
+
+
+def _coverage(*records: str) -> dict:
+    return parse_coverage("\n".join(["# SystemC::Coverage-3", *records, ""]), Path("/ws/tb"), Path("/ws"))
+
+
+def test_coverage_counts_lines_and_branches_by_what_they_are():
+    """Verilator's LCOV export has one "line" per declared signal and one "branch" per bit."""
+    ports = [_point("v_toggle", 3, f"data[{i}]", 7) for i in range(20)]
+    cov = _coverage(
+        *ports,
+        _point("v_toggle", 4, "resp[0]", 0), _point("v_toggle", 4, "resp[1]", 7),
+        _point("v_line", 10, "block", 50, "10,14"),
+        _point("v_line", 11, "elsif", 9, "11"),  # if (rst) ...
+        _point("v_line", 12, "elsif", 0, "12"),  # else if (a && b) ...: never
+        _point("v_expr", 12, "(a==0) => 0", 41, col=20),  # its condition was evaluated
+        _point("v_expr", 12, "(a==1 && b==1) => 1", 0, col=20),
+        _point("v_branch", 13, "if", 41, "13"), _point("v_branch", 13, "else", 0, col=6),
+        _point("v_line", 21, "case", 0, "21-22"),
+        _point("v_user", 30, "c_full", 0, "30"),
+    )
+    assert (cov["lines_hit"], cov["lines_found"], cov["line_pct"]) == (4, 7, 57.1)
+    assert cov["uncovered"] == ["rtl/a.sv:12", "rtl/a.sv:21", "rtl/a.sv:22"]
+    assert (cov["branches_hit"], cov["branches_found"]) == (2, 5)
+    assert cov["uncovered_branches"] == ["rtl/a.sv:12 (if)", "rtl/a.sv:13 (else)", "rtl/a.sv:21 (case arm)"]
+    assert (cov["toggle"]["hit"], cov["toggle"]["found"]) == (21, 22)
+    assert cov["toggle"]["missed"] == ["rtl/a.sv:4 resp (1/2 bits)"]
+    assert cov["expression"]["missed"] == ["rtl/a.sv:12 (a==1 && b==1) => 1"]
+    assert cov["cover_statements"]["missed"] == ["rtl/a.sv:30 c_full"]
+
+
+def test_a_line_is_covered_only_if_all_its_code_ran():
+    # always @(posedge clk) if (en) q <= d;
+    block, arm = _point("v_line", 5, "block", 50, "5"), ("v_branch", 5, "if", 0, "5")
+    assert _coverage(block, _point(*arm, col=20))["uncovered"] == ["rtl/a.sv:5"]
+    # The same arm in a variant of the module with another parameter: once in the source.
+    cov = _coverage(block, _point(*arm, col=20), _point("v_branch", 5, "if", 3, "5", col=20, mod="a__W8"))
+    assert cov["uncovered"] == [] and (cov["branches_hit"], cov["branches_found"]) == (1, 1)
+    # Code that only a variant that never ran has.
+    cov = _coverage(_point("v_branch", 5, "if", 3, "5-6"), _point("v_branch", 5, "if", 0, "5,7", mod="a__W8"))
+    assert cov["uncovered"] == ["rtl/a.sv:7"]
+
+
+def test_signals_with_one_name_on_one_line_are_not_one_signal():
+    cov = _coverage(_point("v_toggle", 1, "q", 3, col=40), _point("v_toggle", 1, "q", 0, col=90, mod="b"))
+    assert cov["toggle"]["missed"] == ["rtl/a.sv:1 q (1/1 bits)"]
+
+
+def test_coverage_names_files_from_the_workspace():
+    cov = _coverage(*(_point("v_line", 9, "block", 0, "9", file=f)
+                      for f in ("/ws/rtl/a.sv", "/ws/rtl/sub/a.sv", "../rtl/b.sv", "/opt/bsc/lib/Verilog/FIFO2.v")))
+    assert cov["uncovered"] == ["/opt/bsc/lib/Verilog/FIFO2.v:9", "rtl/a.sv:9", "rtl/b.sv:9", "rtl/sub/a.sv:9"]
+    # One header, included by two paths.
+    cov = _coverage(_point("v_line", 9, "block", 0, "9", file="defs.svh"),
+                    _point("v_line", 9, "block", 4, "9", file="/ws/tb/defs.svh"))
+    assert (cov["lines_hit"], cov["lines_found"]) == (1, 1)
+
+
+def test_records_that_are_not_understood_are_counted_not_raised():
+    cov = _coverage(_point("v_line", 1, "block", 1, "1"), "C 'x' 1", "junk", _point("v_line", 1, "block", 1, "a-b"),
+                    _point("v_line", 1, "block", 1, "1-" + "9" * 30),
+                    _point("v_line", "x", "block", 1), _point("v_new", 1, "thing", 1),
+                    _point("v_line", 1, "block", 1, "1")[:-2])
+    assert cov["skipped_records"] == 7 and cov["lines_found"] == 1
+
+
+@pytest.mark.parametrize("hit, found, pct", [(2499, 2500, 99.9), (19999, 20000, 99.9), (7, 7, 100.0), (0, 0, 0.0),
+                                             (999, 1000, 99.9), (1, 3, 33.3)])
+def test_only_everything_is_100_percent(hit, found, pct):
+    assert percent(hit, found) == pct
+
+
+def test_read_coverage(tmp_path, monkeypatch):
+    tb = tmp_path / "tb"
+    tb.mkdir()
+    cov, logs = read_coverage(tb, tmp_path)
+    assert cov is None and "wrote no coverage.dat" in logs[-1]
+
+    dat = tb / "coverage.dat"
+    dat.write_text(_point("v_line", 5, "block", 1, "5-6", file=str(tmp_path / "rtl/a.sv"))
+                   + "\n" + _point("v_line", 8, "case", 0, "8", file=str(tmp_path / "rtl/a.sv")) + "\n")
+    cov, logs = read_coverage(tb, tmp_path)
+    assert "[coverage] Line coverage: 66.6% (2/3 lines of code run)" in logs, logs
+    assert "[coverage]   missed: rtl/a.sv:8" in logs and not any("Toggle" in line for line in logs)
+    res = VerilatorSimAdapter()._build_result("r", 0, DiagnosticList(), {}, "", None, cov)
+    assert "66.6% line coverage, 0.0% branch coverage)" in res.summary
+
+    # The simulation writes the file, so it can hold anything.
+    dat.write_text(_point("v_line", 1, "block", 1, "1-999999999"))
+    assert read_coverage(tb, tmp_path)[0] is None
+    monkeypatch.setattr(verilator_reports, "MAX_COVERAGE_BYTES", 10)
+    cov, logs = read_coverage(tb, tmp_path)
+    assert cov is None and "larger than" in logs[-1]
+    dat.unlink()
+    dat.symlink_to("/etc/passwd")
+    assert read_coverage(tb, tmp_path)[0] is None

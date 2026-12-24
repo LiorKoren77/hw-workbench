@@ -209,7 +209,7 @@
     </g>
     <rect x="36" y="562" width="588" height="44" rx="10" fill="#fff" stroke="#0f9d8a" stroke-dasharray="5 4"/>
     <text x="330" y="580" text-anchor="middle" font-size="12" fill="#0b6e61" font-weight="700">sandbox.py · paths confined to workspace/ · subprocess in empty network namespace</text>
-    <text x="330" y="597" text-anchor="middle" font-size="11" fill="#5b6478">verilator · make · cocotb · verilator_coverage · pywellen (FST waveform tail)</text>
+    <text x="330" y="597" text-anchor="middle" font-size="11" fill="#5b6478">verilator · make · cocotb · pywellen (FST waveform tail)</text>
     <line x1="584" y1="356" x2="400" y2="498" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
     <line x1="380" y1="356" x2="318" y2="498" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
 
@@ -222,7 +222,7 @@
       <rect x="872" y="500" width="88" height="50" rx="8" fill="#fff" stroke="#c6ccd8"/><text x="916" y="530" text-anchor="middle">tb/</text>
     </g>
     <text x="820" y="582" text-anchor="middle" font-size="11" fill="#5b6478">soc_spec.json → soc_top.sv (generated)</text>
-    <text x="820" y="600" text-anchor="middle" font-size="11" fill="#5b6478">test_*.py · Makefile · coverage.info · dump.fst</text>
+    <text x="820" y="600" text-anchor="middle" font-size="11" fill="#5b6478">test_*.py · Makefile · coverage.dat · dump.fst</text>
     <line x1="640" y1="540" x2="658" y2="540" stroke="#7a849a" stroke-width="1.4" marker-end="url(#ar)"/>
     <line x1="151" y1="356" x2="700" y2="498" stroke="#c6ccd8" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#ar)"/>
   </svg>
@@ -258,7 +258,7 @@
     <tr><td><code>adapters/*</code></td><td>One class per tool: Pydantic params model and an async <code>run()</code> that yields log lines and ends with a <code>ToolRunResult</code>.</td></tr>
     <tr><td><code>services/run_service.py</code></td><td>Run lifecycle, log buffer, WebSocket subscribers.</td></tr>
     <tr><td><code>services/workspace_service.py</code></td><td>Tree, read, write and edit inside <code>workspace/</code> with path and extension checks.</td></tr>
-    <tr><td><code>services/verilator_reports.py</code></td><td>Parses cocotb <code>results.xml</code> and LCOV coverage (lines + branch points, uncovered lists).</td></tr>
+    <tr><td><code>services/verilator_reports.py</code></td><td>Parses cocotb <code>results.xml</code> and Verilator's <code>coverage.dat</code> (line, branch, toggle and expression coverage, with what was missed).</td></tr>
     <tr><td><code>services/waveform_slicer.py</code></td><td>Tail table of the FST waveform, so the agent can "see" the last cycles of a failing test.</td></tr>
     <tr><td><code>services/sandbox.py</code></td><td>Workspace path confinement and network isolation for tool subprocesses.</td></tr>
   </table>
@@ -306,7 +306,7 @@
     <tr><td><code>load_skill</code></td><td>Fetch the full instructions of a skill listed in the prompt.</td><td>Only skills shipped in <code>app/skills/</code>.</td></tr>
     <tr><td><code>soc_generator</code></td><td>Spec → validated <code>soc_top.sv</code>.</td><td>Input and output paths inside the workspace; output must be <code>.sv</code>/<code>.v</code>.</td></tr>
     <tr><td><code>verilator_lint</code></td><td><code>verilator --lint-only -Wall</code> with parsed diagnostics.</td><td>Sources inside the workspace; no network.</td></tr>
-    <tr><td><code>verilator_sim</code></td><td>cocotb tests via <code>make</code>; pass/fail per test, line + branch coverage, uncovered lines, waveform tail. Optional single <code>testcase</code>.</td><td>Testbench dir inside the workspace; no network; 300 s wait.</td></tr>
+    <tr><td><code>verilator_sim</code></td><td>cocotb tests via <code>make</code>; pass/fail per test, line, branch and toggle coverage, uncovered lines, waveform tail. Optional single <code>testcase</code>.</td><td>Testbench dir inside the workspace; no network; 300 s wait.</td></tr>
   </table>
 
   <div class="grid g2" style="margin-top:18px">
