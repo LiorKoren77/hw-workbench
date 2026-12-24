@@ -17,6 +17,7 @@ a simulation, and more:
   and one compile runs at a time.
 - Its Verilog reaches ``rtl_gen/`` only if bsc succeeded and every file it wrote is a
   regular, size-capped ``<module>.v`` that passes ``check_hdl_source``: all files or none.
+  What it was made from is written down with it (``bsc_sources``).
 """
 
 import asyncio
@@ -35,7 +36,7 @@ from pydantic import BaseModel, Field
 from app.adapters.base import ToolAdapter
 from app.agent.policy import PolicyError, check_bh_source, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
-from app.services import landlock_exec
+from app.services import bsc_sources, landlock_exec
 from app.services.hdl_guard import bsc_home
 from app.services.sandbox import (
     SandboxError,
@@ -339,6 +340,22 @@ class BscCompileAdapter(ToolAdapter):
                 yield f"[bsc] REFUSED: {why}"
                 diagnostics.insert(0, Diagnostic(severity="error", message=why))
             errors = [d for d in diagnostics if d.severity == "error"]
+        about_others = ""
+        if rc == 0 and not errors:
+            try:
+                removed, outdated = await asyncio.to_thread(
+                    bsc_sources.record, root, rel_file, run_dir / "src", self._packages(run_dir),
+                    [Path(g).stem for g in generated])
+            except (OSError, ValueError) as exc:
+                yield f"[bsc] WARNING: could not write down what the Verilog was compiled from: {exc}"
+            else:
+                if removed:
+                    about_others += f" Removed {', '.join(removed)}: no longer in the source."
+                if outdated:
+                    about_others += (f" Still out of date: {', '.join(outdated)}, not generated this time "
+                                     "(pass top, or compile the file that defines it now).")
+                if about_others:
+                    yield f"[bsc]{about_others}"
         passed = rc == 0 and not errors and bool(generated)
         if passed:
             summary = f"Compiled {rel_file}: {', '.join(generated)}."
@@ -352,11 +369,17 @@ class BscCompileAdapter(ToolAdapter):
             tool_id=self.tool_id,
             capability=self.capability,
             status="passed" if passed else "failed",
-            summary=summary,
+            summary=summary + about_others,
             diagnostics=diagnostics[:MAX_DIAGNOSTICS],
             artifacts={Path(g).stem: g for g in generated},
             metadata={"return_code": rc, "file": rel_file, "top": cfg.top},
         )
+
+    @staticmethod
+    def _packages(run_dir: Path) -> set[str]:
+        """The packages bsc compiled: the top file's and all it imports, but for its library's."""
+        staged = {p.stem for p in (run_dir / "src").glob("*.bs")}
+        return staged & {p.stem for p in (run_dir / "out" / "bo").glob("*.bo")}
 
     def _publish(self, root: Path, vdir: Path) -> tuple[list[str], list[str]]:
         """Check every file bsc wrote to vdir; if all pass, put them in rtl_gen/, each by an

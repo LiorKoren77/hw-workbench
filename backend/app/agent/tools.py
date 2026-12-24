@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from app.adapters.base import user_only_params
 from app.agent.policy import AGENT_EDA_TOOLS, PolicyError
 from app.agent.specs import ToolSpec, clean_schema
 from app.agent.workspace_tools import WORKSPACE_TOOLS
@@ -40,7 +41,10 @@ def _eda_tool_specs(registry: ToolRegistry) -> list[ToolSpec]:
         if tool_id not in AGENT_EDA_TOOLS or adapter is None:
             continue
         desc = meta.get("description") or getattr(adapter, "description", None) or f"Run {tool_id} hardware tool."
-        specs.append(ToolSpec(tool_id, desc, clean_schema(adapter.params_schema())))
+        schema = clean_schema(adapter.params_schema())
+        hidden = user_only_params(adapter.params_model)
+        schema["properties"] = {k: v for k, v in schema["properties"].items() if k not in hidden}
+        specs.append(ToolSpec(tool_id, desc, schema))
     return specs
 
 
@@ -138,6 +142,9 @@ async def _run_eda_tool(
     on_run_started: RunStarted | None,
 ) -> dict[str, Any]:
     """Start an EDA adapter run and wait for it to finish."""
+    if refused := sorted(run_service.user_only_params(name) & args.keys()):
+        return {"ok": False, "error": f"Refused: only the user can set {', '.join(refused)} (in the Tools "
+                "pane, under Params). Fix the cause instead, or tell the user what they can do."}
     run = run_service.start_run(name, args)
     try:
         if on_run_started:

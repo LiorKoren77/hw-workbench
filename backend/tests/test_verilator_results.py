@@ -9,8 +9,12 @@ import pytest
 from app.adapters import verilator_sim
 from app.adapters.base import DiagnosticList
 from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
+from app.agent import tools
 from app.models import Diagnostic
+from app.registry import registry
 from app.services import verilator_reports
+from app.services.bsc_sources import record
+from app.services.run_service import RunService
 from app.services.verilator_reports import (
     parse_cocotb_results,
     parse_coverage,
@@ -165,7 +169,7 @@ async def _no_problems(*args):
     return []
 
 
-def _run_with_fake_make(ws: Path, monkeypatch, make):
+def _run_with_fake_make(ws: Path, monkeypatch, make, **params):
     """Run the adapter with make(tb_dir) in place of the real process."""
     (ws / "rtl").mkdir(exist_ok=True)
     (ws / "rtl/top.sv").write_text("")
@@ -180,7 +184,7 @@ def _run_with_fake_make(ws: Path, monkeypatch, make):
     monkeypatch.setattr(VerilatorSimAdapter, "_spawn_process", spawn)
 
     async def go():
-        return [x async for x in VerilatorSimAdapter().run("r", str(ws), {"coverage": False})]
+        return [x async for x in VerilatorSimAdapter().run("r", str(ws), {"coverage": False, **params})]
 
     return asyncio.run(go())[-1]
 
@@ -376,3 +380,46 @@ def test_read_coverage(tmp_path, monkeypatch):
     dat.unlink()
     dat.symlink_to("/etc/passwd")
     assert read_coverage(tb, tmp_path)[0] is None
+
+
+def test_a_simulation_of_out_of_date_verilog_is_refused_unless_the_user_forces_it(tmp_path, monkeypatch):
+    def make(tb):
+        started.append(tb)
+        (tb / "sim_build").mkdir()
+        (tb / "sim_build/Vtop.mk").write_text("")
+        _xml(tb, '<testcase name="a"/>')
+
+    started: list[Path] = []
+    (tmp_path / "bh").mkdir()
+    (tmp_path / "rtl_gen").mkdir()
+    (tmp_path / "bh/A.bs").write_text("package A where")
+    (tmp_path / "rtl_gen/mkA.v").write_text("module mkA; endmodule")
+    res = _run_with_fake_make(tmp_path, monkeypatch, make)
+    assert res.status == "passed" and "not compared with a .bs source: rtl_gen/mkA.v" in res.summary
+
+    record(tmp_path, "bh/A.bs", tmp_path / "bh", {"A"}, ["mkA"])
+    res = _run_with_fake_make(tmp_path, monkeypatch, make)
+    assert res.status == "passed" and res.summary == "Simulation passed (1/1 tests passed)."
+
+    (tmp_path / "bh/A.bs").write_text("package A where -- a bug")
+    started.clear()
+    res = _run_with_fake_make(tmp_path, monkeypatch, make)
+    assert res.status == "failed" and started == []
+    assert "rtl_gen/mkA.v is out of date (bh/A.bs has changed)" in res.summary and "bsc_compile" in res.summary
+    assert [(d.severity, d.file) for d in res.diagnostics] == [("error", "rtl_gen/mkA.v")]
+
+    res = _run_with_fake_make(tmp_path, monkeypatch, make, allow_outdated=True)
+    assert res.status == "passed" and res.summary.startswith("ON OUT-OF-DATE VERILOG (rtl_gen/mkA.v")
+    assert [(d.severity, d.file) for d in res.diagnostics] == [("warning", "rtl_gen/mkA.v")]
+    assert res.metadata["outdated"] == ["rtl_gen/mkA.v"]
+
+
+def test_only_the_user_can_force_a_run_on_out_of_date_verilog(tmp_path):
+    async def call(args):
+        return await tools.dispatch_tool("verilator_sim", args, allowed=frozenset({"verilator_sim"}),
+                                         run_service=RunService(registry, workspace_dir=str(tmp_path)),
+                                         workspace_service=None)
+
+    answer = asyncio.run(call({"allow_outdated": True}))
+    assert answer["ok"] is False and "only the user can set allow_outdated" in answer["error"]
+    assert "run_id" not in answer

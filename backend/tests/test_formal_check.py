@@ -22,7 +22,7 @@ from app.adapters.formal_check import (
 )
 from app.agent import loop, policy
 from app.models import ToolRunResult
-from app.services import landlock_exec, tool_jail, waveform_slicer
+from app.services import bsc_sources, landlock_exec, tool_jail, waveform_slicer
 
 
 def _landlock_abi() -> int:
@@ -302,6 +302,29 @@ def test_sby_runs_jailed_on_a_copy_with_a_memory_cap(tmp_path, fake_sby):
     assert env["PATH"].split(os.pathsep)[0] == str(Path(formal_check.sys.executable).parent)
     assert env["TMPDIR"] == str(run_dir / "out" / "tmp") and "PYTHONPATH" not in env
     assert not run_dir.exists()  # removed after the run
+
+
+def test_a_check_of_out_of_date_verilog_is_refused_unless_the_user_forces_it(tmp_path, fake_sby):
+    _write(tmp_path, "bh/A.bs", "package A where\n")
+    _counter(tmp_path, rel="rtl_gen/mkA.v")
+    bsc_sources.record(tmp_path, "bh/A.bs", tmp_path / "bh", {"A"}, ["mkA"])
+    params = {"files": ["rtl_gen/mkA.v"], "top": "counter", "mode": "prove", "engine": "abc_pdr"}
+
+    seen = fake_sby(FakeProc([PASS_OUT]))
+    _, res = run_formal(tmp_path, params)
+    assert res.status == "passed" and res.summary.startswith("PASS: Proved") and "Note" not in res.summary
+
+    _write(tmp_path, "bh/A.bs", "package A where\n-- a bug\n")
+    seen = fake_sby(FakeProc([PASS_OUT]))
+    spawns = seen.get("sby_spawns")
+    _, res = run_formal(tmp_path, params)
+    assert res.status == "failed" and seen.get("sby_spawns") == spawns
+    assert "rtl_gen/mkA.v is out of date (bh/A.bs has changed)" in res.summary
+    assert res.diagnostics[0].severity == "error" and res.diagnostics[0].file == "rtl_gen/mkA.v"
+
+    _, res = run_formal(tmp_path, {**params, "allow_outdated": True})
+    assert res.status == "passed" and res.summary.startswith("ON OUT-OF-DATE VERILOG (rtl_gen/mkA.v is out of")
+    assert "PASS: Proved" in res.summary and res.diagnostics[-1].severity == "warning"
 
 
 def test_a_fail_is_reported_at_its_file_line_and_step(tmp_path, fake_sby):

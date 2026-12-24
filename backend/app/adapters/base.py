@@ -44,6 +44,16 @@ class DiagnosticList:
 class EmptyParams(BaseModel):
     pass
 
+# json_schema_extra of an option that only the user may set, in the UI: the agent is not
+# offered it, and a call from the agent that has it is refused.
+USER_ONLY = {"user_only": True}
+
+
+def user_only_params(model: type[BaseModel]) -> set[str]:
+    return {name for name, f in model.model_fields.items()
+            if isinstance(f.json_schema_extra, dict) and f.json_schema_extra.get("user_only")}
+
+
 class ToolAdapter(ABC):
     tool_id: str
     display_name: str

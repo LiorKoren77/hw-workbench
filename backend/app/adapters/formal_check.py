@@ -43,10 +43,10 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, model_validator
 
-from app.adapters.base import ToolAdapter
+from app.adapters.base import USER_ONLY, ToolAdapter
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
-from app.services import landlock_exec, waveform_slicer
+from app.services import bsc_sources, landlock_exec, waveform_slicer
 from app.services.hdl_guard import bsc_home
 from app.services.sandbox import (
     SandboxError,
@@ -161,6 +161,9 @@ class FormalCheckParams(BaseModel):
         default_factory=list, max_length=MAX_TRACE_SIGNALS,
         description="Signals to show first in the counterexample table, named below the top "
         "module (e.g. q, u_fifo.count). Without them it shows the top module's own signals.",
+    )
+    allow_outdated: bool = Field(
+        default=False, description=bsc_sources.ALLOW_OUTDATED, json_schema_extra=USER_ONLY
     )
 
     @model_validator(mode="after")
@@ -680,6 +683,13 @@ class FormalCheckAdapter(ToolAdapter):
                     yield f"[sby] REFUSED: {p}"
                 yield self._failed(run_id, "Refused to check: " + "; ".join(problems[:8]))
                 return
+            fresh = await asyncio.to_thread(bsc_sources.check, root, cfg.files)
+            if (msg := fresh.refusal()) and not cfg.allow_outdated:
+                yield f"[sby] ERROR: {msg}"
+                yield self._failed(run_id, msg).model_copy(update={"diagnostics": fresh.warnings("error")})
+                return
+            for note in fresh.notes():
+                yield f"[sby] {note}"
 
             sby, prlimit = shutil.which("sby"), shutil.which("prlimit")
             if not sby or not prlimit:
@@ -705,7 +715,7 @@ class FormalCheckAdapter(ToolAdapter):
                     self._check(run_id, run_dir, cfg, str(Path(sby).resolve()), prlimit, libdir)
                 ) as items:
                     async for item in items:
-                        yield item
+                        yield fresh.mark(item) if isinstance(item, ToolRunResult) else item
             finally:
                 await asyncio.shield(asyncio.to_thread(remove_tree, run_dir))
 

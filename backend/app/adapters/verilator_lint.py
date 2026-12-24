@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field
 from app.adapters.base import DiagnosticList, ToolAdapter
 from app.adapters.verilator_sim import BSC_WARNINGS_OFF
 from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib
 from app.services.sandbox import (
     SandboxError,
@@ -116,6 +117,13 @@ class VerilatorLintAdapter(ToolAdapter):
             if passed
             else f"Lint finished with {diagnostics.total} diagnostic(s) (exit code {rc}).{diagnostics.note()}"
         )
+        # Out-of-date Verilog is only a warning here: lint does not say what a design does. All
+        # of rtl_gen/, because it finds the modules it needs there by itself.
+        searched = sorted(f"rtl_gen/{p.name}" for p in gen.glob("*.v")) if "rtl_gen" in libs else []
+        fresh = await asyncio.to_thread(bsc_sources.check, root, [*rel_sources, *searched])
+        for note in fresh.notes():
+            yield f"[verilator-lint] {note}"
+            summary = f"{summary} {note}"
 
         yield ToolRunResult(
             run_id=run_id,
@@ -123,7 +131,7 @@ class VerilatorLintAdapter(ToolAdapter):
             capability=self.capability,
             status="passed" if passed else "failed",
             summary=summary,
-            diagnostics=diagnostics.listed,
+            diagnostics=diagnostics.listed + fresh.warnings(),
             metadata={"return_code": rc, "files": rel_sources},
         )
 

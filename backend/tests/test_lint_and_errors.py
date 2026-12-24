@@ -8,6 +8,7 @@ from app.adapters import verilator_lint
 from app.adapters.verilator_lint import VerilatorLintAdapter
 from app.api import workspace_controller
 from app.models import ToolRunResult
+from app.services.bsc_sources import record
 from app.services.workspace_service import WorkspaceService
 
 
@@ -65,6 +66,28 @@ def test_lint_uses_workspace_cwd_and_relative_paths(tmp_path, monkeypatch):
     assert seen["kw"]["cwd"] == str(tmp_path.resolve())
     assert res.metadata["files"] == ["rtl/a.sv"]
     assert str(tmp_path) not in " ".join(seen["cmd"])
+
+
+def test_lint_only_warns_of_out_of_date_verilog(tmp_path, monkeypatch):
+    """rtl/ may instantiate any module of rtl_gen/: Verilator finds them there by itself."""
+    async def fake_spawn(cmd, **kw):
+        return FakeProc()
+
+    monkeypatch.setattr(verilator_lint, "spawn_contained", fake_spawn)
+    for rel, text in (("rtl/a.sv", "module a; mkA u(); endmodule"), ("bh/A.bs", "package A where"),
+                      ("rtl_gen/mkA.v", "module mkA; endmodule")):
+        (tmp_path / rel).parent.mkdir()
+        (tmp_path / rel).write_text(text)
+    _, res = run_lint(tmp_path, {})
+    assert res.status == "passed" and "not compared with a .bs source: rtl_gen/mkA.v" in res.summary
+    record(tmp_path, "bh/A.bs", tmp_path / "bh", {"A"}, ["mkA"])
+    _, res = run_lint(tmp_path, {})
+    assert res.status == "passed" and res.summary == "Lint passed cleanly (1 file(s))." and not res.diagnostics
+
+    (tmp_path / "bh/A.bs").write_text("package A where -- new")
+    _, res = run_lint(tmp_path, {})
+    assert res.status == "passed" and "WARNING: rtl_gen/mkA.v is out of date" in res.summary
+    assert [(d.severity, d.file) for d in res.diagnostics] == [("warning", "rtl_gen/mkA.v")]
 
 
 def make_client(tmp_path, monkeypatch):

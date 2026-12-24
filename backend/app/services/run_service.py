@@ -5,6 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from app.adapters.base import user_only_params
 from app.models import ToolRunResult
 from app.registry import ToolRegistry
 from app.services.sandbox import process_scope
@@ -72,6 +73,10 @@ class RunService:
 
     def list_tools(self) -> list[dict]:
         return self._registry.list_tools()
+
+    def user_only_params(self, tool_id: str) -> set[str]:
+        adapter = self._registry.get(tool_id)
+        return user_only_params(adapter.params_model) if adapter else set()
 
     def get_run(self, run_id: str) -> RunState | None:
         return self._runs.get(run_id)

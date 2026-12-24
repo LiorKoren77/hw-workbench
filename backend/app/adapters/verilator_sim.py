@@ -10,8 +10,9 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.adapters.base import DiagnosticList, ToolAdapter
+from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib, check_design
 from app.services.sandbox import (
     SandboxError,
@@ -52,6 +53,9 @@ class VerilatorSimParams(BaseModel):
     testcase: str | None = Field(
         default=None,
         description="Run only this cocotb test function (passed to make as COCOTB_TESTCASE=). Omit to run all tests.",
+    )
+    allow_outdated: bool = Field(
+        default=False, description=bsc_sources.ALLOW_OUTDATED, json_schema_extra=USER_ONLY
     )
 
 @dataclass
@@ -142,6 +146,17 @@ class VerilatorSimAdapter(ToolAdapter):
             yield f"[verilator] ERROR: {msg}"
             yield self._failed_result(run_id, msg)
             return
+        # Before the build: a result about Verilog that is not from the .bs files as they are.
+        root = Path(workspace_dir).resolve()
+        fresh = await to_thread_to_the_end(
+            bsc_sources.check, root,
+            [p.relative_to(root).as_posix() for p in sources if p.is_relative_to(root)])
+        if (msg := fresh.refusal()) and not cfg.allow_outdated:
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg).model_copy(update={"diagnostics": fresh.warnings("error")})
+            return
+        for note in fresh.notes():
+            yield f"[verilator] {note}"
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
         try:
             problems = await check_design(
@@ -239,16 +254,16 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         coverage, coverage_logs = (
-            await to_thread_to_the_end(read_coverage, tb_dir, Path(workspace_dir).resolve())
+            await to_thread_to_the_end(read_coverage, tb_dir, root)
             if (cfg.coverage and rc == 0)
             else (None, [])
         )
         for log_line in coverage_logs:
             yield log_line
 
-        yield self._build_result(
+        yield fresh.mark(self._build_result(
             run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage
-        )
+        ))
 
     def _clear_stale_outputs(self, tb_dir: Path) -> None:
         # The whole build, also what a killed run left half written. A link is removed, not

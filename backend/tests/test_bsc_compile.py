@@ -22,7 +22,7 @@ from app.adapters.bsc_compile import (
 )
 from app.agent import loop, policy
 from app.models import ToolRunResult
-from app.services import hdl_guard, landlock_exec
+from app.services import bsc_sources, hdl_guard, landlock_exec
 
 REPO = Path(__file__).resolve().parents[2]
 GCD = REPO / "workspace" / "bh" / "GCD.bs"
@@ -1045,3 +1045,49 @@ def test_a_removed_output_dir_fails_the_run_cleanly(tmp_path, fake_bsc):
     bsc_compile.spawn_contained = spawn  # restored by monkeypatch in fake_bsc
     _, res = run_bsc(tmp_path, {"file": "bh/GCD.bs"})
     assert res.status == "failed" and "Could not publish" in res.diagnostics[0].message
+
+
+@needs_bsc
+def test_the_verilog_is_compared_with_the_sources_it_was_compiled_from(tmp_path):
+    top = """
+        package Top where
+        import Lib
+        {-# verilog mkTop #-}
+        mkTop :: Module (Reg (Bit 8))
+        mkTop = module
+          r :: Reg (Bit 8) <- mkReg start
+          return r
+    """
+    lib = "package Lib where\nstart :: Bit 8\nstart = 1\n"
+    _write(tmp_path, "bh/Top.bs", top)
+    _write(tmp_path, "bh/Lib.bs", lib)
+    _write(tmp_path, "bh/Alone.bs", "package Alone where\nx :: Bit 8\nx = 1\n")
+
+    def outdated() -> dict:
+        files = [f"rtl_gen/{p.name}" for p in sorted((tmp_path / "rtl_gen").glob("*.v"))]
+        fresh = bsc_sources.check(tmp_path, files)
+        assert files and not fresh.unknown
+        return fresh.outdated
+
+    out, res = run_bsc(tmp_path, {"file": "bh/Top.bs"})
+    assert res.status == "passed" and res.summary == "Compiled bh/Top.bs: rtl_gen/mkTop.v.", (res, out)
+    assert outdated() == {}
+    _write(tmp_path, "bh/Alone.bs", "package Alone where\nx :: Bit 8\nx = 2\n")  # not imported
+    assert outdated() == {}
+
+    _write(tmp_path, "bh/Lib.bs", lib.replace("= 1", "= nothing"))  # imported, and it does not compile
+    changed = {"rtl_gen/mkTop.v": "bh/Lib.bs has changed"}
+    assert outdated() == changed
+    assert run_bsc(tmp_path, {"file": "bh/Top.bs"})[1].status == "failed"
+    assert outdated() == changed
+    _write(tmp_path, "bh/Lib.bs", lib.replace("= 1", "= 2"))
+    assert run_bsc(tmp_path, {"file": "bh/Top.bs"})[1].status == "passed"
+    assert outdated() == {}
+
+    # Renamed: every simulation would still build the old module.
+    _write(tmp_path, "bh/Top.bs", top.replace("mkTop", "mkRenamed"))
+    _, res = run_bsc(tmp_path, {"file": "bh/Top.bs"})
+    assert res.status == "passed", res
+    assert res.summary == ("Compiled bh/Top.bs: rtl_gen/mkRenamed.v. "
+                           "Removed rtl_gen/mkTop.v: no longer in the source."), res
+    assert outdated() == {} and not (tmp_path / "rtl_gen/mkTop.v").exists()
