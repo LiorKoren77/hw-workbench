@@ -1,11 +1,13 @@
 export interface ParamProperty {
   type?: string;
+  enum?: string[];
   default?: unknown;
   description?: string;
 }
 
 export interface ParamsSchema {
   properties?: Record<string, ParamProperty>;
+  required?: string[];
 }
 
 export interface ToolInfo {

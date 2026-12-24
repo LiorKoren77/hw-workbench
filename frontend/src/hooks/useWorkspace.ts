@@ -11,9 +11,11 @@ type OpenFile = { path: string; content: string };
 
 export function useWorkspace() {
   const [tree, setTree] = useState<FileNode | null>(null);
-  const [schema, setSchema] = useState<SoCSpec | null>(null);
+  const [treeError, setTreeError] = useState<string | null>(null);
+  // Both: the last spec that was loaded, and why there is no newer one.
+  const [schema, setSchema] = useState<{ spec: SoCSpec | null; error: string | null }>({ spec: null, error: null });
   const [selectedFile, setSelectedFile] = useState<OpenFile | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [fileError, setFileError] = useState<string | null>(null);
 
   // Responses can arrive out of order (refreshes overlap: one per file-changing tool and
   // one when a reply ends), so every load takes a number and applies its answer only if
@@ -37,18 +39,16 @@ export function useWorkspace() {
 
   const loadTree = useCallback(async () => {
     const seq = ++treeSeqRef.current;
-    try {
-      const [t, s] = await Promise.all([
-        fetchWorkspaceTree(),
-        // undefined: keep the schema shown (a network error or a 5xx); null: no valid spec.
-        fetchSocSchema().catch((err: unknown) => (isDefinitive(err) ? null : undefined)),
-      ]);
-      if (seq !== treeSeqRef.current) return;
-      setTree(t);
-      if (s !== undefined) setSchema(s);
-      setError(null);
-    } catch (err) {
-      if (seq === treeSeqRef.current) setError((err as Error).message);
+    const [newTree, newSpec] = await Promise.allSettled([fetchWorkspaceTree(), fetchSocSchema()]);
+    if (seq !== treeSeqRef.current) return;
+    if (newTree.status === "fulfilled") setTree(newTree.value);
+    setTreeError(newTree.status === "rejected" ? (newTree.reason as Error).message : null);
+    if (newSpec.status === "fulfilled") {
+      setSchema({ spec: newSpec.value, error: null });
+    } else {
+      const { reason } = newSpec;
+      // Keep the spec shown after a network error or a 5xx, but not if there is no valid one.
+      setSchema((prev) => ({ spec: isDefinitive(reason) ? null : prev.spec, error: (reason as Error).message }));
     }
   }, []);
 
@@ -65,7 +65,7 @@ export function useWorkspace() {
         // This took over a file the user was opening, and it failed: keep showing the
         // previous file and say why, as openFile would have.
         wantedPathRef.current = shownPathRef.current;
-        setError((err as Error).message);
+        setFileError((err as Error).message);
       } else if (isDefinitive(err)) {
         // The shown file was deleted or is no longer readable: close it. A network error
         // or a 5xx keeps the last good copy rather than close the user's file.
@@ -74,7 +74,8 @@ export function useWorkspace() {
     }
   }, [show]);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (askedByUser = false) => {
+    if (askedByUser) setFileError(null); // else they may not have read it yet
     await Promise.all([loadTree(), reloadFile()]);
   }, [loadTree, reloadFile]);
 
@@ -88,16 +89,16 @@ export function useWorkspace() {
   const openFile = useCallback(async (path: string) => {
     wantedPathRef.current = path;
     const seq = ++fileSeqRef.current;
-    setError(null);
+    setFileError(null);
     try {
       const content = await fetchWorkspaceFile(path);
       if (seq === fileSeqRef.current) show({ path, content });
     } catch (err) {
       if (seq !== fileSeqRef.current) return;
       wantedPathRef.current = shownPathRef.current; // still showing the previous file
-      setError((err as Error).message);
+      setFileError((err as Error).message);
     }
   }, [show]);
 
-  return { tree, schema, selectedFile, error, refresh, openFile };
+  return { tree, treeError, schema, selectedFile, fileError, refresh, openFile };
 }

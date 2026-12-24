@@ -1,14 +1,6 @@
 import type { SoCSpec } from "../../types/workspace";
 
-interface Props {
-  schema: SoCSpec | null;
-}
-
-export function SchemaView({ schema }: Props) {
-  if (!schema) {
-    return <div className="muted">No spec/soc_spec.json found in workspace.</div>;
-  }
-
+export function SchemaView({ schema }: { schema: SoCSpec }) {
   return (
     <div className="schema-view">
       <h3>SoC: {schema.name}</h3>
@@ -17,8 +9,9 @@ export function SchemaView({ schema }: Props) {
         {schema.clocks.map((c) => `${c.name} (${c.freq_mhz} MHz)`).join(" | ")}
       </div>
       <div className="schema-blocks">
-        {schema.blocks.map((b) => (
-          <div key={b.id} className="schema-card">
+        {/* Not the id as key: a spec that is being changed can have one twice. */}
+        {schema.blocks.map((b, i) => (
+          <div key={i} className="schema-card">
             <div>
               <strong>{b.id}</strong> <span className="muted">({b.type})</span>
             </div>

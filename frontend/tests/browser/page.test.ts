@@ -1,7 +1,6 @@
 /// <reference lib="dom" />
 // What the user sees in the built page, against the fake server (fake-server.ts). See browser.ts for
-// the environment. The skipped tests describe behaviour that is not there yet: remove the mark
-// together with the fix.
+// the environment.
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Locator } from "playwright-core";
@@ -27,45 +26,63 @@ test("an error in one pane leaves the others, and the chat, as they are", async 
   await explorer.getByText("a.sv").or(explorer.getByText("rtl")).first().waitFor();
 });
 
-test("A5-3: the agent is told that an earlier reply was stopped or failed", { skip: "A5-3: not fixed yet" }, async (t) => {
+test("the agent is told that an earlier reply was stopped or failed", async (t) => {
   const plan = "I will correct rtl/a.sv and simulate it.";
   /** The request after a first reply that ended in the given way. */
   const requestAfter = async (how: "finished" | "stopped" | "failed" | "failed after an edit") => {
-    const { page, ask, replyEnded, messages } = await open(t);
+    const { ask, stopReply, replyEnded, messages } = await open(t);
     const chat = await ask("Correct the counter.");
     if (how === "finished") chat.end({ type: "message", text: plan });
     else if (how === "failed after an edit") {
       chat.end(
-        { type: "tool_start", step: 1, tool: "write_file", args: {} },
+        { type: "tool_start", step: 1, tool: "write_file", args: { path: "rtl/a.sv", content: "module a;" } },
         { type: "tool_end", step: 1, tool: "write_file", result: { ok: true, path: "rtl/a.sv" } },
         { type: "error", error: "The model did not answer within 120 s" },
       );
     } else {
       chat.send({ type: "thinking", step: 1, text: plan });
       await becomes(async () => (await messages.innerText()).includes(plan), 2000);
-      if (how === "stopped") await page.getByRole("button", { name: "Stop" }).click();
+      if (how === "stopped") await stopReply();
       else chat.end({ type: "error", error: "The model did not answer within 120 s" });
     }
     await replyEnded();
     return (await ask("Go on.")).body;
   };
 
-  const finished = await requestAfter("finished");
-  assert.notDeepEqual(await requestAfter("stopped"), finished, "a stopped reply is sent back as a finished one");
-  assert.notDeepEqual(await requestAfter("failed"), finished, "a failed reply is sent back as a finished one");
-  assert.notDeepEqual(
-    (await requestAfter("failed after an edit")).messages.map((m) => m.content),
-    ["Correct the counter.", "Go on."],
-    "nothing says that the first reply changed a file and then failed",
-  );
+  /** What the agent gets of its first reply. */
+  const replyAfter = async (how: Parameters<typeof requestAfter>[0]) => {
+    const { messages } = await requestAfter(how);
+    assert.deepEqual(messages.map((m) => m.role), ["user", "assistant", "user"]);
+    return messages[1].content;
+  };
+  assert.equal(await replyAfter("finished"), plan);
+  const stopped = await replyAfter("stopped");
+  assert.ok(stopped.startsWith(plan) && /user stopped this reply/.test(stopped), stopped);
+  assert.match(await replyAfter("failed"), /this reply failed before its end\. It had called no tool/);
+  assert.match(await replyAfter("failed after an edit"), /write_file rtl\/a\.sv \(done\)/);
 });
 
-test("A5-4: a stopped reply says so, and none of its steps goes on running", { skip: "A5-4: not fixed yet" }, async (t) => {
-  const { page, ask, messages, replyEnded } = await open(t);
+test("a reply whose connection ends without an answer is not shown as a finished one", async (t) => {
+  const { ask, messages, replyEnded } = await open(t);
+  for (const how of ["closed", "lost"]) {
+    const chat = await ask(`Check it (${how}).`);
+    chat.send({ type: "tool_start", step: 1, tool: "read_file", args: {} });
+    await messages.getByText("⏳").waitFor();
+    if (how === "closed") chat.end();
+    else chat.drop();
+    await replyEnded();
+    const reply = await messages.locator(".msg-agent").last().innerText();
+    assert.match(reply, /Error: /, how);
+    assert.match(reply, /read_file\s*— not finished/, how);
+  }
+});
+
+test("a stopped reply says so, and none of its steps goes on running", async (t) => {
+  const { ask, stopReply, messages, replyEnded } = await open(t);
   const chat = await ask("Check the design.");
   chat.send({ type: "thinking", step: 1, text: "Let me look at it." }, ...lintStarted("run9"));
   await becomes(async () => (await messages.innerText()).includes("verilator_lint"), 2000);
-  await page.getByRole("button", { name: "Stop" }).click();
+  await stopReply();
   await replyEnded();
 
   const reply = await messages.locator(".msg-agent").last().innerText();
@@ -73,7 +90,7 @@ test("A5-4: a stopped reply says so, and none of its steps goes on running", { s
   assert.ok(!reply.includes("⏳"), "a step still shows as running");
 });
 
-test("A5-5: a run in the Tools pane that writes a file updates the open file", { skip: "A5-5: not fixed yet" }, async (t) => {
+test("a run in the Tools pane that writes a file updates the open file", async (t) => {
   const { fake, folder, file, tool, runButton, tools, explorer } = await open(t, {
     setup: (f) => (f.files["rtl/soc_top.sv"] = "// one RAM\n"),
   });
@@ -90,15 +107,46 @@ test("A5-5: a run in the Tools pane that writes a file updates the open file", {
   assert.ok(await becomes(async () => (await explorer.innerText()).includes("// two RAMs"), 3000), "the explorer still shows the old file");
 });
 
-test("A5-6: a refused run says which parameter is wrong", { skip: "A5-6: not fixed yet" }, async (t) => {
-  const { tool, runButton, tools } = await open(t);
-  await tool("Bluespec compiler").click();
-  if (await runButton.isEnabled()) await runButton.click(); // or the page does not let it start
-  await sleep(500);
-  assert.match(await tools.innerText(), /\bfile\b/, "nothing names the missing parameter `file`");
+test("a refused run says which parameter is wrong", async (t) => {
+  const { fake, tool, runButton, tools } = await open(t);
+  await runButton.click(); // the first tool, as a first visitor would
+  await tools.getByText("file: Field required").waitFor();
+  await tools.getByLabel("file *").fill("bh/GCD.bs"); // the parameters are shown now
+  await runButton.click();
+  assert.deepEqual((await fake.nextRun()).params, { file: "bh/GCD.bs" });
+
+  // The server's words also for how the values go together, and for a list in a list.
+  await tool("Verilator Lint").click();
+  fake.answers["POST /api/runs"] = () => ({
+    status: 422,
+    body: { detail: [{ type: "value_error", loc: [], msg: "Value error, abc_pdr needs prove" }, { type: "x", loc: ["files", 0], msg: "Bad name" }] },
+  });
+  await runButton.click();
+  await tools.getByText("Value error, abc_pdr needs prove; files.0: Bad name").waitFor();
+  fake.answers["POST /api/runs"] = () => ({ status: 502, body: "" });
+  await runButton.click();
+  await tools.getByText("Failed to start run: 502").waitFor();
 });
 
-test("A5-7: a file that cannot be shown leaves the explorer as it was, and says why", { skip: "A5-7: not fixed yet" }, async (t) => {
+test("a parameter with fixed values is chosen from them", async (t) => {
+  const { fake, page, tool, runButton, tools } = await open(t);
+  await tool("SymbiYosys formal check").click();
+  await page.getByRole("button", { name: "Params" }).click();
+  const mode = tools.getByLabel("mode");
+  assert.deepEqual(await mode.locator("option").allInnerTexts(), ["bmc (default)", "bmc", "prove", "cover"]);
+  await tools.getByLabel("files *").fill("formal/a.sv, formal/b.sv");
+  await tools.getByLabel("top *").fill("a");
+  await runButton.click();
+  const first = await fake.nextRun();
+  assert.deepEqual(first.params, { files: ["formal/a.sv", "formal/b.sv"], top: "a" });
+  first.finish("passed", "Holds");
+  await tools.getByText("Holds").waitFor();
+  await mode.selectOption("prove");
+  await runButton.click();
+  assert.equal((await fake.nextRun()).params.mode, "prove");
+});
+
+test("a file that cannot be shown leaves the explorer as it was, and says why", async (t) => {
   const { fake, folder, file, explorer } = await open(t, { setup: (f) => (f.files["tb/dump.fst"] = "") });
   fake.answers["GET /api/workspace/file"] = ({ query }) =>
     query.get("path") === "tb/dump.fst"
@@ -113,9 +161,49 @@ test("A5-7: a file that cannot be shown leaves the explorer as it was, and says 
 
   assert.ok(await file("b.sv").isVisible(), `the file tree is gone: ${(await explorer.innerText()).split("\n").at(-1)}`);
   assert.match(await explorer.innerText(), /binary/);
+  assert.match(await explorer.innerText(), /module a;/, "the open file stays");
+  await file("b.sv").click();
+  await explorer.getByText("module b;").waitFor();
+  assert.doesNotMatch(await explorer.innerText(), /binary/);
 });
 
-test("A5-8: a spec that is not valid is not reported as missing", { skip: "A5-8: not fixed yet" }, async (t) => {
+test("a refresh that fails says so, and keeps the tree, the open file and the spec", async (t) => {
+  const { fake, page, folder, file, explorer } = await open(t);
+  await folder("rtl").click();
+  await file("a.sv").click();
+  await explorer.getByText("module a;").waitFor();
+  for (const what of ["tree", "schema", "file"]) fake.answers[`GET /api/workspace/${what}`] = () => ({ status: 502, body: "" });
+  await page.getByRole("button", { name: /Refresh/ }).click();
+  await explorer.getByText("Failed to load the workspace tree: 502").waitFor();
+  assert.ok(await file("b.sv").isVisible());
+  assert.match(await explorer.innerText(), /module a;/);
+  await page.getByRole("button", { name: "Schema" }).click();
+  await explorer.getByText("Failed to load spec/soc_spec.json: 502. Below is the spec that was loaded before.").waitFor();
+  await explorer.getByText("SoC: soc").waitFor();
+  fake.answers = {};
+  await page.getByRole("button", { name: /Refresh/ }).click();
+  assert.ok(await becomes(async () => !/Failed/.test(await explorer.innerText()), 3000));
+});
+
+test("text that reorders the characters around it cannot pass as code in the explorer", async (t) => {
+  // Without the marks it reads: /* check only in reset */ if (1'b0) {. In the file it is one long comment.
+  const line = "/* check \u202e } \u2066if (1'b0)\u2069 \u2066 only in reset */";
+  const { folder, file, explorer, page } = await open(t, {
+    setup: (f) => Object.assign(f.files, { "rtl/a.sv": `${line}\n  assert (ok);\n`, "rtl/c\u202evs.txt": "plain\n" }),
+  });
+  await folder("rtl").click();
+  await file("a.sv").click();
+  await explorer.getByText("assert (ok);").waitFor();
+  const shown = (await page.locator(".code-text").textContent()) ?? "";
+  assert.ok(shown.startsWith("/* check ⟨U+202E⟩ } ⟨U+2066⟩if (1'b0)⟨U+2069⟩ ⟨U+2066⟩ only in reset */"), shown);
+  await explorer.getByText("hidden characters").waitFor();
+  await file("c⟨U+202E⟩vs.txt").click(); // the server still gets its real name
+  await explorer.getByText("plain").waitFor();
+  assert.equal(await explorer.getByText("hidden characters").count(), 0);
+  assert.doesNotMatch((await explorer.textContent()) ?? "", /[\u202a-\u202e\u2066-\u2069]/);
+});
+
+test("a spec that is not valid is not reported as missing", async (t) => {
   const { page, explorer } = await open(t, {
     setup: (f) => (f.schema = { status: 422, body: { detail: "spec/soc_spec.json is not valid JSON: Expecting ',' delimiter: line 9 column 5" } }),
   });
@@ -123,10 +211,10 @@ test("A5-8: a spec that is not valid is not reported as missing", { skip: "A5-8:
   await sleep(300);
   const shown = await explorer.innerText();
   assert.doesNotMatch(shown, /No spec\/soc_spec\.json found/);
-  assert.match(shown, /not valid/);
+  assert.match(shown, /not valid JSON.*line 9 column 5/);
 });
 
-test("A5-9: pasted code keeps its lines", { skip: "A5-9: not fixed yet" }, async (t) => {
+test("pasted code keeps its lines", async (t) => {
   const { fake, page, ctx, chatInput } = await open(t);
   const code = "assign a = b; // was: c\nassign d = e;";
   await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: fake.url });
@@ -138,7 +226,17 @@ test("A5-9: pasted code keeps its lines", { skip: "A5-9: not fixed yet" }, async
   assert.equal(messages.at(-1)?.content, code);
 });
 
-test("A5-10: the log keeps the spaces of a line, so that marks stand below what they mark", { skip: "A5-10: not fixed yet" }, async (t) => {
+test("Shift+Enter starts a new line, and the first line keeps its indentation", async (t) => {
+  const { fake, page, chatInput } = await open(t);
+  await chatInput.focus();
+  for (const key of ["Shift+Enter", "Space", "Space", "a", "Shift+Enter", "b", "Shift+Enter"]) await page.keyboard.press(key);
+  assert.equal(fake.unreadChats, 0);
+  await page.keyboard.press("Enter");
+  assert.equal((await fake.nextChat()).body.messages.at(-1)?.content, "  a\nb");
+  assert.equal(await chatInput.inputValue(), "");
+});
+
+test("the log keeps the spaces of a line, so that marks stand below what they mark", async (t) => {
   const { fake, page, tool, runButton, tools } = await open(t);
   const [source, mark] = ["    7 |   assign q = d;", "      |          ^"];
   await tool("Verilator Lint").click();
@@ -165,7 +263,7 @@ test("A5-10: the log keeps the spaces of a line, so that marks stand below what 
   assert.equal(caret, q, "the ^ is not below the q");
 });
 
-test("A5-11: a run that prints 60,000 lines shows its result soon after it ended", { skip: "A5-11: not fixed yet" }, async (t) => {
+test("a run that prints 60,000 lines shows its result soon after it ended", async (t) => {
   const { fake, tool, runButton, tools } = await open(t);
   await tool("Verilator Lint").click();
   await runButton.click();
@@ -177,6 +275,9 @@ test("A5-11: a run that prints 60,000 lines shows its result soon after it ended
   }
   run.finish("passed", "all printed");
   await tools.getByText("all printed").waitFor({ timeout: 10_000 }).catch(() => assert.fail("no result 10 s after the run ended"));
+  const log = (await tools.locator(".log-output").innerText()).trim().split("\n");
+  assert.equal(log[0], "[... 54000 earlier lines are not shown ...]");
+  assert.deepEqual([log.length, log[1], log.at(-1)].map((x) => String(x).split(":")[0]), ["6001", "cycle 54000", "cycle 59999"]);
 });
 
 for (const [width, height] of [[360, 640], [390, 844], [768, 1024], [959, 700], [960, 700]]) {
@@ -261,7 +362,7 @@ test("the page survives a translation by the browser", async (t) => {
   assert.match(await tools.innerText(), /PASSED: ok/);
 });
 
-test("A5-14: Enter that ends an IME composition does not send the message", { skip: "A5-14: not fixed yet" }, async (t) => {
+test("Enter that ends an IME composition does not send the message", async (t) => {
   const { fake, chatInput } = await open(t);
   await chatInput.fill("カウンタ");
   await chatInput.evaluate((el: HTMLElement) =>
@@ -272,16 +373,18 @@ test("A5-14: Enter that ends an IME composition does not send the message", { sk
   assert.equal(await chatInput.inputValue(), "カウンタ");
 });
 
-test("A5-15: a double click on Send does not stop the reply", { skip: "A5-15: not fixed yet" }, async (t) => {
-  const { fake, page, chatInput } = await open(t);
+test("a double click on Send does not stop the reply", async (t) => {
+  const { fake, page, chatInput, stopReply } = await open(t);
   await chatInput.fill("run the simulation");
   await page.getByRole("button", { name: "Send" }).dblclick();
   const chat = await fake.nextChat();
   await sleep(300);
   assert.equal(chat.closed, false, "the second click stopped the request that the first one sent");
+  await stopReply();
+  assert.ok(await becomes(async () => chat.closed, 2000), "a later click stops it");
 });
 
-test("A5-16: what is typed as a parameter does not go to another tool", { skip: "A5-16: not fixed yet" }, async (t) => {
+test("what is typed as a parameter does not go to another tool", async (t) => {
   const { fake, page, ask, tool, tools } = await open(t);
   await tool("SymbiYosys formal check").click();
   await tools.getByRole("button", { name: /Params/ }).click();
@@ -295,19 +398,40 @@ test("A5-16: what is typed as a parameter does not go to another tool", { skip: 
   await page.keyboard.type("GCD.v");
   await tool("Verilator Lint").click();
   assert.equal(await tools.getByLabel("files").inputValue(), "", "the lint got the end of the formal check's file name");
+  await tool("SymbiYosys formal check").click();
+  assert.equal(await tools.getByLabel("files").inputValue(), "rtl_gen/mkGCD.v");
 });
 
-test("A5-17: picking an example does not delete a half-written message", { skip: "A5-17: not fixed yet" }, async (t) => {
+test("the Tools pane shows the tool that the agent runs, while the user is not at work in it", async (t) => {
+  const { fake, ask, tool, tools } = await open(t);
+  await tool("SymbiYosys formal check").click();
+  const chat = await ask("lint it");
+  chat.send(...lintStarted(fake.addRun("agent1", "verilator_lint").id));
+  await tools.getByRole("button", { name: "Verilator Lint", pressed: true }).waitFor();
+  await tools.getByRole("button", { name: "Agent's run #agent1: running", pressed: true }).waitFor();
+});
+
+test("picking an example does not delete a half-written message", async (t) => {
   const { page, chatInput } = await open(t);
   await chatInput.fill("my half-written question");
-  await page.getByRole("button", { name: /Help/ }).click();
-  await page.locator(".help-prompt").first().click();
-  await sleep(200);
-  assert.match(await chatInput.inputValue(), /my half-written question/);
+  const examples = page.locator(".help-prompt");
+  const pick = async (i: number) => {
+    await page.getByRole("button", { name: /Help/ }).click();
+    const text = (await examples.nth(i).innerText()).replace(/^“|”$/g, "");
+    await examples.nth(i).click();
+    await sleep(200);
+    return text;
+  };
+  const first = await pick(0);
+  assert.equal(await chatInput.inputValue(), `my half-written question\n\n${first}`);
+  await chatInput.fill("");
+  await pick(0);
+  const second = await pick(1);
+  assert.equal(await chatInput.inputValue(), second, "only the last one, if the user wrote nothing");
 });
 
-test("A5-18: scrolled up, the log and the chat stay where they are when more arrives", { skip: "A5-18: not fixed yet" }, async (t) => {
-  const { fake, tool, runButton, page, ask, messages } = await open(t);
+test("scrolled up, the log and the chat stay where they are when more arrives", async (t) => {
+  const { fake, tool, runButton, page, ask, messages, replyEnded } = await open(t);
   await tool("Verilator Lint").click();
   await runButton.click();
   const run = await fake.nextRun();
@@ -318,6 +442,20 @@ test("A5-18: scrolled up, the log and the chat stay where they are when more arr
   run.log("one more");
   await sleep(300);
   assert.equal(await log.evaluate((el: HTMLElement) => el.scrollTop), 0, "the log jumped to its end");
+  const atEnd = (what: Locator) => what.evaluate((el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 2);
+  await log.evaluate((el: HTMLElement) => (el.scrollTop = el.scrollHeight));
+  await sleep(100);
+  run.log(...Array.from({ length: 50 }, (_, i) => `more ${i}`));
+  await page.getByText("more 49").waitFor();
+  assert.ok(await atEnd(log), "at the end again, and it does not follow");
+  await log.evaluate((el: HTMLElement) => (el.scrollTop = 0));
+  await sleep(100);
+  run.finish("passed", "ok");
+  await runButton.click();
+  const next = await fake.nextRun();
+  next.log(...Array.from({ length: 300 }, (_, i) => `next ${i}`));
+  await page.getByText("next 299").waitFor();
+  assert.ok(await atEnd(log), "a new run is not followed");
 
   const chat = await ask("explain");
   chat.send({ type: "thinking", step: 1, text: "a line\n".repeat(200) });
@@ -326,9 +464,13 @@ test("A5-18: scrolled up, the log and the chat stay where they are when more arr
   chat.send({ type: "tool_start", step: 2, tool: "read_file", args: {} });
   await sleep(1500);
   assert.equal(await messages.evaluate((el: HTMLElement) => el.scrollTop), 0, "the chat jumped to its end");
+  chat.end({ type: "message", text: "done" });
+  await replyEnded();
+  await ask("and now?");
+  assert.ok(await becomes(() => atEnd(messages), 1000), "the user's own message is not in view");
 });
 
-test("A5-20: the schema view shows only the blocks of the spec, also after two had the same id", { skip: "A5-20: not fixed yet" }, async (t) => {
+test("the schema view shows only the blocks of the spec, also after two had the same id", async (t) => {
   const block = (id: string, type: string) => ({ id, type, clock: "clk", role: "slave", bus: "axi", base_addr: null, size: null });
   const spec = (...blocks: object[]) => ({ status: 200, body: { name: "soc", clocks: [], blocks, connections: [] } });
   const { fake, page, explorer } = await open(t, { setup: (f) => (f.schema = spec(block("ram_0", "ram"), block("ram_0", "rom"))) });
@@ -340,8 +482,8 @@ test("A5-20: the schema view shows only the blocks of the spec, also after two h
   assert.doesNotMatch(await explorer.innerText(), /ram_0/, "a block that is no longer in the spec is still shown");
 });
 
-test("A5-21: the file tree can be reached with the keyboard", { skip: "A5-21: not fixed yet" }, async (t) => {
-  const { page, folder } = await open(t);
+test("the file tree can be reached with the keyboard", async (t) => {
+  const { page, folder, file, explorer } = await open(t);
   await folder("rtl").waitFor();
   let reached = false;
   for (let i = 0; i < 30 && !reached; i++) {
@@ -349,9 +491,34 @@ test("A5-21: the file tree can be reached with the keyboard", { skip: "A5-21: no
     reached = await page.evaluate(() => Boolean(document.activeElement?.closest(".explorer-tree")));
   }
   assert.ok(reached, "30 times Tab, and never in the file tree");
+  await folder("rtl").focus();
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Enter");
+  await explorer.getByText("module a;").waitFor();
+  assert.equal(await file("a.sv").getAttribute("aria-current"), "true");
 });
 
-test("A5-22: after a reply, the user can type the next message at once", { skip: "A5-22: not fixed yet" }, async (t) => {
+test("the keyboard stays in the Help dialog, and then goes back to where it was", async (t) => {
+  const { page, chatInput } = await open(t);
+  const help = page.getByRole("button", { name: /Help/ }).first();
+  const focusIn = (selector: string) => page.evaluate((s: string) => Boolean(document.activeElement?.closest(s)), selector);
+  await help.focus();
+  await page.keyboard.press("Enter");
+  await page.getByRole("dialog").waitFor();
+  for (let i = 0; i < 40; i++) {
+    await page.keyboard.press("Tab");
+    assert.ok(!(await focusIn(".app-shell")), `after ${i + 1} times Tab the focus is behind the dialog`);
+  }
+  await page.keyboard.press("Escape");
+  await page.getByRole("dialog").waitFor({ state: "detached" });
+  assert.ok(await focusIn(".top-bar-link"), "the focus is lost");
+  await page.keyboard.press("Enter");
+  await page.locator(".help-prompt").first().click();
+  assert.ok(await chatInput.evaluate((el: HTMLElement) => el === document.activeElement), "an example is ready to be sent");
+});
+
+test("after a reply, the user can type the next message at once", async (t) => {
   const { page, ask, chatInput, replyEnded } = await open(t);
   (await ask("first")).end({ type: "message", text: "done" });
   await replyEnded();
@@ -359,7 +526,21 @@ test("A5-22: after a reply, the user can type the next message at once", { skip:
   assert.equal(await chatInput.inputValue(), "second");
 });
 
-test("A5-23: the Tools pane recovers from one failed request for the list of tools", { skip: "A5-23: not fixed yet" }, async (t) => {
+test("the next message can be written while a reply runs, and Enter does not send or lose it", async (t) => {
+  const { fake, page, ask, chatInput, replyEnded } = await open(t);
+  const chat = await ask("first");
+  await page.keyboard.type("second");
+  await page.keyboard.press("Enter");
+  await sleep(200);
+  assert.equal(fake.unreadChats, 0);
+  chat.end({ type: "message", text: "done" });
+  await replyEnded();
+  assert.equal(await chatInput.inputValue(), "second");
+  await page.getByRole("button", { name: "Send" }).click();
+  assert.equal((await fake.nextChat()).body.messages.at(-1)?.content, "second");
+});
+
+test("the Tools pane recovers from one failed request for the list of tools", async (t) => {
   let asked = 0;
   const { fake, ask, tools } = await open(t, {
     setup: (f) => (f.answers["GET /api/tools"] = () => (asked++ ? undefined : { status: 502, body: {} })),

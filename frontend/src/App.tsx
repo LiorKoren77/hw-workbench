@@ -59,33 +59,36 @@ export default function App() {
   }, []);
 
   return (
-    <div className="app-shell">
-      <TopBar onHelp={() => setHelpOpen(true)} />
-      <WorkbenchLayout
-        narrowView={narrowView}
-        onNarrowView={setNarrowView}
-        topLeft={
-          <PaneBoundary name="The explorer">
-            <ReadOnlyViewsPane refreshToken={workspaceVersion} />
-          </PaneBoundary>
-        }
-        bottomLeft={
-          <PaneBoundary name="The tools pane">
-            <ToolsPane externalRun={externalRun} />
-          </PaneBoundary>
-        }
-        right={
-          <PaneBoundary name="The chat">
-            <AgentChatPane
-              onRunStarted={handleRunStarted}
-              onShowRun={handleShowRun}
-              onWorkspaceChanged={handleWorkspaceChanged}
-              draft={draft}
-            />
-          </PaneBoundary>
-        }
-      />
+    <>
+      {/* inert: while the Help dialog is open, the keyboard stays in it. */}
+      <div className="app-shell" inert={helpOpen}>
+        <TopBar onHelp={() => setHelpOpen(true)} />
+        <WorkbenchLayout
+          narrowView={narrowView}
+          onNarrowView={setNarrowView}
+          topLeft={
+            <PaneBoundary name="The explorer">
+              <ReadOnlyViewsPane refreshToken={workspaceVersion} />
+            </PaneBoundary>
+          }
+          bottomLeft={
+            <PaneBoundary name="The tools pane">
+              <ToolsPane externalRun={externalRun} onRunEnded={handleWorkspaceChanged} />
+            </PaneBoundary>
+          }
+          right={
+            <PaneBoundary name="The chat">
+              <AgentChatPane
+                onRunStarted={handleRunStarted}
+                onShowRun={handleShowRun}
+                onWorkspaceChanged={handleWorkspaceChanged}
+                draft={draft}
+              />
+            </PaneBoundary>
+          }
+        />
+      </div>
       {helpOpen && <HelpSplash onClose={closeHelp} onPickPrompt={pickPrompt} />}
-    </div>
+    </>
   );
 }

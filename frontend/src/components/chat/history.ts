@@ -1,5 +1,36 @@
 export type ApiMessage = { role: "user" | "assistant"; content: string };
 
+/** How a reply ended; undefined while it goes on. */
+export type Ending = "finished" | "stopped" | "failed";
+
+export type ToolStep = {
+  id: string;
+  tool: string;
+  args: Record<string, unknown>;
+  runId?: string;
+  /** "unfinished": the reply ended before the tool did. */
+  status: "running" | "passed" | "failed" | "unfinished";
+  summary?: string;
+};
+
+/** A reply as the agent gets it back with the next message. One that did not reach its end says so,
+ * and which tools it had called: otherwise the model takes what it announced for done, or does it
+ * a second time. */
+export function replyForAgent(reply: { text: string; ending?: Ending; steps?: ToolStep[] }): string {
+  const { text, ending, steps = [] } = reply;
+  if (ending !== "stopped" && ending !== "failed") return text;
+  const calls = steps.map(({ tool, args, status }) => {
+    const path = typeof args.path === "string" ? ` ${args.path.slice(0, 200)}` : "";
+    return `${tool}${path} (${status === "passed" ? "done" : status})`;
+  });
+  const note = [
+    `[Note from the page: ${ending === "stopped" ? "the user stopped this reply" : "this reply failed"} before its end.`,
+    calls.length ? `Tools it had called: ${calls.join(", ")}.` : "It had called no tool.",
+    "Nothing else that it announced was done.]",
+  ].join(" ");
+  return text ? `${text}\n\n${note}` : note;
+}
+
 // The server gives the model less than this and tells the model and the user what is missing
 // (fit_history in backend/app/agent/agent_controller.py). These limits keep a request far below
 // the size the server refuses (2 MB), so a chat never gets stuck, however long it is.

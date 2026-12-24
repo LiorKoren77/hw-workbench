@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chatRequest, historyNote, type ApiMessage } from "../src/components/chat/history.ts";
+import { chatRequest, historyNote, replyForAgent, type ApiMessage, type ToolStep } from "../src/components/chat/history.ts";
 
 const chat = (...sizes: number[]): ApiMessage[] =>
   sizes.map((n, i) => ({ role: i % 2 ? "assistant" : "user", content: "x".repeat(n) }));
@@ -52,4 +52,21 @@ test("the note says what is missing", () => {
   assert.equal(historyNote(1, 0), "This chat is long: the agent no longer gets its first message. Repeat what it still needs to know.");
   assert.match(historyNote(12, 2), /its first 12 messages, and gets only the start and the end of 2 long messages\./);
   assert.match(historyNote(0, 1), /the agent gets only the start and the end of 1 long message\./);
+});
+
+test("a reply that did not reach its end says so, and what it had called", () => {
+  const step = (tool: string, status: ToolStep["status"], args = {}): ToolStep => ({ id: tool, tool, status, args });
+  const steps = [
+    step("write_file", "passed", { path: "rtl/a.sv", content: "module a;" }),
+    step("edit_file", "failed", { path: `rtl/${"b".repeat(500)}` }),
+    step("verilator_sim", "unfinished"),
+  ];
+  assert.equal(replyForAgent({ text: "All is well.", ending: "finished", steps }), "All is well.");
+  assert.equal(
+    replyForAgent({ text: "I will simulate it.", ending: "stopped", steps }),
+    "I will simulate it.\n\n[Note from the page: the user stopped this reply before its end. Tools it had called: " +
+      `write_file rtl/a.sv (done), edit_file rtl/${"b".repeat(196)} (failed), verilator_sim (unfinished). ` +
+      "Nothing else that it announced was done.]",
+  );
+  assert.match(replyForAgent({ text: "", ending: "failed" }), /^\[Note from the page: this reply failed before its end\. It had called no tool\./);
 });

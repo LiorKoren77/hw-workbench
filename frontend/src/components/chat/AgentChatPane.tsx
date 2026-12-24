@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "../../services/config";
-import { chatRequest, historyNote } from "./history";
+import { useFollowEnd } from "../../hooks/useFollowEnd";
+import { chatRequest, historyNote, replyForAgent, type Ending, type ToolStep } from "./history";
 
 // Tools that change files in the explorer: the tree is re-fetched as soon as one succeeds.
 // bsc_compile writes rtl_gen/<module>.v. The tree is also re-fetched once when a reply
@@ -8,14 +9,12 @@ import { chatRequest, historyNote } from "./history";
 // (verilator_sim's dump.fst, ...), failed runs, and runs stopped before their end.
 const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator", "bsc_compile"]);
 
-type ToolStep = {
-  id: string;
-  tool: string;
-  args: Record<string, unknown>;
-  runId?: string;
-  status: "running" | "passed" | "failed";
-  summary?: string;
-};
+const STEP_ICONS = { running: "⏳", passed: "✅", failed: "❌", unfinished: "⏹" };
+
+const MAX_INPUT_ROWS = 8;
+
+// Stop takes the place of Send: a click this soon after is the second one of a double click on Send.
+const DOUBLE_CLICK_MS = 500;
 
 type ChatItem = {
   role: "user" | "agent";
@@ -24,6 +23,7 @@ type ChatItem = {
   steps?: ToolStep[];
   note?: string;
   error?: string;
+  ending?: Ending;
 };
 
 export interface AgentChatPaneProps {
@@ -49,18 +49,19 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
   ]);
 
   const abortRef = useRef<AbortController | null>(null);
-  const bottomRef = useRef<HTMLDivElement | null>(null);
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const sentAtRef = useRef(0);
+  const inputRef = useRef<HTMLTextAreaElement | null>(null);
+  const exampleRef = useRef<string | null>(null);
+  const { ref: messagesRef, onScroll, follow } = useFollowEnd<HTMLDivElement>();
 
+  // An example takes the place of the one picked before it, but goes below the user's own words.
   useEffect(() => {
     if (!draft) return;
-    setInput(draft.text);
+    const example = exampleRef.current;
+    exampleRef.current = draft.text;
+    setInput((prev) => (!prev.trim() || prev === example ? draft.text : `${prev.trimEnd()}\n\n${draft.text}`));
     inputRef.current?.focus();
   }, [draft]);
-
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [messages]);
 
   // Leaving the page mid-reply closes the stream.
   useEffect(() => () => abortRef.current?.abort(), []);
@@ -77,27 +78,37 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
   };
 
   const send = async () => {
-    const prompt = input.trim();
+    // Not trim(): the first line of pasted code keeps its indentation.
+    const prompt = input.replace(/^\s*\n/, "").trimEnd();
     // abortRef is set synchronously, so a second Enter before React re-renders with
     // loading=true cannot start a second stream.
     if (!prompt || loading || abortRef.current) return;
 
     const userMsg: ChatItem = { role: "user", text: prompt };
     const historyForApi = [...messages, userMsg]
-      .filter((m) => !m.isGreeting && m.text.trim().length > 0)
-      .map((m) => ({
-        role: m.role === "agent" ? ("assistant" as const) : ("user" as const),
-        content: m.text,
-      }));
+      .filter((m) => !m.isGreeting)
+      .map((m) =>
+        m.role === "agent"
+          ? { role: "assistant" as const, content: replyForAgent(m) }
+          : { role: "user" as const, content: m.text },
+      )
+      .filter((m) => m.content.trim().length > 0);
 
     // Append user turn + an in-progress agent placeholder for live tool steps
     setMessages((prev) => [...prev, userMsg, { role: "agent", text: "", steps: [] }]);
     setInput("");
     setLoading(true);
+    follow();
+    sentAtRef.current = performance.now();
+    // Ready for the next message, except on a phone, where the keyboard would cover the reply.
+    if (matchMedia("(pointer: coarse)").matches) inputRef.current?.blur();
+    else inputRef.current?.focus();
 
     const controller = new AbortController();
     abortRef.current = controller;
     let refreshDue = false;
+    let ending: Ending | undefined;
+    let error: string | undefined;
 
     try {
       const res = await fetch(`${API_BASE}/api/agent/chat`, {
@@ -197,26 +208,35 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
               text: msg.text ? `${msg.text}\n\n${event.text}` : event.text,
             }));
           } else if (event.type === "message") {
+            ending = "finished";
             updateLastAgentMessage((msg) => ({
               ...msg,
               text: msg.text ? `${msg.text}\n\n${event.text}` : event.text,
             }));
           } else if (event.type === "error") {
-            updateLastAgentMessage((msg) => ({
-              ...msg,
-              error: event.error,
-            }));
+            ending = "failed";
+            error = event.error;
           }
         }
       }
+      if (!ending) {
+        ending = "failed";
+        error = "The connection ended before the reply was complete.";
+      }
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
-        updateLastAgentMessage((msg) => ({
-          ...msg,
-          error: (err as Error).message || "Agent request failed",
-        }));
+      if ((err as Error).name === "AbortError") {
+        ending ??= "stopped";
+      } else if (!ending) {
+        ending = "failed";
+        error = (err as Error).message || "Agent request failed";
       }
     } finally {
+      updateLastAgentMessage((msg) => ({
+        ...msg,
+        ending,
+        error,
+        steps: msg.steps?.map((s) => (s.status === "running" ? { ...s, status: "unfinished", summary: "not finished" } : s)),
+      }));
       // Closes the stream if we stopped reading early (a malformed frame); a no-op once
       // it has ended.
       controller.abort();
@@ -229,6 +249,7 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
   };
 
   const stop = () => {
+    if (performance.now() - sentAtRef.current < DOUBLE_CLICK_MS) return;
     abortRef.current?.abort();
   };
 
@@ -236,7 +257,7 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
     <aside className="chat-pane">
       <div className="pane-header">AI Hardware Agent</div>
 
-      <div className="chat-messages">
+      <div className="chat-messages" ref={messagesRef} onScroll={onScroll}>
         {messages.map((m, i) => (
           <div key={i} className={`msg msg-${m.role}`}>
             <strong>{m.role === "agent" ? "Agent" : "You"}:</strong>{" "}
@@ -247,7 +268,7 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
                 {m.steps.map((s) => (
                   <div key={s.id} className={`step-badge step-${s.status}`}>
                     <span>
-                      {s.status === "running" ? "⏳" : s.status === "passed" ? "✅" : "❌"}{" "}
+                      {STEP_ICONS[s.status]}{" "}
                       <code>{s.tool}</code>
                     </span>
                     {s.runId && (
@@ -272,21 +293,29 @@ export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, dra
                 Error: {m.error}
               </div>
             )}
-            {m.role === "agent" && !m.text && !m.error && loading && i === messages.length - 1 && (
+            {m.ending === "stopped" && <div className="msg-stopped">Stopped before its end.</div>}
+            {m.role === "agent" && !m.text && !m.ending && loading && i === messages.length - 1 && (
               <span style={{ opacity: 0.65 }}>Working...</span>
             )}
           </div>
         ))}
-        <div ref={bottomRef} />
       </div>
 
       <div className="chat-input-row">
-        <input
+        <textarea
           ref={inputRef}
+          rows={Math.min(MAX_INPUT_ROWS, input.split("\n").length)}
           value={input}
-          disabled={loading}
           onChange={(e) => setInput(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && send()}
+          onKeyDown={(e) => {
+            // Not the Enter that ends the composition of a word (an IME for Japanese, Chinese, ...).
+            // Safari sends that one after the composition has ended, with the key code 229.
+            if (e.key !== "Enter" || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return;
+            e.preventDefault();
+            void send();
+          }}
+          enterKeyHint="send"
+          title="Enter sends the message, Shift+Enter starts a new line"
           placeholder={loading ? "Agent is running..." : "Ask the agent..."}
         />
         {loading ? (

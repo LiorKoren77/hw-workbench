@@ -1,8 +1,9 @@
 import type { RunStreamEvent, ToolInfo, ToolRunResult } from "../types/workbench";
 import { API_BASE, WS_BASE } from "./config";
+import { reasonOf } from "./reason";
 
 export async function fetchTools(): Promise<ToolInfo[]> {
-  const res = await fetch(`${API_BASE}/api/tools`);
+  const res = await fetch(`${API_BASE}/api/tools`, { signal: AbortSignal.timeout(20_000) });
   if (!res.ok) throw new Error(`Failed to fetch tools: ${res.status}`);
   const data = await res.json();
   return data.tools;
@@ -17,10 +18,7 @@ export async function startToolRun(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tool_id: toolId, params }),
   });
-  if (!res.ok) {
-    const detail = await res.json().then((body) => body?.detail, () => null);
-    throw new Error(typeof detail === "string" ? detail : `Failed to start run: ${res.status}`);
-  }
+  if (!res.ok) throw new Error((await reasonOf(res)) ?? `Failed to start run: ${res.status}`);
   return res.json();
 }
 

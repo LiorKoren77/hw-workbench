@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ExternalRunTrigger } from "../../App";
 import { useTools } from "../../hooks/useTools";
 import { useToolRun } from "../../hooks/useToolRun";
@@ -28,31 +28,28 @@ function buildTypedParams(
 
 export interface ToolsPaneProps {
   externalRun?: ExternalRunTrigger | null;
+  /** A run that the user started is over: it may have written files. */
+  onRunEnded?: () => void;
 }
 
-export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
+export function ToolsPane({ externalRun, onRunEnded }: ToolsPaneProps = {}) {
   const { tools, error } = useTools();
   const [selectedToolId, setSelectedToolId] = useState<string>("");
   const [showParams, setShowParams] = useState<boolean>(false);
   const [rawParamsByTool, setRawParamsByTool] = useState<
     Record<string, Record<string, string>>
   >({});
-  const { getSession, runTool, attachRun, showRun, stopRun } = useToolRun();
+  const { getSession, runTool, attachRun, showRun, stopRun } = useToolRun(onRunEnded);
+  const paneRef = useRef<HTMLElement>(null);
 
-  // Whenever the agent starts a run (or user clicks a #runId badge in chat),
-  // focus that tool's tab. Done during render when the prop changes, so React
-  // doesn't need an extra effect-driven render.
-  const [focusedExternalRun, setFocusedExternalRun] =
-    useState<ExternalRunTrigger | null>(null);
-  if (externalRun && externalRun !== focusedExternalRun) {
-    setFocusedExternalRun(externalRun);
-    setSelectedToolId(externalRun.toolId);
-  }
-
-  // Following the run is a real side effect, so it stays here.
+  // The agent has started a run, or the user clicked the #runId badge of one: follow it, and show
+  // its tool. But a run of the agent does not take the tool away from a user who is at work in
+  // this pane: the rest of what they type would go to the other tool. Its tab has a mark (●).
   useEffect(() => {
     if (!externalRun) return;
-    attachRun(externalRun.toolId, externalRun.runId, externalRun.asked);
+    const { toolId, runId, asked } = externalRun;
+    attachRun(toolId, runId, asked);
+    if (asked || !paneRef.current?.contains(document.activeElement)) setSelectedToolId(toolId);
   }, [externalRun, attachRun]);
 
   const activeToolId = selectedToolId || tools[0]?.tool_id || "";
@@ -71,11 +68,13 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
 
   const handleRun = () => {
     const typed = buildTypedParams(activeTool, activeRawParams);
+    // The server refuses it and says what is missing: show where to give it.
+    if (activeTool?.params_schema?.required?.some((key) => !(key in typed))) setShowParams(true);
     void runTool(activeToolId, typed);
   };
 
   return (
-    <section className="pane-section">
+    <section className="pane-section" ref={paneRef}>
       <div className="tab-bar">
         <div className="tabs">
           {tools.map((t) => {
@@ -84,6 +83,7 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
               <button
                 key={t.tool_id}
                 className={t.tool_id === activeToolId ? "tab active" : "tab"}
+                aria-pressed={t.tool_id === activeToolId}
                 onClick={() => setSelectedToolId(t.tool_id)}
               >
                 {t.display_name}
@@ -95,13 +95,14 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
         <div className="tabs">
           <button
             className={showParams ? "tab active" : "tab"}
+            aria-pressed={showParams}
             onClick={() => setShowParams((p) => !p)}
           >
             ⚙ Params
           </button>
           <button
             className="run-btn"
-            disabled={!activeToolId || isRunning}
+            disabled={!activeTool || isRunning}
             onClick={handleRun}
           >
             {isRunning ? "Running..." : "▶ Run"}
@@ -111,24 +112,20 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
 
       {showParams && (
         <ToolParamsBar
+          key={activeToolId}
           schema={activeTool?.params_schema}
           values={activeRawParams}
           onChange={handleParamChange}
         />
       )}
 
-      {error ? (
-        <div className="error-text">{error}</div>
-      ) : (
-        <>
-          <RunBar
-            session={activeSession}
-            onShow={(owner) => showRun(activeToolId, owner)}
-            onStop={(owner, runId) => void stopRun(activeToolId, owner, runId)}
-          />
-          <LogConsole key={`${activeToolId} ${activeSession.shown}`} run={activeSession[activeSession.shown]} />
-        </>
-      )}
+      {error && <div className="error-text" role="alert">{`${error}. Trying again...`}</div>}
+      <RunBar
+        session={activeSession}
+        onShow={(owner) => showRun(activeToolId, owner)}
+        onStop={(owner, runId) => void stopRun(activeToolId, owner, runId)}
+      />
+      <LogConsole key={`${activeToolId} ${activeSession.shown}`} run={activeSession[activeSession.shown]} />
     </section>
   );
 }

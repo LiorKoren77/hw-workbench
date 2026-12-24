@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { FileNode } from "../../types/workspace";
+import { visibleText } from "./visibleText";
 
 interface Props {
   tree: FileNode | null;
@@ -19,27 +20,35 @@ function TreeNode({
   defaultOpen?: boolean;
 }) {
   const [isOpen, setIsOpen] = useState(defaultOpen);
+  const name = visibleText(node.name);
 
   if (node.kind === "file") {
     const isSelected = node.path === selectedPath;
     return (
-      <div
+      <button
+        type="button"
         className={isSelected ? "tree-file selected" : "tree-file"}
+        aria-current={isSelected}
         onClick={() => onSelectFile(node.path)}
       >
-        📄 {node.name}
-      </div>
+        <span aria-hidden="true">📄</span> {name}
+      </button>
     );
   }
 
   return (
     <div className="tree-dir">
-      <div
+      <button
+        type="button"
         className="tree-dir-name"
+        aria-expanded={isOpen}
         onClick={() => setIsOpen((prev) => !prev)}
       >
-        <span className="tree-chevron">{isOpen ? "▾" : "▸"}</span> 📁 {node.name}
-      </div>
+        <span aria-hidden="true">
+          <span className="tree-chevron">{isOpen ? "▾" : "▸"}</span> 📁
+        </span>{" "}
+        {name}
+      </button>
       {isOpen && (
         <div className="tree-children">
           {node.children.map((child) => (
@@ -59,19 +68,28 @@ function TreeNode({
 
 function CodeView({ path, content }: { path: string; content: string }) {
   // Drop the trailing newline so a file ending in "\n" doesn't show an extra numbered line.
-  const lines = content.replace(/\n$/, "").split("\n");
+  const text = content.replace(/\n$/, "");
+  const shown = visibleText(text);
   return (
-    <div className="code-view">
-      <div className="code-header">{path}</div>
-      <div className="code-body">
-        <div className="line-numbers" aria-hidden="true">
-          {lines.map((_, i) => (
-            <div key={i}>{i + 1}</div>
-          ))}
+    <>
+      {shown !== text && (
+        <div className="code-warning" role="note">
+          This file has hidden characters that change the order in which the text around them is
+          shown. Each one is shown here as a mark, such as ⟨U+202E⟩.
         </div>
-        <pre className="code-text">{content.replace(/\n$/, "")}</pre>
+      )}
+      <div className="code-view">
+        <div className="code-header">{visibleText(path)}</div>
+        <div className="code-body">
+          <div className="line-numbers" aria-hidden="true">
+            {text.split("\n").map((_, i) => (
+              <div key={i}>{i + 1}</div>
+            ))}
+          </div>
+          <pre className="code-text">{shown}</pre>
+        </div>
       </div>
-    </div>
+    </>
   );
 }
 

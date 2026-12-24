@@ -13,9 +13,11 @@ export interface ToolSession {
 }
 
 const EMPTY_SESSION: ToolSession = { shown: "user" };
-const NEW_RUN: RunView = { runId: null, logs: [], result: null, state: "running", note: null };
+const NEW_RUN: RunView = { runId: null, logs: [], dropped: 0, result: null, state: "running", note: null };
 
-export function useToolRun() {
+/** onUserRunEnded: a run of the user is over, and may have written files. (The chat says so itself
+ * for those of the agent.) */
+export function useToolRun(onUserRunEnded?: () => void) {
   const [sessions, setSessions] = useState<Record<string, ToolSession>>({});
   // What fills each place. Aborted when another run takes the place: its late answers are ignored.
   const feedsRef = useRef<Record<string, { runId: string | null; controller: AbortController }>>({});
@@ -74,11 +76,12 @@ export function useToolRun() {
         const { run_id } = await startToolRun(toolId, params);
         update((run) => ({ ...run, runId: run_id }));
         if (!signal.aborted) await followRun(run_id, update, signal);
+        if (!signal.aborted) onUserRunEnded?.();
       } catch (err) {
         update((run) => ({ ...run, logs: [`[error] ${(err as Error).message}`], state: "ended" }));
       }
     },
-    [takePlace, showRun],
+    [takePlace, showRun, onUserRunEnded],
   );
 
   /** Ask the server to stop the run shown. The run says itself when it has ended. */

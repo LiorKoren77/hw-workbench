@@ -44,6 +44,11 @@ export async function open(t: TestContext, { setup, context }: Options = {}) {
       await chatInput.press("Enter");
       return fake.nextChat();
     },
+    /** Click the chat's Stop, later than the second click of a double click on Send would come. */
+    stopReply: async () => {
+      await sleep(600);
+      await page.locator(".chat-pane").getByRole("button", { name: "Stop" }).click();
+    },
     /** Wait until the reply is over and the page takes the next message. */
     replyEnded: async () => {
       await page.getByRole("button", { name: "Send" }).waitFor();

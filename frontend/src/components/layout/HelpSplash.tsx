@@ -70,8 +70,16 @@ interface HelpSplashProps {
 export function HelpSplash({ onClose, onPickPrompt }: HelpSplashProps) {
   const closeRef = useRef<HTMLButtonElement | null>(null);
 
+  // The focus goes back to where it was when the dialog closes.
   useEffect(() => {
+    const before = document.activeElement;
     closeRef.current?.focus();
+    return () => {
+      if (before instanceof HTMLElement) before.focus();
+    };
+  }, []);
+
+  useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
