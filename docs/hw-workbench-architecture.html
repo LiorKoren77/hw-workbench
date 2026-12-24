@@ -263,6 +263,7 @@
     <tr><td><code>services/sandbox.py</code></td><td>Workspace path confinement, network isolation and limits for tool subprocesses.</td></tr>
     <tr><td><code>services/landlock_exec.py</code>, <code>services/tool_jail.py</code></td><td>Run a tool so that it reaches only the files it is given (Linux Landlock and a seccomp filter), in a directory made for that run.</td></tr>
     <tr><td><code>services/testbench.py</code></td><td>The private copy of the testbench that a simulation works on: its Python is checked again before every run. Afterwards the results, coverage and waveforms are moved back.</td></tr>
+    <tr><td><code>services/cocotb_answers.py</code></td><td>cocotb's Makefiles ask cocotb the same questions at every start of <code>make</code>. The server asks once and gives <code>make</code> the answers, which saves about 2 s at each of its two starts.</td></tr>
   </table>
 </section>
 

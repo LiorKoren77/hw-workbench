@@ -161,6 +161,25 @@ def test_the_build_reaches_only_its_own_copy_too(tmp_path, monkeypatch):
     assert any(p.is_file() for p in cache.rglob("*")) and not (ws / "rtl/x.sv").exists()
 
 
+@needs_cocotb
+def test_a_clock_that_goes_back_during_a_run_does_not_matter(tmp_path, monkeypatch):
+    """make goes by the times of the files, and the second one must not build the program again."""
+    from app.adapters import verilator_sim
+
+    finish_build = verilator_sim.finish_build
+
+    def finish(stage):
+        done = finish_build(stage)
+        os.utime(stage.build / "Vtop", (1, 1))
+        return done
+
+    monkeypatch.setattr(verilator_sim, "finish_build", finish)
+    _cnt_workspace(tmp_path)
+    res, log = _run(tmp_path)
+    assert res.status == "passed", (res, log[-3000:])
+    assert "Vtop.mk" not in log.partition("[verilator] Running:")[2]
+
+
 ROM = """
     module rom #(parameter INIT = "%s") (input logic clk, output logic [7:0] q);
         logic [7:0] mem [0:0];

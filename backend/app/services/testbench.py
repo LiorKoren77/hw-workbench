@@ -6,7 +6,8 @@ under Landlock (``landlock_exec``), nothing else: not the workspace, the app or 
 - ``tb`` is a copy of the testbench's directory. The build and the simulation start there and
   may write there. A Python file is copied only if it passes the check that a file of the agent
   passes when it is written (``policy.check_python_source``), whoever wrote it and whenever.
-- ``design`` has the text of the design, which ``hdl_guard`` checked.
+- ``design`` has the text of the design, which ``hdl_guard`` checked, and files of the server. The
+  build and the simulation can only read and run them.
 - ``sim_build`` is written by the build. The simulation can read and run what is there, not
   change it, and it cannot run anything that it wrote itself.
 
@@ -67,6 +68,11 @@ class Stage:
     @property
     def design(self) -> Path:
         return self.run_dir / "design"
+
+    @property
+    def programs(self) -> Path:
+        """For cocotb_answers; made only if it has some."""
+        return self.design / "bin"
 
     @property
     def build(self) -> Path:

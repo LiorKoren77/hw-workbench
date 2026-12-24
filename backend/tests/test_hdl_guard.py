@@ -807,9 +807,10 @@ def test_the_two_steps_of_a_simulation_reach_only_what_they_need(monkeypatch, tm
     # In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command line
     # it would replace the Makefile's.
     env = {k: v for k, v in sandbox.tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
-    env |= {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb)}
+    env |= {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb),
+            "PATH": f"{stage.design}/bin{os.pathsep}{env['PATH']}"}
     cache = {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(tmp_path / "cc"),
-             "CCACHE_TEMPDIR": str(tmp_path / "cc/tmp")} if ccache else {}
+             "CCACHE_TEMPDIR": str(tmp_path / "cc/tmp"), "CCACHE_BASEDIR": str(stage.run_dir)} if ccache else {}
     assert build_kw["env"] == env | {"PYTHONSAFEPATH": "1"} | cache  # and still no secrets
     assert run_kw["env"] == env
     # Python that nobody checked does not get near the cache that other runs trust.

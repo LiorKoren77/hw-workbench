@@ -15,6 +15,7 @@ from pydantic import Field
 from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter, ToolParams
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
+from app.services.cocotb_answers import known_answers, write_programs
 from app.services.hdl_guard import bsc_verilog_lib, check_design, verilator_files
 from app.services.landlock_exec import LANDLOCK_UNAVAILABLE
 from app.services.rtl_files import include_dirs, verilog_files
@@ -317,6 +318,8 @@ class VerilatorSimAdapter(ToolAdapter):
             # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
             cmd.append(f"BSC_VERILOG_LIB={lib}")
         cmd += _test_selection(cfg.testcase)
+        if answers := await known_answers(self._env(stage)):
+            cmd.append(f"PYTHON_BIN={await to_thread_to_the_end(write_programs, answers, stage.programs)}")
 
         diagnostics = DiagnosticList()
         for path, why in copied.left_out.items():
@@ -326,9 +329,11 @@ class VerilatorSimAdapter(ToolAdapter):
         rc, built = 0, False
         try:
             # Two steps, so that the simulation can change neither its program nor the compiler's
-            # cache, from which other runs take theirs. The second one finds the program up to date.
+            # cache, from which other runs take theirs. -o: the second one takes the program as it
+            # is. By the times of the files it would build it again, which it may not, if the
+            # clock was set back meanwhile.
             for build in (True, False):
-                step = [*cmd, f"{stage.build}/Vtop"] if build else cmd
+                step = [*cmd, f"{stage.build}/Vtop"] if build else [*cmd, "-o", f"{stage.build}/Vtop"]
                 yield f"[verilator] {'Building' if build else 'Running'}: {' '.join(step)}"
                 async with contextlib.aclosing(self._output(stage, step, build, lib, not cfg.allow_unchecked_python)) as lines:
                     async for line in lines:
@@ -451,18 +456,25 @@ class VerilatorSimAdapter(ToolAdapter):
             "The Makefile has no rule for a simulation in the directory it is given. Remove SIM_BUILD from it "
             "and include cocotb's Makefile.sim, as tb/Makefile does."))
 
+    @staticmethod
+    def _env(stage: Stage) -> dict[str, str]:
+        """A minimal environment (no API keys) for make."""
+        # The server's own Python settings would lead the build to modules that nobody checked.
+        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
+        # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
+        # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
+        # command line it would replace the Makefile's own flags.
+        return env | {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb)}
+
     async def _spawn_process(
         self, stage: Stage, cmd: list[str], build: bool, lib: Path | None, cached: bool
     ) -> asyncio.subprocess.Process:
         # Raises FileNotFoundError if an executable is missing, SandboxError if the run cannot
         # be cut off from the network; _run() reports both.
-        # Own process group + minimal env (no API keys); killed by the run's process_scope.
-        # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
-        # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
-        # command line it would replace the Makefile's own flags.
-        # The server's own Python settings would lead the build to modules that nobody checked.
-        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
-        env |= {"EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp), "PWD": str(stage.tb)}
+        # Own process group; killed by the run's process_scope.
+        env = self._env(stage)
+        path = env["PATH"]
+        env["PATH"] = f"{stage.programs}{os.pathsep}{path}"  # which may not be there
         ro = [*verilator_files(), stage.design, *map(Path, dict.fromkeys((sys.prefix, sys.base_prefix)))]
         rw = [stage.tb, stage.tmp, Path(os.devnull)]
         cache = []
@@ -477,9 +489,11 @@ class VerilatorSimAdapter(ToolAdapter):
             # (compiler, flags, preprocessed source), never by file times. Verilator's makefile
             # puts OBJCACHE in front of every C++ compile and sets the rest. Not with unchecked
             # Python, which the owner's Makefile may call: other runs trust what is in the cache.
-            if cached and shutil.which("ccache", path=env["PATH"]) and (cache_dir := await asyncio.to_thread(_ccache_dir)):
+            if cached and shutil.which("ccache", path=path) and (cache_dir := await asyncio.to_thread(_ccache_dir)):
                 env |= {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(cache_dir),
-                        "CCACHE_TEMPDIR": str(cache_dir / "tmp")}
+                        "CCACHE_TEMPDIR": str(cache_dir / "tmp"),
+                        # A file of the run has the same name for it in every run.
+                        "CCACHE_BASEDIR": str(stage.run_dir)}
                 cache.append(cache_dir)
         else:
             ro.append(stage.build)
