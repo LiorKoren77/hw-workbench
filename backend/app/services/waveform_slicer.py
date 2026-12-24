@@ -3,6 +3,8 @@ from pathlib import Path
 
 from pywellen import Waveform
 
+MAX_CELL_CHARS = 200  # a testbench can write a waveform with any names and values
+
 
 def _select_vars(wave: Waveform, max_signals: int) -> list:
     """First max_signals design variables, skipping tool-internal '$' entries like $rootio."""
@@ -24,6 +26,12 @@ def _time_steps(wave: Waveform, last_n: int) -> list[int]:
     steps: deque[int] = deque(maxlen=max(last_n, 1))
     wave.stream_time_steps(lambda t, _values, _ids: steps.append(t), None)
     return list(steps)
+
+
+def _cell(value: object) -> str:
+    # An int of more than 4300 digits has no str(); the widest value has 65536 bits.
+    text = hex(value) if isinstance(value, int) and value.bit_length() > 4 * MAX_CELL_CHARS else str(value)
+    return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."
 
 
 def slice_waveform_tail(
@@ -49,13 +57,13 @@ def slice_waveform_tail(
     times = time_steps[-last_n_steps:] if last_n_steps > 0 else []
 
     # Build aligned ASCII table
-    headers = ["time"] + [name for name, _ in signals]
+    headers = ["time"] + [_cell(name) for name, _ in signals]
     rows: list[list[str]] = []
     for t in times:
         row = [str(t)]
         for _, sig in signals:
             val = sig.value_at(t)
-            row.append("-" if val is None else str(val))
+            row.append("-" if val is None else _cell(val))
         rows.append(row)
 
     widths = [

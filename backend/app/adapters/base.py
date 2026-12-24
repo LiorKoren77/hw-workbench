@@ -5,14 +5,16 @@ from collections.abc import AsyncIterator
 from pydantic import BaseModel
 
 from app.models import Diagnostic, ToolCapability, ToolRunResult
+from app.services.tool_jail import cut
 
 MAX_DIAGNOSTICS = 100  # listed of each severity; the rest are counted
 MAX_MESSAGE_CHARS = 2000
+MAX_FILE_CHARS = 1000
 
 
 class DiagnosticList:
     """The diagnostics of one run, in order: the first MAX_DIAGNOSTICS of each severity, with
-    long messages cut, and the number of all of them. A design can print any number."""
+    long texts cut, and the number of all of them. A design can print any number."""
 
     def __init__(self) -> None:
         self.listed: list[Diagnostic] = []
@@ -21,9 +23,11 @@ class DiagnosticList:
     def add(self, d: Diagnostic) -> None:
         self.counts[d.severity] += 1
         if self.counts[d.severity] <= MAX_DIAGNOSTICS:
-            if len(d.message) > MAX_MESSAGE_CHARS:
-                d = d.model_copy(update={"message": d.message[:MAX_MESSAGE_CHARS] + " [cut]"})
-            self.listed.append(d)
+            # The file too: a tool prints whatever name a `line directive gives.
+            self.listed.append(d.model_copy(update={
+                "message": cut(d.message, MAX_MESSAGE_CHARS),
+                "file": d.file and cut(d.file, MAX_FILE_CHARS),
+            }))
 
     @property
     def total(self) -> int:

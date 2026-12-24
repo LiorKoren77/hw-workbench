@@ -31,6 +31,10 @@ heavy_tool_slot = asyncio.Semaphore(1)
 _READ_CHUNK = 64 * 1024
 
 
+def cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + " [cut]"
+
+
 def jailed(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
     """cmd under landlock_exec: it can read ro, write rw, and reach nothing else."""
     args = [sys.executable, "-I", landlock_exec.__file__]
@@ -57,10 +61,10 @@ def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
     except OSError as exc:
         raise ValueError(f"{shown}: cannot be opened as a regular file ({exc.strerror})") from exc
+    if not stat.S_ISREG(os.fstat(fd).st_mode):  # before fdopen, which refuses a directory itself
+        os.close(fd)
+        raise ValueError(f"{shown}: not a regular file")
     with os.fdopen(fd, "rb") as f:
-        st = os.fstat(f.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"{shown}: not a regular file")
         data = f.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{shown}: larger than {limit // 1024} KiB")

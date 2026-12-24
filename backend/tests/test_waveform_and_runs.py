@@ -6,7 +6,7 @@ import pytest
 from app.adapters import verilator_sim
 from app.adapters.verilator_sim import VerilatorSimAdapter
 from app.models import ToolRunResult
-from app.services import run_service
+from app.services import run_service, waveform_slicer
 from app.services.run_service import RunService, RunState
 from app.services.waveform_slicer import _time_steps, slice_waveform_tail
 
@@ -67,18 +67,36 @@ async def _test_preview_timeout_is_error(monkeypatch, tmp_path):
     assert "timed out" in prev.error
 
 
-class _Done:
-    def done(self):
-        return True
-
-
-class _Busy:
-    def done(self):
-        return False
-
-
 def _svc():
     return RunService(registry=None)  # type: ignore[arg-type]
+
+
+class _Signal:
+    def __init__(self, name, value):
+        self.full_name, self.value, self.signal = name, value, self
+
+    def value_at(self, _t):
+        return self.value
+
+
+def test_the_table_stays_small_with_any_names_and_values(monkeypatch, tmp_path):
+    class Wave:
+        def __init__(self, _path):
+            pass
+
+        def stream_time_steps(self, step, _ids):
+            for t in range(100):
+                step(t, None, None)
+
+        def all_vars(self):
+            return [_Signal("n" * 60_000, 1), _Signal("wide", 2**65_535), _Signal("text", "x" * 65_536),
+                    _Signal("small", 255)]
+
+    monkeypatch.setattr(waveform_slicer, "Waveform", Wave)
+    (tmp_path / "a.fst").write_bytes(b"x")
+    table = slice_waveform_tail(tmp_path / "a.fst")
+    assert len(table) < 17 * 4 * 210
+    assert "0x8000" in table and "255" in table and "nnn..." in table
 
 
 def test_prune_keeps_in_progress(monkeypatch):
@@ -86,10 +104,11 @@ def test_prune_keeps_in_progress(monkeypatch):
     svc = _svc()
     fin = object.__new__(ToolRunResult)
     for i in range(5):
-        r = RunState(run_id=f"f{i}", tool_id="t", result=fin, task=_Done())  # type: ignore[arg-type]
+        r = RunState(run_id=f"f{i}", tool_id="t", result=fin)
+        r.ended.set()
         svc._runs[r.run_id] = r
     svc._runs["busy1"] = RunState(run_id="busy1", tool_id="t")
-    svc._runs["busy2"] = RunState(run_id="busy2", tool_id="t", result=fin, task=_Busy())  # type: ignore[arg-type]
+    svc._runs["busy2"] = RunState(run_id="busy2", tool_id="t", result=fin)  # its processes are still there
     svc._prune_runs()
     assert set(svc._runs) == {"f3", "f4", "busy1", "busy2"}
 

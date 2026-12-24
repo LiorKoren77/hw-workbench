@@ -9,6 +9,10 @@ from app.services.run_service import TooManyRuns
 
 router = APIRouter()
 
+# For one message to a viewer. One that takes nothing for this long is dropped: it would keep
+# its run's log in memory. The server's own ping does not find it: it waits in the same queue.
+SEND_TIMEOUT_S = 30.0
+
 class StartRunRequest(BaseModel):
     tool_id: str
     params: dict = {}
@@ -63,15 +67,17 @@ async def stream_run(websocket: WebSocket, run_id: str):
             ended = run.ended.is_set()
             line, seen = run.next_line(seen)
             if line is not None:
-                await websocket.send_json({"type": "log", "line": line})
+                async with asyncio.timeout(SEND_TIMEOUT_S):
+                    await websocket.send_json({"type": "log", "line": line})
             elif run.result is not None and not result_sent:
                 result_sent = True
-                await websocket.send_json({"type": "result", "data": run.result.model_dump()})
+                async with asyncio.timeout(SEND_TIMEOUT_S):
+                    await websocket.send_json({"type": "result", "data": run.result.model_dump()})
             elif ended:
                 break
             else:
                 await news.wait()
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, TimeoutError):
         pass
     finally:
         run.viewers.discard(news)

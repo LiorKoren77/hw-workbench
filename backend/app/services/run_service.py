@@ -1,4 +1,5 @@
 import asyncio
+import json
 import sys
 import uuid
 from dataclasses import dataclass, field
@@ -19,7 +20,7 @@ MAX_STORED_RUNS = 200
 MAX_LOG_LINES = 5000
 MAX_LINE_CHARS = 2000
 MAX_LOG_BYTES = 4_000_000  # of one run
-MAX_STORED_LOG_BYTES = 40_000_000  # of all ended runs together
+MAX_STORED_BYTES = 40_000_000  # logs and results of all ended runs together
 _LOG_SLACK = 500  # trim in batches so appends stay amortized O(1)
 
 
@@ -36,7 +37,10 @@ class RunState:
     log_bytes: int = 0
     dropped_logs: int = 0
     result: ToolRunResult | None = None
-    ended: asyncio.Event = field(default_factory=asyncio.Event)  # after the result and the last line
+    result_bytes: int = 0  # once it has ended
+    # Set when the task is over, however it ended: the result and the last line are there, and
+    # its processes are gone.
+    ended: asyncio.Event = field(default_factory=asyncio.Event)
     # One per open viewer, set when there is a new line or the result. Viewers read the log
     # itself (next_line): nothing is stored for one that reads slowly.
     viewers: set[asyncio.Event] = field(default_factory=set)
@@ -79,7 +83,7 @@ class RunService:
 
         validated = adapter.params_model.model_validate(params or {}).model_dump()
         heavy = getattr(adapter, "heavy", False)
-        open_runs = sum(r.heavy == heavy and not self._has_ended(r) for r in self._runs.values())
+        open_runs = sum(r.heavy == heavy and not r.ended.is_set() for r in self._runs.values())
         if open_runs >= (MAX_HEAVY_RUNS if heavy else MAX_LIGHT_RUNS):
             what = "simulations, compiles and formal checks" if heavy else "lint and generator runs"
             raise TooManyRuns(
@@ -88,24 +92,34 @@ class RunService:
             )
         run_id = uuid.uuid4().hex[:8]
         run = RunState(run_id=run_id, tool_id=tool_id, heavy=heavy)
-        self._prune_runs()
         self._runs[run_id] = run
         run.task = asyncio.create_task(self._run_contained(run, validated), name=f"run-{run_id}")
+        # Not at the end of the task's own code: a task cancelled before its first step never
+        # runs any, and would count as open for ever.
+        run.task.add_done_callback(lambda task: self._finish(run, task))
         return run
 
-    @staticmethod
-    def _has_ended(run: RunState) -> bool:
-        return run.result is not None and (run.task is None or run.task.done())
+    def _finish(self, run: RunState, task: asyncio.Task) -> None:
+        if run.result is None:
+            run.result = self._failed(
+                run, "Run cancelled" if task.cancelled() else "Tool finished without producing a result"
+            )
+        run.ended.set()
+        run.notify()
+        run.result_bytes = len(json.dumps(run.result.model_dump(), default=str))
+        self._runs[run.run_id] = self._runs.pop(run.run_id)  # in the order they ended
+        self._prune_runs()
 
     def _prune_runs(self) -> None:
-        """Drop the oldest finished runs beyond MAX_STORED_RUNS, or while the logs of all of
-        them exceed MAX_STORED_LOG_BYTES; never evict in-progress ones."""
-        finished = [rid for rid, r in self._runs.items() if self._has_ended(r)]
-        stored = sum(self._runs[rid].log_bytes for rid in finished)
-        for i, rid in enumerate(finished):
-            if len(finished) - i <= MAX_STORED_RUNS and stored <= MAX_STORED_LOG_BYTES:
+        """Drop the runs that ended first, beyond MAX_STORED_RUNS or while all of them take
+        more than MAX_STORED_BYTES; never one in progress."""
+        finished = [r for r in self._runs.values() if r.ended.is_set()]
+        stored = sum(r.log_bytes + r.result_bytes for r in finished)
+        for i, run in enumerate(finished):
+            if len(finished) - i <= MAX_STORED_RUNS and stored <= MAX_STORED_BYTES:
                 break
-            stored -= self._runs.pop(rid).log_bytes
+            stored -= run.log_bytes + run.result_bytes
+            del self._runs[run.run_id]
 
     @staticmethod
     def _append_log(run: RunState, line: str) -> None:
@@ -146,20 +160,21 @@ class RunService:
         async with process_scope():
             await self._execute_run(run, params)
 
-    async def _execute_run(self, run: RunState, params: dict) -> None:
+    def _failed(self, run: RunState, summary: str) -> ToolRunResult:
         adapter = self._registry.get(run.tool_id)
         assert adapter is not None
+        return ToolRunResult(
+            run_id=run.run_id,
+            tool_id=run.tool_id,
+            capability=adapter.capability,
+            status="failed",
+            summary=summary[:MAX_LINE_CHARS],
+        )
 
-        def fail(summary: str) -> None:
-            run.result = ToolRunResult(
-                run_id=run.run_id,
-                tool_id=run.tool_id,
-                capability=adapter.capability,
-                status="failed",
-                summary=summary,
-            )
-            run.notify()
-
+    async def _execute_run(self, run: RunState, params: dict) -> None:
+        """Run the tool to its end. _finish does the rest, also for a run that is cancelled."""
+        adapter = self._registry.get(run.tool_id)
+        assert adapter is not None
         try:
             async for item in adapter.run(run.run_id, self._workspace_dir, params):
                 if isinstance(item, str):
@@ -167,17 +182,8 @@ class RunService:
                 else:
                     run.result = item
                 run.notify()
-            if run.result is None:
-                fail("Tool finished without producing a result")
-        except asyncio.CancelledError:
-            if run.result is None:
-                fail("Run cancelled")
-            raise
         except Exception as exc:  # noqa: BLE001 - surface any adapter crash in the run instead of losing the run
             self._append_log(run, f"[INTERNAL ERROR] {exc}")
-            run.notify()
             if run.result is None:
-                fail(f"Internal error: {exc}")
-        finally:
-            run.ended.set()
+                run.result = self._failed(run, f"Internal error: {exc}")
             run.notify()

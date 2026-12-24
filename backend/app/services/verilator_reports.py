@@ -3,51 +3,86 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from app.services.sandbox import spawn_contained
+from app.services.tool_jail import cut, read_regular
 
-# A test chooses the length of its failure message, and the whole file is parsed in memory.
+# The testbench writes the report, so its size, its depth and every text in it can be anything.
 MAX_RESULTS_BYTES = 8 * 1024 * 1024
+MAX_RESULTS_DEPTH = 50
 MAX_FAILURES = 100  # listed; "failed" counts them all
 MAX_FAILURE_CHARS = 2000
+MAX_TEST_NAME_CHARS = 300
+_FEED_BYTES = 64 * 1024
+
+
+class _ResultsCounter:
+    """Counts the tests of a results.xml while it is parsed (an XMLParser target), so the
+    report never becomes a tree in memory, which can take 60 times the size of the file."""
+
+    def __init__(self) -> None:
+        self.open: list[str] = []  # tags of the open elements
+        self.tests: list[dict[str, str]] = []  # the open <testcase>s, each with what was in it
+        self.reading = ""  # the text of the open <failure> or <error> goes to its test
+        self.total = self.failed = self.skipped = 0
+        self.failures: list[dict[str, str]] = []
+
+    def start(self, tag: str, attrib: dict[str, str]) -> None:
+        if len(self.open) >= MAX_RESULTS_DEPTH:
+            raise ValueError("elements nested too deeply")
+        self.reading = ""
+        if self.open and self.open[-1] == "testcase" and tag in ("failure", "error", "skipped"):
+            test = self.tests[-1]
+            if tag not in test:  # the first one of each counts
+                test[tag] = attrib.get("message", "")
+                self.reading = "" if test[tag] else tag
+        self.open.append(tag)
+        if tag == "testcase":
+            self.tests.append({"name": attrib.get("name", "unknown")})
+
+    def data(self, text: str) -> None:
+        if self.reading and len(self.tests[-1][self.reading]) <= MAX_FAILURE_CHARS:
+            self.tests[-1][self.reading] += text[: MAX_FAILURE_CHARS + 1]
+
+    def end(self, tag: str) -> None:
+        self.reading = ""
+        self.open.pop()
+        if tag != "testcase":
+            return
+        test = self.tests.pop()
+        if "skipped" in test:
+            self.skipped += 1
+            return
+        self.total += 1  # without the skipped ones: the tests that actually ran
+        # JUnit reports assertion failures as <failure> and unexpected exceptions as <error>.
+        message = test.get("failure", test.get("error"))
+        if message is not None:
+            self.failed += 1
+            if self.failed <= MAX_FAILURES:
+                self.failures.append({
+                    "test": cut(test["name"], MAX_TEST_NAME_CHARS),
+                    "message": cut(message.strip(), MAX_FAILURE_CHARS),
+                })
+
+    def doctype(self, name: str, pubid: str | None, system: str | None) -> None:
+        raise ValueError("cocotb writes no document type, and one can define entities")
 
 
 def parse_cocotb_results(results_xml: Path) -> dict | None:
-    """Parses cocotb's JUnit results.xml into structured test counts and failures."""
-    if not results_xml.is_file() or results_xml.stat().st_size > MAX_RESULTS_BYTES:
-        return None
-
+    """The test counts and failures in cocotb's JUnit results.xml; None without a usable one."""
+    counter = _ResultsCounter()
+    parser = ET.XMLParser(target=counter)
     try:
-        root = ET.parse(results_xml).getroot()
-    except ET.ParseError:
+        report = read_regular(str(results_xml), MAX_RESULTS_BYTES)
+        for i in range(0, len(report), _FEED_BYTES):  # an error stops it only between two feeds
+            parser.feed(report[i : i + _FEED_BYTES])
+        parser.close()
+    except (ValueError, ET.ParseError):
         return None
-    testcases = list(root.iter("testcase"))
-
-    failures: list[dict[str, str]] = []
-    failed = 0
-    skipped = 0
-    for tc in testcases:
-        if tc.find("skipped") is not None:
-            skipped += 1
-            continue
-        # JUnit reports assertion failures as <failure> and unexpected exceptions as <error>.
-        fail = tc.find("failure")
-        if fail is None:
-            fail = tc.find("error")
-        if fail is not None:
-            failed += 1
-            message = (fail.attrib.get("message") or fail.text or "").strip()
-            if len(message) > MAX_FAILURE_CHARS:
-                message = message[:MAX_FAILURE_CHARS] + " [cut]"
-            if failed <= MAX_FAILURES:
-                failures.append({"test": tc.attrib.get("name", "unknown"), "message": message})
-
-    # "total" excludes skipped tests so it means "tests that actually ran".
-    total = len(testcases) - skipped
     return {
-        "total": total,
-        "passed": total - failed,
-        "failed": failed,
-        "skipped": skipped,
-        "failures": failures,
+        "total": counter.total,
+        "passed": counter.total - counter.failed,
+        "failed": counter.failed,
+        "skipped": counter.skipped,
+        "failures": counter.failures,
     }
 
 

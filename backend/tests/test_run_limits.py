@@ -1,7 +1,11 @@
 """How many runs may be open at once, and how much of what a run prints is kept."""
 
 import asyncio
+import os
+import subprocess
 import sys
+import tempfile
+from pathlib import Path
 
 import pytest
 from fastapi import FastAPI
@@ -67,20 +71,39 @@ def test_open_runs_are_limited_and_a_full_queue_leaves_the_light_tools():
         linting = [service.start_run("lint") for _ in range(MAX_LIGHT_RUNS)]
         with pytest.raises(TooManyRuns, match=f"{MAX_LIGHT_RUNS} lint"):
             service.start_run("lint")
-        await asyncio.sleep(0)
-        assert light.running == MAX_LIGHT_RUNS
-
-        service.cancel_run(waiting[0].run_id)
+        service.cancel_run(waiting[0].run_id)  # before it took its first step
         await asyncio.wait([waiting[0].task])
         service.start_run("sim")  # a run that ended, here by a cancel, makes room for one
         with pytest.raises(TooManyRuns):
             service.start_run("sim")
+        assert light.running == MAX_LIGHT_RUNS
         light.go.set()
         await asyncio.wait([r.task for r in linting])
         service.start_run("lint")
         heavy.go.set()
 
     asyncio.run(scenario())
+
+
+def test_a_run_cancelled_before_its_first_step_ends_like_any_other(monkeypatch):
+    async def scenario():
+        service = RunService(_Registry(_Adapter("sim", heavy=True)), workspace_dir=".")
+        monkeypatch.setattr(controller, "run_service", service)
+        run = service.start_run("sim")
+        sent = []
+        viewer = _viewer(service, run.run_id, sent, asyncio.Semaphore(100))
+        service.cancel_run(run.run_id)
+        await asyncio.wait_for(run.ended.wait(), 5)
+        await asyncio.wait_for(viewer, 5)
+        for _ in range(2 * MAX_HEAVY_RUNS):  # none of them stays counted
+            last = service.start_run("sim")
+            service.cancel_run(last.run_id)
+            await asyncio.wait([last.task])
+        return run, sent
+
+    run, sent = asyncio.run(scenario())
+    assert (run.result.status, run.result.summary) == ("failed", "Run cancelled")
+    assert [e["type"] for e in sent] == ["result"]
 
 
 def test_the_tools_that_take_the_slot_count_as_heavy():
@@ -149,11 +172,39 @@ def test_a_log_is_limited_in_memory(monkeypatch):
 
 
 def test_the_logs_of_old_runs_make_room_for_new_ones(monkeypatch):
-    monkeypatch.setattr(run_service, "MAX_STORED_LOG_BYTES", 250_000)
+    monkeypatch.setattr(run_service, "MAX_STORED_BYTES", 250_000)
     service = RunService(_Registry(_loud(["x" * 1900] * 50)), workspace_dir=".")  # about 100 KB
     runs = [_finished_run(service, "loud").run_id for _ in range(5)]
-    service._prune_runs()
     assert [r for r in runs if service.get_run(r)] == runs[-2:]
+
+
+def test_the_results_of_old_runs_count_too(monkeypatch):
+    class Reporting(_Adapter):
+        async def run(self, run_id, workspace_dir, params):
+            yield ToolRunResult(run_id=run_id, tool_id=self.tool_id, capability=self.capability,
+                                status="failed", metadata={"tests": {"failures": ["x" * 1000] * 100}})
+
+    monkeypatch.setattr(run_service, "MAX_STORED_BYTES", 250_000)
+    service = RunService(_Registry(Reporting("sim")), workspace_dir=".")
+    runs = [_finished_run(service, "sim").run_id for _ in range(5)]
+    assert [r for r in runs if service.get_run(r)] == runs[-2:]
+
+
+def test_a_long_run_is_not_dropped_the_moment_it_ends(monkeypatch):
+    monkeypatch.setattr(run_service, "MAX_STORED_RUNS", 2)
+
+    async def scenario():
+        slow, fast = _Adapter("sim", heavy=True), _loud([])
+        service = RunService(_Registry(slow, fast), workspace_dir=".")
+        first = service.start_run("sim")
+        for _ in range(4):
+            await service.start_run("loud").task
+        slow.go.set()
+        await first.task
+        return service.get_run(first.run_id), len(service._runs)
+
+    kept, stored = asyncio.run(scenario())
+    assert kept is not None and stored == 2
 
 
 def _viewer(service, run_id, sent, gate):
@@ -202,6 +253,26 @@ def test_a_viewer_that_reads_slowly_costs_no_memory_and_still_gets_the_result(mo
     assert int(marker.split()[1]) + len(lines) - 1 == 5000
 
 
+def test_a_viewer_that_takes_nothing_is_dropped(monkeypatch):
+    monkeypatch.setattr(controller, "SEND_TIMEOUT_S", 0.05)
+
+    async def scenario():
+        service = RunService(_Registry(_Adapter("loud", lines=["a", "b"])), workspace_dir=".")
+        monkeypatch.setattr(controller, "run_service", service)
+        run = service.start_run("loud")
+        stalled, waiting = [], []
+        dropped = _viewer(service, run.run_id, stalled, asyncio.Semaphore(1))
+        reading = _viewer(service, run.run_id, waiting, asyncio.Semaphore(100))
+        await asyncio.wait_for(dropped, 5)
+        await asyncio.sleep(0.1)  # no news for longer than the limit is no reason to drop one
+        assert not reading.done() and len(run.viewers) == 1
+        reading.cancel()
+        return stalled, waiting
+
+    stalled, waiting = asyncio.run(scenario())
+    assert len(stalled) == 1 and len(waiting) == 2
+
+
 # ---------------- diagnostics and test reports ----------------
 
 def test_diagnostics_are_counted_but_not_all_listed():
@@ -240,6 +311,77 @@ def test_a_report_with_long_or_many_failures_stays_small(tmp_path):
     got = verilator_reports.parse_cocotb_results(report)
     assert (got["total"], got["failed"], len(got["failures"])) == (300, 300, 100)
     assert all(len(f["message"]) < 2100 and f["message"].endswith("[cut]") for f in got["failures"])
+
+
+def test_a_long_file_name_in_a_diagnostic_is_cut():
+    found = DiagnosticList()
+    found.add(Diagnostic(severity="error", message="m", file="f" * 60_000, line=3))
+    found.add(Diagnostic(severity="error", message="m", file="rtl/a.sv", line=3))
+    found.add(Diagnostic(severity="error", message="m"))
+    assert len(found.listed[0].file) < 1010 and found.listed[0].file.endswith("[cut]")
+    assert [(d.file, d.line) for d in found.listed[1:]] == [("rtl/a.sv", 3), (None, None)]
+
+
+def test_what_a_report_can_hold():
+    """Every form of a test's outcome that JUnit has."""
+    got = _parsed("""<testsuites><testsuite>
+      <testcase name="ok"><system-out>failure</system-out></testcase>
+      <testcase name="assert"><failure message="a &lt; b"/><error message="later"/></testcase>
+      <testcase name="crash"><error> Traceback <b/> not this </error></testcase>
+      <testcase><failure message="">text</failure></testcase>
+      <testcase name="skip"><skipped/><failure message="no"/></testcase>
+      <failure message="of no test"/>
+    </testsuite></testsuites>""")
+    assert got == {"total": 4, "passed": 1, "failed": 3, "skipped": 1, "failures": [
+        {"test": "assert", "message": "a < b"}, {"test": "crash", "message": "Traceback"},
+        {"test": "unknown", "message": "text"}]}
+
+
+def _parsed(text):
+    with tempfile.TemporaryDirectory() as d:
+        report = Path(d) / "results.xml"
+        report.write_text(text)
+        return verilator_reports.parse_cocotb_results(report)
+
+
+def test_long_test_names_and_texts_in_a_report_are_cut():
+    got = _parsed(f'<r><testcase name="{"n" * 70_000}"><error>{"t" * 900_000}</error></testcase></r>')
+    (failure,) = got["failures"]
+    assert len(failure["test"]) < 310 and len(failure["message"]) < 2010
+    assert failure["test"].endswith("[cut]") and failure["message"].endswith("[cut]")
+
+
+@pytest.mark.parametrize("report", [
+    pytest.param("<testcase/>" * 300_000, id="many tests"),
+    pytest.param('<a b=""/>' * 300_000, id="many elements"),
+    pytest.param("<a>" * 300_000, id="deep"),
+])
+def test_a_report_never_becomes_a_tree_in_memory(tmp_path, report):
+    path = tmp_path / "results.xml"
+    path.write_text(f"<r>{report}</r>")
+    code = (
+        "import resource, sys; from pathlib import Path\n"
+        "from app.services.verilator_reports import parse_cocotb_results as parse\n"
+        "peak = lambda: resource.getrusage(resource.RUSAGE_SELF).ru_maxrss\n"
+        "before = peak(); got = parse(Path(sys.argv[1])); print(peak() - before, got and got['total'])"
+    )
+    out = subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True, check=True,
+                         cwd=Path(verilator_reports.__file__).parents[2]).stdout.split()
+    assert int(out[0]) < 20_000  # KiB; the tree took 90 MB for the deep one
+    assert out[1] == {"<testcase/>": "300000", '<a b=""/>': "0", "<a>": "None"}[report[:report.index(">") + 1]]
+
+
+def test_a_report_that_is_no_plain_file_or_defines_entities_is_not_read(tmp_path):
+    good = '<testsuites><testcase name="a"/></testsuites>'
+    assert _parsed(good)["passed"] == 1
+    assert _parsed(good[:-5]) is None  # the simulation was killed while it wrote
+    assert _parsed(f'<!DOCTYPE r [<!ENTITY e "x">]>{good}') is None
+    (tmp_path / "elsewhere.xml").write_text(good)
+    link, fifo = tmp_path / "link.xml", tmp_path / "fifo.xml"
+    link.symlink_to("elsewhere.xml")
+    os.mkfifo(fifo)
+    for report in (link, fifo, tmp_path, tmp_path / "missing.xml"):
+        assert verilator_reports.parse_cocotb_results(report) is None
 
 
 def test_a_report_that_is_too_large_is_not_read(tmp_path, monkeypatch):
