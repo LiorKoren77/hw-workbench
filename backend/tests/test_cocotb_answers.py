@@ -55,8 +55,11 @@ def test_the_programs_answer_as_the_real_ones_and_ask_them_once(fake, tmp_path):
     got = subprocess.run([stand_in, "-m", "check", "two words"], capture_output=True, text=True, cwd=tmp_path, check=False)
     assert (got.returncode, got.stdout) == (3, f"3 {tmp_path}\n")
     assert say(config, "--version") == f"{python}\n"
-    assert say(stand_in, "-m cocotb_tools.config", "--share")  # two arguments, not three
-    assert _asked(log) == ["python -m check two words", "config --version", "python -m cocotb_tools.config --share"]
+    assert _asked(log) == ["python -m check two words", "config --version"]
+    # The same words in other arguments are no question.
+    for other in (("-m cocotb_tools.config", "--share"), ("-m", "cocotb_tools.config --share", ""),
+                  ("-c from", "platform import architecture; print(architecture()[0])")):
+        assert say(stand_in, *other) and _asked(log) == [f"python {' '.join(other)}"]
 
 
 def test_cocotb_is_asked_again_after_it_is_installed_again(fake):
@@ -65,10 +68,12 @@ def test_cocotb_is_asked_again_after_it_is_installed_again(fake):
     os.utime(config, (1, 1))
     asyncio.run(known_answers(env))
     assert len(_asked(log)) == 16
-    (config.parent.parent / "it's a $HOME").rename(config.parent / "elsewhere")  # what they told is gone
-    asyncio.run(known_answers(env))
-    asyncio.run(known_answers(env))
-    assert len(_asked(log)) == 16
+    share, elsewhere = config.parent.parent / "it's a $HOME", config.parent / "elsewhere"
+    share.rename(elsewhere)  # what they name is gone: make finds out what is wrong
+    assert asyncio.run(known_answers(env)) is None and len(_asked(log)) == 8
+    elsewhere.rename(share)
+    assert asyncio.run(known_answers(env)) is asyncio.run(known_answers(env)) is not None
+    assert len(_asked(log)) == 8
 
 
 @pytest.mark.parametrize("says", ["exit 1", "echo", "printf 'a\\nb\\n'", "printf '\\377'", "kill $$"])

@@ -29,7 +29,8 @@ class Answers:
     config_says: dict[tuple[str, ...], str]  # by the arguments
     python_says: dict[tuple[str, ...], str]
 
-    def still_there(self) -> bool:
+    def usable(self) -> bool:
+        """Whether what they name is there: it can be removed later."""
         return all(os.path.exists(path) for path in (
             self.python, *(self.config_says[(question,)] for question in ("--makefiles", "--share", "--libpython"))))
 
@@ -46,9 +47,13 @@ async def known_answers(env: Mapping[str, str]) -> Answers | None:
     try:
         made = os.stat(config)
         key = (config, made.st_dev, made.st_ino, made.st_size, made.st_mtime_ns, made.st_ctime_ns)
-        if key not in _known or not _known[key].still_there():
-            _known[key] = await _ask_all(config, env)
-        return _known[key]
+        answers = _known.pop(key, None)
+        if answers is None or not answers.usable():
+            answers = await _ask_all(config, env)
+        if not answers.usable():
+            return None
+        _known[key] = answers
+        return answers
     except (OSError, ValueError, ExceptionGroup):  # OSError: also the time limit
         return None
 
@@ -86,9 +91,9 @@ def write_programs(answers: Answers, directory: Path) -> Path:
                              ("python-of-cocotb", answers.python, answers.python_says)):
         known = ""
         for asked, answer in says.items():
-            pattern = shlex.quote(f"{len(asked)} {' '.join(asked)}")  # the number, then the arguments
-            known += f"{pattern}) printf '%s\\n' {shlex.quote(answer)}; exit;;\n"
+            same = "".join(f' && [ "${i}" = {shlex.quote(argument)} ]' for i, argument in enumerate(asked, 1))
+            known += f"if [ $# = {len(asked)} ]{same}; then printf '%s\\n' {shlex.quote(answer)}; exit; fi\n"
         program = directory / name
-        program.write_text(f'#!/bin/sh\ncase "$# $*" in\n{known}esac\nexec {shlex.quote(real)} "$@"\n')
+        program.write_text(f'#!/bin/sh\n{known}exec {shlex.quote(real)} "$@"\n')
         program.chmod(0o755)
     return program
