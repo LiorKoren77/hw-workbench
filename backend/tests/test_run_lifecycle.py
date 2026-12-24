@@ -226,6 +226,23 @@ def test_tool_cannot_signal_processes_outside():
     assert asyncio.run(main()).strip() == b"blocked"
 
 
+@pytest.mark.skipif(not _unshare_available() or not Path("/proc/sysvipc/shm").exists(),
+                    reason="`unshare` or System V shared memory not usable here")
+def test_shared_memory_is_gone_with_the_tool():
+    make = ("import ctypes; libc = ctypes.CDLL(None); i = libc.shmget(0, 4096, 0o1600); "
+            "print(i, open('/proc/sysvipc/shm').read().count('\\n'))")
+
+    async def main() -> bytes:
+        proc = await sandbox.spawn_contained(
+            sandbox.without_network([sys.executable, "-c", make]), stdout=asyncio.subprocess.PIPE)
+        return (await proc.communicate())[0]
+
+    before = Path("/proc/sysvipc/shm").read_text()
+    made, lines = asyncio.run(main()).split()
+    assert int(made) >= 0 and int(lines) == 2  # it could make one, and saw only that one
+    assert Path("/proc/sysvipc/shm").read_text() == before
+
+
 @pytest.mark.skipif(not shutil.which("prlimit"), reason="prlimit not installed")
 def test_tool_file_size_is_capped(monkeypatch, tmp_path):
     monkeypatch.setattr(sandbox, "MAX_FILE_BYTES", 4096)

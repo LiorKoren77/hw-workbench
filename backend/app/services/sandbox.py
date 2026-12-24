@@ -42,8 +42,9 @@ def resolve_in_workspace(root: Path, rel_path: str) -> Path:
 
 
 # --fork makes the tool PID 1 of the new namespace; when it exits (or --kill-child: when
-# unshare is killed) the kernel kills every process left in the namespace.
-UNSHARE_ARGS = ("--net", "--pid", "--fork", "--kill-child", "--map-root-user")
+# unshare is killed) the kernel kills every process left in the namespace, and with --ipc it
+# removes the System V shared memory, queues and semaphores that the tool made.
+UNSHARE_ARGS = ("--net", "--ipc", "--pid", "--fork", "--kill-child", "--map-root-user")
 # Largest file a tool may write (waveforms included); stops one run filling the disk with a
 # single file. prlimit is skipped where it is not installed.
 MAX_FILE_BYTES = 1024**3
@@ -71,7 +72,7 @@ def _unshare_works() -> bool:
 
 def without_network(cmd: list[str]) -> list[str]:
     """Wrap cmd so it runs with no network access (loopback only, and it is down), in its
-    own PID namespace, with a per-file size limit."""
+    own PID and IPC namespaces, with a per-file size limit."""
     if _unshare_works():
         return ["unshare", *UNSHARE_ARGS, "--", *_with_limits(cmd)]
     if os.getenv(ALLOW_NETWORK_ENV) == "1":

@@ -227,6 +227,52 @@ def new_run_dir(root: Path, build_dir: str, run_id: str, subdirs: tuple[str, ...
     return run_dir
 
 
+# Older than any run can be: another server process may have its own run in the same workspace.
+LEFTOVER_AGE_S = 3600.0
+_RUN_DIR_RE = re.compile(r"[A-Za-z0-9_-]{1,32}-[0-9a-f]{8}")
+
+
+def remove_leftovers(root: Path, build_dir: str) -> None:
+    """Remove the run directories that a server which was killed or restarted left under
+    root/build_dir. Never through a link, and nothing that new_run_dir did not make."""
+    fd = _mkdir_beneath(os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC), build_dir, 0o755, build_dir)
+    try:
+        with os.scandir(fd) as entries:
+            names = [e.name for e in entries if _RUN_DIR_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False)]
+        for name in names:
+            with contextlib.suppress(OSError):  # another server process did it, or it cannot be read
+                if time.time() - os.stat(name, dir_fd=fd, follow_symlinks=False).st_mtime > LEFTOVER_AGE_S:
+                    remove_tree(Path(f"/proc/self/fd/{fd}/{name}"))
+    finally:
+        os.close(fd)
+
+
+class NoRunDirectory(Exception):
+    pass
+
+
+@contextlib.asynccontextmanager
+async def run_directory(root: Path, build_dir: str, run_id: str, subdirs: tuple[str, ...]) -> AsyncIterator[Path]:
+    """new_run_dir for the time of a run. It is removed at the end, also when the run is
+    cancelled while it is being made. Raises NoRunDirectory if it cannot be made."""
+    made: list[Path] = []
+
+    def make() -> None:
+        with contextlib.suppress(OSError):  # what an earlier run left is no reason to refuse this one
+            remove_leftovers(root, build_dir)
+        made.append(new_run_dir(root, build_dir, run_id, subdirs))
+
+    try:
+        try:
+            await to_thread_to_the_end(make)
+        except (OSError, ValueError) as exc:
+            raise NoRunDirectory(str(exc)) from exc
+        yield made[0]
+    finally:
+        for run_dir in made:
+            await to_thread_to_the_end(remove_tree, run_dir)
+
+
 def _unlock_dirs(parent_fd: int, name: str, depth: int = 0) -> None:
     """chmod 0700 the directory name under parent_fd and every directory below it (what a
     run made unreadable), through fds: a link is never followed. One fd stays open per
@@ -260,16 +306,14 @@ def remove_tree(path: Path) -> None:
     """Remove a run directory, also what the run made unreadable (chmod 000); links are
     removed, never followed (rmtree works through fds on Linux). A failure is logged,
     not raised."""
-    try:
+    with contextlib.suppress(OSError):
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    except OSError:
-        parent = None
-    if parent is not None:
         try:
             _unlock_dirs(parent, path.name)
         finally:
             os.close(parent)
-    shutil.rmtree(path, ignore_errors=True)
+    with contextlib.suppress(RecursionError):  # it calls itself for each level of directories
+        shutil.rmtree(path, ignore_errors=True)
     if os.path.lexists(path):
         logger.warning("could not remove run directory %s", path)
 

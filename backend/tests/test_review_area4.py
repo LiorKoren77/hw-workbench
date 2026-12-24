@@ -15,6 +15,7 @@ from app.adapters import bsc_compile, formal_check
 from app.adapters.bsc_compile import BscCompileAdapter
 from app.adapters.formal_check import FormalCheckAdapter
 from app.models import ToolRunResult
+from app.services import tool_jail
 
 needs_tools = pytest.mark.skipif(
     not all(shutil.which(t) for t in ("bsc", "sby", "z3", "verilator")) and not os.environ.get("HWWB_REQUIRE_BSC"),
@@ -86,22 +87,21 @@ async def _cancelled(ws: Path, delay: float) -> None:
         await task
 
 
-@pytest.mark.skip(reason="A4-4: not fixed yet")
 def test_a4_4_cancelled_run_leaves_no_run_directory(tmp_path, quick_bsc, monkeypatch):
-    real = bsc_compile.new_run_dir
+    real = tool_jail.new_run_dir
 
     def slow(*args):
         time.sleep(0.4)
         return real(*args)
 
-    monkeypatch.setattr(bsc_compile, "new_run_dir", slow)
+    monkeypatch.setattr(tool_jail, "new_run_dir", slow)
 
     async def go():
         await _cancelled(tmp_path, 0.2)
         await asyncio.sleep(0.6)
 
     asyncio.run(go())
-    monkeypatch.setattr(bsc_compile, "new_run_dir", real)
+    monkeypatch.setattr(tool_jail, "new_run_dir", real)
     res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/P.bs"})  # a later run may do the cleaning
     assert res.status == "passed", res.summary
     left = sorted(p.name for p in (tmp_path / "build/bsc").iterdir())

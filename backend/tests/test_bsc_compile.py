@@ -22,7 +22,7 @@ from app.adapters.bsc_compile import (
 )
 from app.agent import loop, policy
 from app.models import ToolRunResult
-from app.services import bsc_sources, hdl_guard, landlock_exec
+from app.services import bsc_sources, hdl_guard, landlock_exec, tool_jail
 
 REPO = Path(__file__).resolve().parents[2]
 GCD = REPO / "workspace" / "bh" / "GCD.bs"
@@ -370,7 +370,7 @@ def test_run_dir_removal_survives_chmod_000(tmp_path):
     (run / "out" / "locked" / "f").write_text("x")
     os.chmod(run / "out" / "locked", 0)
     os.chmod(run / "out", 0o500)
-    bsc_compile._remove_tree(run)
+    tool_jail.remove_tree(run)
     assert not run.exists()
 
 

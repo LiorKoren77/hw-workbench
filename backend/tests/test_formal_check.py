@@ -929,6 +929,96 @@ def test_run_dir_removal_never_follows_a_link(tmp_path):
         os.chmod(outside, 0o700)
 
 
+def _run_dirs(ws, build_dir="build/formal"):
+    return sorted(p.name for p in (ws / build_dir).iterdir())
+
+
+@pytest.mark.parametrize("cancels", [1, 3])
+def test_a_run_cancelled_while_its_directory_is_made_leaves_none(tmp_path, monkeypatch, cancels):
+    real, entered, made = tool_jail.new_run_dir, [], []
+
+    def slow(*args):
+        time.sleep(0.2)
+        made.append(real(*args))
+        return made[0]
+
+    async def scenario():
+        async def run():
+            async with tool_jail.run_directory(tmp_path, "build/formal", "r1", ("src",)):
+                entered.append(1)
+
+        task = asyncio.create_task(run())
+        for _ in range(cancels):
+            await asyncio.sleep(0.03)
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert made and _run_dirs(tmp_path) == []  # at the end of the run, not some time later
+
+    monkeypatch.setattr(tool_jail, "new_run_dir", slow)
+    asyncio.run(scenario())
+    assert not entered
+
+
+def test_what_a_killed_server_left_is_removed_by_a_later_run(tmp_path):
+    ws, outside = tmp_path / "ws", tmp_path / "outside"
+    build = ws / "build/formal"
+    old = time.time() - tool_jail.LEFTOVER_AGE_S - 60
+    outside.mkdir()
+    for name in ("r1-0123abcd", "r2-0123abcd", "notes", "r3-new"):
+        (build / name / "out").mkdir(parents=True)
+        (build / name / "out/f").write_text("x")
+    os.chmod(build / "r1-0123abcd/out", 0)
+    (outside / "keep").write_text("x")
+    (build / "r4-0123abcd").symlink_to(outside)
+    for name in ("r1-0123abcd", "notes", "r3-new"):
+        os.utime(build / name, (old, old))
+    os.utime(outside, (old, old))
+
+    async def run():
+        async with tool_jail.run_directory(ws, "build/formal", "r5", ("src",)) as made:
+            return made.name, _run_dirs(ws)
+
+    name, during = asyncio.run(run())
+    left = ["notes", "r2-0123abcd", "r3-new", "r4-0123abcd"]  # r2 may be the run of another server
+    assert during == sorted([*left, name]) and _run_dirs(ws) == left
+    assert (outside / "keep").exists()
+
+    # A link in place of build/formal: nothing behind it is touched, and there is no run.
+    (outside / "r1-0123abcd").mkdir()
+    os.utime(outside / "r1-0123abcd", (old, old))
+    (ws / "build/bsc").symlink_to(outside)
+
+    async def refused():
+        async with tool_jail.run_directory(ws, "build/bsc", "r6", ("src",)):
+            pass
+
+    with pytest.raises(tool_jail.NoRunDirectory, match="must not be a symbolic link"):
+        asyncio.run(refused())
+    assert (outside / "r1-0123abcd").is_dir()
+
+
+@pytest.mark.parametrize(("broken", "error"), [
+    ("remove_leftovers", OSError("no")), ("_unlock_dirs", OSError("no")), ("shutil.rmtree", RecursionError("no"))])
+def test_a_directory_that_cannot_be_removed_stops_no_run(tmp_path, monkeypatch, caplog, broken, error):
+    """Neither one that an earlier run left nor the run's own, whose result counts."""
+    left = tmp_path / "build/formal/r1-0123abcd"
+    left.mkdir(parents=True)
+    os.utime(left, (1, 1))
+
+    def fail(*_args, **_kw):
+        raise error
+
+    async def run():
+        async with tool_jail.run_directory(tmp_path, "build/formal", "r2", ("src",)) as made:
+            return made.is_dir()
+
+    with monkeypatch.context() as m:
+        m.setattr(f"app.services.tool_jail.{broken}", fail)
+        assert asyncio.run(run())
+    assert ("could not remove" in caplog.text) == (broken == "shutil.rmtree")
+
+
 def test_new_run_dir_refuses_a_link_anywhere_on_the_path(tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()

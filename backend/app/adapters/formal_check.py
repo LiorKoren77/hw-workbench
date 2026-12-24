@@ -57,12 +57,12 @@ from app.services.sandbox import (
 )
 from app.services.tool_jail import (
     CappedOutput,
+    NoRunDirectory,
     heavy_tool_slot,
     jailed,
-    new_run_dir,
     read_beneath,
     regular_size_beneath,
-    remove_tree,
+    run_directory,
 )
 
 BUILD_DIR = "build/formal"
@@ -762,21 +762,17 @@ class FormalCheckAdapter(ToolAdapter):
                 libdir = None
 
             try:
-                run_dir = await asyncio.to_thread(new_run_dir, root, BUILD_DIR, run_id, ("src", "out/tmp", "out/home"))
-            except (OSError, ValueError) as exc:
+                async with run_directory(root, BUILD_DIR, run_id, ("src", "out/tmp", "out/home")) as run_dir:
+                    await asyncio.to_thread(self._stage, run_dir, sources, sby_job(cfg, list(sources), libdir))
+                    del sources
+                    async with contextlib.aclosing(
+                        self._check(run_id, run_dir, cfg, str(Path(sby).resolve()), prlimit, libdir)
+                    ) as items:
+                        async for item in items:
+                            yield fresh.mark(item) if isinstance(item, ToolRunResult) else item
+            except NoRunDirectory as exc:
                 yield f"[sby] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
-                return
-            try:
-                await asyncio.to_thread(self._stage, run_dir, sources, sby_job(cfg, list(sources), libdir))
-                del sources
-                async with contextlib.aclosing(
-                    self._check(run_id, run_dir, cfg, str(Path(sby).resolve()), prlimit, libdir)
-                ) as items:
-                    async for item in items:
-                        yield fresh.mark(item) if isinstance(item, ToolRunResult) else item
-            finally:
-                await asyncio.shield(asyncio.to_thread(remove_tree, run_dir))
 
     def _load(self, root: Path, files: list[str]) -> tuple[dict[str, bytes], list[str]]:
         """(the files' bytes, why the write check refuses any of them)."""

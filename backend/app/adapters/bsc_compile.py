@@ -48,11 +48,11 @@ from app.services.sandbox import (
 )
 from app.services.tool_jail import (
     CappedOutput,
+    NoRunDirectory,
     heavy_tool_slot,
     jailed,
-    new_run_dir,
     read_regular,
-    remove_tree,
+    run_directory,
 )
 from app.services.tool_jail import no_symlink_between as _no_symlink_between
 
@@ -83,7 +83,6 @@ _BARE_RE = re.compile(r"^(Error|Warning): (.*)$")
 _compile_slots = heavy_tool_slot
 # Kept under these names for the tests.
 _read_regular = read_regular
-_remove_tree = remove_tree
 
 
 class BscCompileParams(ToolParams):
@@ -197,23 +196,19 @@ class BscCompileAdapter(ToolAdapter):
                 return
 
             try:
-                run_dir = await asyncio.to_thread(self._new_run_dir, root, run_id)
-            except (OSError, ValueError) as exc:
+                async with run_directory(root, BUILD_DIR, run_id, ("src", "out/bo", "out/v", "out/tmp")) as run_dir:
+                    await asyncio.to_thread(self._stage, run_dir, sources)
+                    del sources
+                    # aclosing: if this generator is closed early, _compile's finally (which
+                    # kills bsc) runs before the run directory is removed and the slot is freed.
+                    async with contextlib.aclosing(
+                        self._compile(run_id, root, run_dir, home, cfg, top_file.name, shown_dir)
+                    ) as items:
+                        async for item in items:
+                            yield item
+            except NoRunDirectory as exc:
                 yield f"[bsc] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
-                return
-            try:
-                await asyncio.to_thread(self._stage, run_dir, sources)
-                del sources
-                # aclosing: if this generator is closed early, _compile's finally (which
-                # kills bsc) runs before the run directory is removed and the slot is freed.
-                async with contextlib.aclosing(
-                    self._compile(run_id, root, run_dir, home, cfg, top_file.name, shown_dir)
-                ) as items:
-                    async for item in items:
-                        yield item
-            finally:
-                await asyncio.shield(asyncio.to_thread(_remove_tree, run_dir))
 
     def _load(self, root: Path, rel: str) -> tuple[Path, dict[str, str], list[str]]:
         """(top file, sources, why check_bh_source refuses any of them)."""
@@ -256,9 +251,6 @@ class BscCompileAdapter(ToolAdapter):
         if top.name not in sources:
             raise ValueError(f"File not found in workspace: {rel}")
         return top, sources
-
-    def _new_run_dir(self, root: Path, run_id: str) -> Path:
-        return new_run_dir(root, BUILD_DIR, run_id, ("src", "out/bo", "out/v", "out/tmp"))
 
     async def _compile(
         self, run_id: str, root: Path, run_dir: Path, home: Path, cfg: BscCompileParams,
