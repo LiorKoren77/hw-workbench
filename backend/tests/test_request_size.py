@@ -1,6 +1,7 @@
 """Request bodies: how much the server reads, and what a chat request costs to check."""
 
 import asyncio
+import json
 import tracemalloc
 
 import pytest
@@ -70,6 +71,66 @@ def test_a_long_chat_fits(seen_by_the_agent):
     res = TestClient(app).post(CHAT, json={"messages": [*turns, {"role": "user", "content": "last one"}]})
     assert res.status_code == 200 and '"text": "ok"' in res.text
     assert seen_by_the_agent[0][-1] == {"role": "user", "content": "last one"}
+
+
+def _chat(*texts: str) -> list[dict]:
+    """The texts as a chat that starts and ends with the user."""
+    return [{"role": "assistant" if i % 2 else "user", "content": t} for i, t in enumerate(texts)]
+
+
+def _events(res) -> list[dict]:
+    assert res.status_code == 200, res.text[:300]
+    return [json.loads(line[6:]) for line in res.text.splitlines() if line.startswith("data: ")]
+
+
+@pytest.mark.parametrize("old", [
+    [f"message {i}" for i in range(400)],  # a long chat
+    ["x" * 100_001, ""],  # a paste that was refused stays in the browser's chat
+], ids=["many messages", "long message"])
+def test_no_chat_is_too_long_to_go_on(seen_by_the_agent, old):
+    events = _events(TestClient(app).post(CHAT, json={"messages": _chat(*old, "a short question")}))
+    assert events[-1] == {"type": "message", "text": "ok"}
+    assert seen_by_the_agent[0][-1]["content"] == "a short question"
+
+
+def test_a_long_answer_does_not_push_out_what_was_said_before_it(seen_by_the_agent):
+    messages = _chat("The FIFO must be 8 entries deep.", "start " + "y" * 45_000 + " end", "Now write it.")
+    events = _events(TestClient(app).post(CHAT, json={"messages": messages}))
+    assert events[0] == {"type": "history", "left_out": 0, "shortened": 1}
+    first, answer, last = (m["content"] for m in seen_by_the_agent[0])
+    assert (first, last) == (messages[0]["content"], messages[2]["content"])
+    assert answer.startswith("start y") and answer.endswith("y end") and "left out the middle" in answer
+    assert len(answer) <= agent_controller.MAX_OLD_MESSAGE_CHARS
+
+
+def test_a_message_that_was_refused_is_not_given_later(seen_by_the_agent):
+    """The browser keeps it in the chat, without an answer."""
+    limit = agent_controller.MAX_PROMPT_CHARS
+    chat = [{"role": "user", "content": "a" * limit}, {"role": "user", "content": "b" * (limit + 1)}]
+    client = TestClient(app)
+    assert "limit is 20,000" in _events(client.post(CHAT, json={"messages": chat}))[0]["error"]
+    events = _events(client.post(CHAT, json={"messages": [*chat, {"role": "user", "content": "short"}]}))
+    assert events[0] == {"type": "history", "left_out": 0, "shortened": 1}  # the first one was accepted
+    accepted, refused, last = (m["content"] for m in seen_by_the_agent[0])
+    assert accepted.startswith("aaa") and "was refused" in refused and "b" * 3 not in refused and last == "short"
+
+
+def test_the_model_and_the_user_are_told_what_was_left_out(seen_by_the_agent):
+    """Also what the browser did not send."""
+    messages = _chat(*["z" * 9000] * 6, "Now write it.")  # the newest four of 9000 fit
+    events = _events(TestClient(app).post(CHAT, json={"messages": messages, "left_out": 100}))
+    assert events[0] == {"type": "history", "left_out": 102, "shortened": 0}
+    given = seen_by_the_agent[0]
+    assert [m["role"] for m in given] == ["user", "assistant", "user", "assistant", "user"]
+    assert "102 earlier message(s) are not shown to you" in given[0]["content"]
+    assert given[0]["content"].endswith("z" * 9000)
+    assert given[-1]["content"] == "Now write it."
+
+
+def test_a_chat_that_fits_is_given_as_it_is(seen_by_the_agent):
+    messages = _chat(*["z" * 5000] * 6, "x" * 10_000)  # exactly the limit
+    events = _events(TestClient(app).post(CHAT, json={"messages": messages}))
+    assert [e["type"] for e in events] == ["message"] and seen_by_the_agent == [messages]
 
 
 @pytest.mark.parametrize(

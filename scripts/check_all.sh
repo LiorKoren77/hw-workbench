@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run all project checks: backend ruff, then frontend typecheck + lint.
+# Run all project checks: backend ruff, then frontend typecheck, lint and tests.
 # Runs every check even if an earlier one fails, then exits non-zero if any failed.
 set -uo pipefail
 
@@ -20,6 +20,7 @@ run() {
 
 run "backend ruff" bash -c "cd '$ROOT/backend' && uv run ruff check ."
 run "frontend check" bash -c "cd '$ROOT/frontend' && npm run check"
+run "frontend tests" bash -c "cd '$ROOT/frontend' && npm test"
 
 if ((${#failed[@]})); then
   echo "Failed checks: ${failed[*]}"

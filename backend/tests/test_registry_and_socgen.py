@@ -271,18 +271,18 @@ def _msgs(*sizes_roles):
 
 def test_fit_history_keeps_recent_messages_within_budget():
     msgs = _msgs((50, "user"), (50, "assistant"), (50, "user"), (50, "assistant"), (50, "user"))
-    kept = fit_history(msgs, budget=160)
+    kept = fit_history(msgs, budget=160).messages
     assert len(kept) == 3 and kept[0].role == "user"  # 150 chars, starts with a user turn
 
 
 def test_fit_history_always_keeps_the_newest_message():
-    kept = fit_history(_msgs((10, "user"), (500, "user")), budget=100)
+    kept = fit_history(_msgs((10, "user"), (500, "user")), budget=100).messages
     assert [len(m.content) for m in kept] == [500]
 
 
 def test_fit_history_drops_a_leading_assistant_message():
-    kept = fit_history(_msgs((10, "user"), (40, "assistant"), (40, "user")), budget=85)
-    assert [m.role for m in kept] == ["user"]
+    kept, left_out, _ = fit_history(_msgs((10, "user"), (40, "assistant"), (40, "user")), budget=85)
+    assert [m.role for m in kept] == ["user"] and left_out == 2
 
 
 def test_chat_refuses_an_overlong_prompt_without_using_the_daily_cap(monkeypatch):

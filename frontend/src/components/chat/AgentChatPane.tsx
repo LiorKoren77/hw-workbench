@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { API_BASE } from "../../services/config";
+import { chatRequest, historyNote } from "./history";
 
 // Tools that change files in the explorer: the tree is re-fetched as soon as one succeeds.
 // bsc_compile writes rtl_gen/<module>.v. The tree is also re-fetched once when a reply
@@ -21,6 +22,7 @@ type ChatItem = {
   text: string;
   isGreeting?: boolean;
   steps?: ToolStep[];
+  note?: string;
   error?: string;
 };
 
@@ -99,10 +101,13 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
       const res = await fetch(`${API_BASE}/api/agent/chat`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ messages: historyForApi }),
+        body: JSON.stringify(chatRequest(historyForApi)),
         signal: controller.signal,
       });
 
+      if (res.status === 413) {
+        throw new Error("Your message is too long. Put long text in a workspace file and ask the agent to read it.");
+      }
       if (!res.ok || !res.body) {
         throw new Error(`HTTP ${res.status}: ${await res.text()}`);
       }
@@ -127,7 +132,10 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
 
           const event = JSON.parse(dataLine.slice(6));
 
-          if (event.type === "tool_start") {
+          if (event.type === "history") {
+            const note = historyNote(event.left_out, event.shortened);
+            updateLastAgentMessage((msg) => ({ ...msg, note }));
+          } else if (event.type === "tool_start") {
             refreshDue = true;
             const stepId = `${event.step}-${event.tool}-${Date.now()}`;
             updateLastAgentMessage((msg) => ({
@@ -231,6 +239,7 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
           <div key={i} className={`msg msg-${m.role}`}>
             <strong>{m.role === "agent" ? "Agent" : "You"}:</strong>{" "}
 
+            {m.note && <div style={{ opacity: 0.65, fontSize: "0.85em" }}>{m.note}</div>}
             {m.steps && m.steps.length > 0 && (
               <div className="agent-steps" style={{ margin: "6px 0", fontSize: "0.85em" }}>
                 {m.steps.map((s) => (

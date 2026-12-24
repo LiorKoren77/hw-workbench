@@ -9,6 +9,7 @@
     "lint": "oxlint --import-plugin src",
     "typecheck": "tsc -b --noEmit",
     "check": "npm run typecheck && npm run lint",
+    "test": "node --test tests/*.test.ts",
     "preview": "vite preview"
   },
   "dependencies": {

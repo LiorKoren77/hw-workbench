@@ -132,38 +132,6 @@ def _assistant(text):
     return {"role": "assistant", "content": text}
 
 
-# ---------------- A3-4: a long chat stops working ----------------
-
-@pytest.mark.skip(reason="A3-4: not fixed yet")
-def test_a3_4_long_chat_still_gets_answers(chat):
-    # What the browser sends: the whole conversation, every time.
-    long_chat = [_user(f"q{i}") if i % 2 == 0 else _assistant(f"a{i}") for i in range(201)]
-    after_big_paste = [_user("x" * 100_001), _user("ok, a short question then")]
-    status = {
-        "201 short messages": chat(long_chat).status_code,
-        "a short question after a refused paste": chat(after_big_paste).status_code,
-    }
-    assert status == dict.fromkeys(status, 200)
-    assert len(chat.seen) == 2
-
-
-# ---------------- A3-5: earlier messages dropped without a word ----------------
-
-@pytest.mark.skip(reason="A3-5: not fixed yet")
-def test_a3_5_dropped_history_is_said(chat):
-    response = chat([
-        _user("The FIFO must be 8 entries deep."),
-        _assistant("y" * 45_000),
-        _user("Now write it."),
-    ])
-    assert response.status_code == 200
-    given = json.dumps(chat.seen[0])
-    told = re.compile(r"earlier|older|previous|dropped|omitted|truncated|left out", re.IGNORECASE)
-    assert "8 entries deep" in given or told.search(given) or told.search(response.text), (
-        f"the model got only {given[:200]} and nobody was told"
-    )
-
-
 # ---------------- A3-6: an empty reply looks like a finished answer ----------------
 
 class _EmptyAfterTool:

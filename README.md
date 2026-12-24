@@ -13,7 +13,7 @@ A local web workbench for SoC design and verification: browse a Git-backed `work
 ```bash
 ./scripts/run_backend.sh            # needs OSS CAD Suite (Verilator) at ~/tools/oss-cad-suite
 cd frontend && npm install && npm run dev
-./scripts/check_all.sh              # ruff + frontend typecheck/lint
+./scripts/check_all.sh              # ruff + frontend typecheck/lint/tests
 ```
 
 The agent defaults to `AGENT_PROVIDER=anthropic`; sign in with `ant auth login` or set `ANTHROPIC_API_KEY`.
