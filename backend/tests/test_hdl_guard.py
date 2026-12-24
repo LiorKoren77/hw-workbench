@@ -2,12 +2,14 @@
 
 import asyncio
 import io
+import os
 import re
 import shutil
 import subprocess
 import sys
-import time
+import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -220,25 +222,78 @@ def _with_fake_verilator(monkeypatch, tmp_path, code):
     (tmp_path / "tb").mkdir()
 
 
-def test_a_large_design_is_checked_without_stopping_the_server(monkeypatch, tmp_path):
-    _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "150_000"))
-    line = f'      $display("{"x" * 900}", a);\n'
-    for i in range(2):
-        (tmp_path / f"rtl/m{i}.v").write_text(f"module m{i}(input a);\n  initial begin\n{line * 1500}  end\nendmodule\n")
+def test_a_design_is_checked_beside_the_server_in_small_pieces(monkeypatch, tmp_path):
+    _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "5000"))
+    (tmp_path / "rtl/m0.v").write_text("module m0; endmodule")
+    threads, pieces = [], []
+    check = hdl_guard.check_hdl_source
 
-    async def main():
-        longest, checking = 0.0, asyncio.create_task(
-            check_design(tmp_path, tmp_path / "tb", sorted((tmp_path / "rtl").glob("*.v"))))
-        started = time.monotonic()
-        while not checking.done():
-            before = time.monotonic()
-            await asyncio.sleep(0.005)
-            longest = max(longest, time.monotonic() - before)
-        return checking.result(), longest, time.monotonic() - started
+    class Parser(hdl_guard.ET.XMLParser):
+        def feed(self, data):
+            threads.append(threading.current_thread())
+            pieces.append(len(data))
+            super().feed(data)
 
-    problems, longest, took = asyncio.run(main())
+    def checked(rel, source):
+        threads.append(threading.current_thread())
+        check(rel, source)
+
+    monkeypatch.setattr(hdl_guard, "ET", SimpleNamespace(XMLParser=Parser, ParseError=hdl_guard.ET.ParseError))
+    monkeypatch.setattr(hdl_guard, "check_hdl_source", checked)
+    problems = asyncio.run(check_design(tmp_path, tmp_path / "tb", [tmp_path / "rtl/m0.v"]))
     assert len(problems) == 1 and "m0.v:9: $system" in problems[0]
-    assert longest < max(0.25, took / 4)  # on the event loop it was nearly all of the time
+    assert threading.main_thread() not in threads
+    assert len(pieces) > 3 and max(pieces) <= 64 * 1024  # Python's lock is given up between them
+
+
+def test_a_cancelled_check_leaves_nothing_running(monkeypatch, tmp_path):
+    """Neither Verilator nor the thread: the next run gets the slot as soon as this one ends."""
+    pid_file = tmp_path / "pid"
+    slow = f"import os, time; open({str(pid_file)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    _with_fake_verilator(monkeypatch, tmp_path, slow)
+    (tmp_path / "rtl/m0.v").write_text("module m0; endmodule")
+
+    async def cancel_when(ready):
+        run = asyncio.create_task(check_design(tmp_path, tmp_path / "tb", [tmp_path / "rtl/m0.v"]))
+        while not ready():
+            assert not run.done()
+            await asyncio.sleep(0.01)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+
+    asyncio.run(cancel_when(lambda: pid_file.exists() and pid_file.read_text()))
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid_file.read_text()), 0)
+
+    (tmp_path / "fake_verilator.py").write_text(FAKE_VERILATOR.replace("NODES", "5000"))
+    state = []
+
+    def slow_check(xml, stop):
+        state.append("started")
+        stopped = stop.wait(20)
+        state.append((stopped, Path(xml.name).exists()))  # its directory is still there
+        raise InterruptedError
+
+    monkeypatch.setattr(hdl_guard, "problems_in_xml", slow_check)
+    asyncio.run(cancel_when(lambda: state))
+    assert state == ["started", (True, True)]
+
+
+def test_a_check_told_to_stop_stops():
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(InterruptedError):
+        problems_in_xml(io.StringIO("<x/>"), stop)
+
+
+def test_a_file_read_under_two_names_counts_once(monkeypatch, tmp_path):
+    _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "0").replace(
+        'if a.endswith((".sv", ".v"))]', 'if a.endswith((".sv", ".v"))] + ["../rtl/m.sv"]'))
+    monkeypatch.setattr(hdl_guard, "MAX_DESIGN_BYTES", 1000)
+    (tmp_path / "rtl/m.sv").write_text("// " + "x" * 700)
+    (problem,) = _check(tmp_path, tmp_path / "tb")
+    assert "$system" in problem
 
 
 def test_a_design_that_is_too_large_is_refused_before_it_is_parsed(monkeypatch, tmp_path):

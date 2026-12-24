@@ -35,6 +35,25 @@ def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + " [cut]"
 
 
+async def to_thread_to_the_end(func: Callable, *args, on_cancel: Callable[[], None] | None = None):
+    """asyncio.to_thread, but a cancel (or several) is passed on only once func is done. A
+    cancel does not stop the thread, and it must not work on the files or in the memory of the
+    next run. on_cancel can tell func to stop early."""
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+            if on_cancel is not None:
+                on_cancel()
+    error = task.exception()
+    if cancelled or error:
+        raise cancelled or error
+    return task.result()
+
+
 def jailed(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
     """cmd under landlock_exec: it can read ro, write rw, and reach nothing else."""
     args = [sys.executable, "-I", landlock_exec.__file__]

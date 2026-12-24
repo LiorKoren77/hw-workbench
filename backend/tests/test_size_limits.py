@@ -120,7 +120,7 @@ def test_read_file_cuts_a_long_line_and_says_so(tmp_path):
     assert result["range"] == [1, 3]
 
 
-@pytest.mark.parametrize("char", ["\u05d0", "\U0001f600", '"', "\x01"])
+@pytest.mark.parametrize("char", ["\u05d0", "\U0001f600", "\x01"])  # 6 or 12 characters each
 def test_read_file_counts_characters_as_they_are_sent(tmp_path, char):
     (tmp_path / "a.txt").write_text(f"{char * 60}\n" * 1000, encoding="utf-8")
     result = _read_file(ReadFileArgs(path="a.txt"), WorkspaceService(tmp_path))

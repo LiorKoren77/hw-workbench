@@ -17,17 +17,17 @@ and every simulation is refused: the guard fails closed, it never silently skips
 """
 
 import asyncio
-import os
 import re
 import shutil
 import tempfile
+import threading
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import TextIO
 
 from app.agent.policy import PolicyError, check_hdl_source
 from app.services.sandbox import kill_process_group, spawn_contained, without_network
-from app.services.tool_jail import read_regular
+from app.services.tool_jail import read_beneath, to_thread_to_the_end
 
 PARSE_TIMEOUT_S = 60.0
 # The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
@@ -151,12 +151,15 @@ class _DesignWalk:
         return f"{self.files.get(parts[0], '?')}:{parts[1]}" if len(parts) >= 2 else "?"
 
 
-def problems_in_xml(xml: TextIO) -> tuple[list[str], list[str]]:
-    """Return (problems, files the parse read) for Verilator --xml-only output."""
+def problems_in_xml(xml: TextIO, stop: threading.Event | None = None) -> tuple[list[str], list[str]]:
+    """Return (problems, files the parse read) for Verilator --xml-only output. Setting stop
+    ends it with an InterruptedError."""
     walk = _DesignWalk()
     parser = ET.XMLParser(target=walk)
     # In pieces: one feed holds Python's lock, so the server stands still for its length.
     while piece := xml.read(_FEED_CHARS):
+        if stop is not None and stop.is_set():
+            raise InterruptedError
         parser.feed(piece)
     parser.close()
     problems = [f"{walk.where(loc)}: {what}" for loc, what in walk.found]
@@ -177,7 +180,7 @@ async def check_design(
     if size > MAX_DESIGN_BYTES:
         return [(f"The RTL is too large to check: {size / 2**20:.1f} MiB in {len(sources)} files, more than "
                  f"{MAX_DESIGN_BYTES // 2**20} MiB. Remove what this design does not use from rtl/ and rtl_gen/.")]
-    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir, tempfile.TemporaryFile() as err:
+    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir:
         libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
         cmd = [
             "verilator", "--xml-only", "--sv", "--timing",
@@ -192,35 +195,52 @@ async def check_design(
             without_network(cmd),
             cwd=str(tb_dir),
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=err,
+            stderr=asyncio.subprocess.PIPE,
         )
         try:
-            await asyncio.wait_for(proc.wait(), PARSE_TIMEOUT_S)
+            async with asyncio.timeout(PARSE_TIMEOUT_S):
+                err = await _tail(proc.stderr)
+                await proc.wait()
         except TimeoutError:
-            await kill_process_group(proc)
             return [f"Verilator did not finish parsing the design within {PARSE_TIMEOUT_S:.0f}s."]
+        finally:
+            if proc.returncode is None:  # too slow, or this run was cancelled
+                await asyncio.shield(kill_process_group(proc))
         xml_files = list(Path(mdir).glob("*.xml"))
         if proc.returncode != 0 or not xml_files:
-            err.seek(max(0, err.seek(0, os.SEEK_END) - _ERR_TAIL_BYTES))
-            tail = "\n".join(err.read().decode(errors="replace").strip().splitlines()[-8:])
+            tail = "\n".join(err.decode(errors="replace").strip().splitlines()[-8:])
             return [f"The design does not parse, so it was not run:\n{tail}"]
         # In a thread: for a large design this takes seconds.
-        return await asyncio.to_thread(_problems, workspace.resolve(), tb_dir, xml_files[0])
+        stop = threading.Event()
+        return await to_thread_to_the_end(
+            _problems, workspace.resolve(), tb_dir, xml_files[0], stop, on_cancel=stop.set
+        )
 
 
-def _problems(root: Path, tb_dir: Path, xml_file: Path) -> list[str]:
+async def _tail(stream: asyncio.StreamReader) -> bytes:
+    """Read stream to its end and return its last bytes: a design can make Verilator print
+    any number of errors."""
+    tail = b""
+    while chunk := await stream.read(_FEED_CHARS):
+        tail = (tail + chunk)[-_ERR_TAIL_BYTES:]
+    return tail
+
+
+def _problems(root: Path, tb_dir: Path, xml_file: Path, stop: threading.Event) -> list[str]:
     """What is unsafe in the parsed design, and in the text of every file the parse read."""
     if xml_file.stat().st_size > MAX_XML_BYTES:
         return [("The design is too large to check: Verilator's description of it is over "
                  f"{MAX_XML_BYTES // 2**20} MiB.")]
     try:
         with xml_file.open(encoding="utf-8", errors="replace") as xml:
-            problems, read = problems_in_xml(xml)
+            problems, read = problems_in_xml(xml, stop)
     except ET.ParseError as exc:
         return [f"Verilator's description of the design cannot be read ({exc}), so it was not run."]
     left = MAX_DESIGN_BYTES
-    for name in read:
-        path = (tb_dir / name).resolve()
+    # By path: one file can be read under several names (a source, and an `include of it).
+    for path, name in {(tb_dir / name).resolve(): name for name in read}.items():
+        if stop.is_set():
+            raise InterruptedError
         try:
             rel = path.relative_to(root).as_posix()
         except ValueError:
@@ -230,7 +250,7 @@ def _problems(root: Path, tb_dir: Path, xml_file: Path) -> list[str]:
         if not path.is_file():  # a name from a `line directive
             continue
         try:
-            source = read_regular(str(path), left)
+            source = read_beneath(root, rel, left)
         except ValueError as exc:
             problems.append(f"{rel} was not checked ({exc}). The files of a design may have "
                             f"{MAX_DESIGN_BYTES // 2**20} MiB in all.")

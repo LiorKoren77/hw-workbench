@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 from collections import Counter
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -21,7 +21,11 @@ from app.services.sandbox import (
     tool_env,
     without_network,
 )
-from app.services.tool_jail import heavy_tool_slot, remove_tree
+from app.services.tool_jail import (
+    heavy_tool_slot,
+    remove_tree,
+    to_thread_to_the_end,
+)
 from app.services.verilator_reports import (
     collect_verilator_coverage,
     parse_cocotb_results,
@@ -33,21 +37,6 @@ VERILATOR_DIAG_RE = re.compile(
 )
 # What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
 ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
-
-
-async def _to_thread_to_the_end(func: Callable, *args) -> None:
-    """asyncio.to_thread, but a cancel (or several) is passed on only once func is done. A
-    cancel does not stop the thread, and it must not delete files of the next run."""
-    task = asyncio.create_task(asyncio.to_thread(func, *args))
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.wait([task])
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-    error = task.exception()
-    if cancelled or error:
-        raise cancelled or error
 
 
 def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
@@ -190,7 +179,7 @@ class VerilatorSimAdapter(ToolAdapter):
         yield f"[verilator] Running: {' '.join(cmd)}"
 
         try:
-            await _to_thread_to_the_end(self._clear_stale_outputs, tb_dir)
+            await to_thread_to_the_end(self._clear_stale_outputs, tb_dir)
         except OSError as exc:
             msg = f"Could not remove the previous run's files, so nothing was run: {exc}"
             yield f"[verilator] ERROR: {msg}"
