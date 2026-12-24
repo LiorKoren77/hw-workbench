@@ -35,7 +35,7 @@ import re
 import shutil
 import sys
 import time
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -87,6 +87,7 @@ MAX_FILES = 64
 MAX_FILE_BYTES = 1024 * 1024
 MAX_TOTAL_BYTES = 8 * 1024 * 1024
 MAX_DIAGNOSTICS = 50
+MAX_SUMMARY_BYTES = 1024 * 1024
 MAX_LOG_LINES = 4000
 MAX_LINE_CHARS = 2000
 
@@ -105,9 +106,14 @@ _ENGINE_MODES = {"smtbmc": {"bmc", "prove", "cover"}, "abc_pdr": {"prove"}, "abc
 _SBY = r"^SBY +\d+:\d+:\d+ \[" + re.escape(WORK) + r"\] "
 _DONE_RE = re.compile(_SBY + r"DONE \((PASS|FAIL|UNKNOWN|TIMEOUT|ERROR), rc=(\d+)\)$")
 _SUMMARY_RE = re.compile(_SBY + r"summary: (.*)$")
-_FAILED_RE = re.compile(r"\s*failed assertion (\S+) at (\S+?)(?: step (\d+))?$")
-_REACHED_RE = re.compile(r"\s*reached cover statement (\S+) at (\S+) step (\d+)$")
+# "step 4", or "steps 4, 9 and 3 further steps": the first one counts.
+_STEPS = r" steps? (\d{1,9})(?:, \d{1,9})*(?: and \d{1,9} further steps?)?"
+_FAILED_RE = re.compile(rf"\s*failed assertion (\S+) at (\S+?)(?:{_STEPS})?$")
+_REACHED_RE = re.compile(rf"\s*reached cover statement (\S+) at (\S+){_STEPS}$")
 _UNREACHED_RE = re.compile(r"\s+(\S+) at (\S+)$")
+# In its output sby lists at most 5 traces, and 5 properties of each kind for a trace.
+_FURTHER_RE = re.compile(r"\s*and (\d{1,9}) further (trace|assertion|cover statement|propert)(?:s|y|ies)?$")
+_FURTHER = {"assertion": "failed", "cover statement": "reached", "propert": "unreached"}
 _ERROR_RE = re.compile(_SBY + r"(?:[\w.]+: )?(?:(\S+?):(\d+): )?ERROR: ?(.*)$")
 _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
 _OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
@@ -125,6 +131,8 @@ _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
 # [basecase]: .../trace.vcd" and "... [induction]: .../trace_induct.vcd" (an smtbmc proof)
 _TRACE_RE = re.compile(r"counterexample trace(?: \[(basecase|induction)\])?: "
                        + re.escape(WORK) + r"/(engine_\d+/trace(?:_induct)?\.vcd)")
+# Any trace, a cover's too. The file with all of them has each one twice, as .vcd and as .yw.
+_ANY_TRACE_RE = re.compile(r"(?:counterexample |cover )?trace(?: \[\w+\])?: (?:" + re.escape(WORK) + r"/)?(\S+?)(?:\.\w+)?$")
 
 # Counterexample tables: the slicer runs as its own jailed process (waveform_slicer.__main__).
 MAX_TRACE_SIGNALS = 16
@@ -272,10 +280,14 @@ class SbyParser:
                           "out_of_memory": False, "trace": None, "induction_trace": None,
                           "read": False, "implicit": [], "resized": [], "too_many_guesses": False,
                           "drivers": [],
-                          "assume_step": 0, "assume_unsat": False}
+                          "assume_step": 0, "assume_unsat": False,
+                          # How many of each kind there are, also those that are not in the
+                          # lists above. What was found in an omitted trace is not counted.
+                          "count": Counter(), "shortened": False, "traces": set(), "omitted_traces": 0}
         self._in_unreached = False
 
     def _add(self, key: str, item: dict) -> None:
+        self.res["count"][key] += 1
         if len(self.res[key]) < self.MAX_ITEMS:
             self.res[key].append(item)
 
@@ -292,27 +304,7 @@ class SbyParser:
             self._in_unreached = False
             return
         if m := _SUMMARY_RE.match(line):
-            text = m.group(1)
-            if text.startswith("unreached cover statements"):
-                self._in_unreached = True
-                return
-            if self._in_unreached and (u := _UNREACHED_RE.fullmatch(text)):
-                self._add("unreached", {"name": u.group(1), "where": u.group(2)})
-                return
-            self._in_unreached = False
-            if f := _FAILED_RE.fullmatch(text):
-                self._add("failed", {"name": f.group(1), "where": f.group(2),
-                                     "step": int(f.group(3)) if f.group(3) else None})
-            elif r := _REACHED_RE.fullmatch(text):
-                self._add("reached", {"name": r.group(1), "where": r.group(2), "step": int(r.group(3))})
-            elif text.endswith("returned FAIL for induction"):
-                res["induction_failed"] = True
-            elif text.endswith("returned pass for basecase"):
-                res["basecase_passed"] = True
-            elif t := _TRACE_RE.fullmatch(text):
-                key = "induction_trace" if t.group(1) == "induction" else "trace"
-                if res[key] is None:
-                    res[key] = t.group(2)
+            self.summary(m.group(1))
             return
         self._in_unreached = False
         if any(s in line for s in _OUT_OF_MEMORY):
@@ -337,6 +329,64 @@ class SbyParser:
         if m := _ERROR_RE.match(line):
             self._add("errors", {"file": m.group(1), "line": int(m.group(2)) if m.group(2) else None,
                                  "message": m.group(3).strip()})
+
+    def summary(self, text: str) -> None:
+        """A line of sby's summary, without its prefix."""
+        res = self.res
+        if text.startswith("unreached cover statements"):
+            self._in_unreached = True
+            return
+        if self._in_unreached and (u := _UNREACHED_RE.fullmatch(text)):
+            self._add("unreached", {"name": u.group(1), "where": u.group(2)})
+            return
+        self._in_unreached = False
+        if named := _ANY_TRACE_RE.fullmatch(text):
+            res["traces"].add(named.group(1))
+        if f := _FAILED_RE.fullmatch(text):
+            self._add("failed", {"name": f.group(1), "where": f.group(2),
+                                 "step": int(f.group(3)) if f.group(3) else None})
+        elif r := _REACHED_RE.fullmatch(text):
+            self._add("reached", {"name": r.group(1), "where": r.group(2), "step": int(r.group(3))})
+        elif more := _FURTHER_RE.fullmatch(text):
+            res["shortened"] = True
+            if more.group(2) == "trace":
+                res["omitted_traces"] += int(more.group(1))
+            else:
+                res["count"][_FURTHER[more.group(2)]] += int(more.group(1))
+        elif text.endswith("returned FAIL for induction"):
+            res["induction_failed"] = True
+        elif text.endswith("returned pass for basecase"):
+            res["basecase_passed"] = True
+        elif t := _TRACE_RE.fullmatch(text):
+            key = "induction_trace" if t.group(1) == "induction" else "trace"
+            if res[key] is None:
+                res[key] = t.group(2)
+
+
+def complete_lists(run_dir: Path, res: dict) -> None:
+    """Replace the lists that sby shortened in its output by those of the file it writes at its
+    end, named after its status. Only if the file agrees with the output: it has no prefix that
+    tells sby's lines from others. Otherwise they stay, with the number of what is missing."""
+    try:
+        text = read_beneath(run_dir, f"{WORK}/{res['status']}", MAX_SUMMARY_BYTES).decode(errors="replace")
+    except (OSError, ValueError):
+        return
+    parser = SbyParser()
+    parser.MAX_ITEMS = MAX_SUMMARY_BYTES  # all of them, to compare
+    for line in text.split("\n"):
+        parser.summary(line)
+    full = parser.res
+    if full["shortened"] or len(full["traces"]) != len(res["traces"]) + res["omitted_traces"]:
+        return
+    for key in _FURTHER.values():
+        listed = {(x["name"], x["where"]) for x in res[key]}
+        if (not listed <= {(x["name"], x["where"]) for x in full[key]}
+                or full["count"][key] < res["count"][key]
+                or (full["count"][key] > res["count"][key] and not (res["omitted_traces"] and key != "unreached"))):
+            return
+    for key in _FURTHER.values():
+        res[key], res["count"][key] = full[key][:SbyParser.MAX_ITEMS], full["count"][key]
+    res["omitted_traces"] = 0
 
 
 class SbyRun:
@@ -556,6 +606,7 @@ def _where(text: str) -> str:
 
 
 def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
+    """At most MAX_DIAGNOSTICS - 1: one place is left for the reason of a run without an error."""
     diags: list[Diagnostic] = []
     for e in res["errors"]:
         diags.append(Diagnostic(severity="error", file=e["file"], line=e["line"], message=e["message"]))
@@ -581,7 +632,15 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
         diags.append(Diagnostic(severity="info", file=file, line=line,
                                 message=f"Cover statement{_named(r['name'])} reached at step {r['step']}."))
     errors = [d for d in diags if d.severity == "error"]
-    return (errors + [d for d in diags if d.severity != "error"])[:MAX_DIAGNOSTICS]
+    listed = (errors + [d for d in diags if d.severity != "error"])[:MAX_DIAGNOSTICS - 1]
+    words = {"errors": "error(s)", "failed": "failed assertion(s)", "unreached": "unreached cover statement(s)",
+             "reached": "reached cover statement(s)"}
+    if len(listed) < sum(res["count"][k] for k in words) or res["omitted_traces"]:
+        known = ", ".join(f"{res['count'][k]} {w}" for k, w in words.items() if res["count"][k]) or "nothing"
+        listed[MAX_DIAGNOSTICS - 2:] = [Diagnostic(severity="info", message=(
+            f"Not all are listed here. In all: {known}" + (
+                f", and what is in {res['omitted_traces']} more trace(s)." if res["omitted_traces"] else ".")))]
+    return listed
 
 
 def _checked(cfg: FormalCheckParams, read: Read, assume_steps: int) -> str:
@@ -636,7 +695,7 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool,
         return True, f"PASS: {what}: {_checked(cfg, read, assume_steps or cfg.depth)} ({cfg.top}; {how})."
     if status == "FAIL":
         if cfg.mode == "cover":
-            n = len(res["unreached"]) or "a"
+            n = res["count"]["unreached"] or "a"
             return False, f"FAIL: {n} cover statement(s) of {cfg.top} not reached ({how})."
         stepped = [f for f in res["failed"] if f["step"] is not None]
         first = (stepped or res["failed"] or [None])[0]
@@ -777,6 +836,8 @@ class FormalCheckAdapter(ToolAdapter):
         res, rc = run.parser.res, run.rc
         if res["read"] and read is None:  # its line was past the log cap
             read = await asyncio.to_thread(read_design, run_dir, res, cfg)
+        if res["shortened"]:
+            await asyncio.to_thread(complete_lists, run_dir, res)
 
         diagnostics = diagnostics_for(res, cfg)
         passed, summary = summary_for(res, cfg, rc, run.timed_out, read)
@@ -868,6 +929,7 @@ class FormalCheckAdapter(ToolAdapter):
                 "return_code": rc, "top": cfg.top, "mode": cfg.mode, "engine": cfg.engine,
                 "depth": cfg.depth, "files": list(dict.fromkeys(cfg.files)),
                 "failed_assertions": res["failed"], "unreached_covers": res["unreached"],
+                "failed_total": res["count"]["failed"], "unreached_total": res["count"]["unreached"],
                 "counterexample": counterexample,
                 "properties": read.count if read is not None else None,
                 "clocks": read.clocks[:64] if read is not None else None,

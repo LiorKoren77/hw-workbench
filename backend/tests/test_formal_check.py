@@ -372,6 +372,168 @@ def test_cover_reports_reached_and_unreached(tmp_path, fake_sby):
                     ("info", 6, "Cover statement (c_seven) reached at step 2.")]
 
 
+MANY_COVERS = [f"  lab.c{i} at rtl/lab.sv:{i}.5-{i}.50" for i in range(1, 13)]
+
+
+@pytest.mark.parametrize("file", [True, False], ids=["with sby's file", "without it"])
+def test_all_covers_count_not_only_the_five_that_sby_prints(tmp_path, fake_sby, file):
+    _counter(tmp_path)
+    reached = [f"  reached cover statement lab.r{i} at rtl/lab.sv:2{i}.5-2{i}.9 step {i}" for i in range(7)]
+    out = ["cover trace: out/work/engine_0/trace0.vcd", *reached[:5], "  and 2 further cover statements",
+           "unreached cover statements:", *MANY_COVERS[:5], "  and 7 further properties", "see out/work/FAIL for a complete summary"]
+    full = ["cover trace: engine_0/trace0.vcd", *reached, "unreached cover statements:", *MANY_COVERS]
+    fake_sby(FakeProc([_sby(READ, *(f"summary: {x}" for x in out), "DONE (FAIL, rc=2)")], rc=2),
+             {"out/work/FAIL": "\n".join(full)} if file else None)
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover", "depth": 5})
+    assert res.summary.startswith("FAIL: 12 cover statement(s) of counter not reached")
+    assert res.metadata["unreached_total"] == 12
+    errors = [d.line for d in res.diagnostics if d.severity == "error"]
+    if file:
+        assert errors == list(range(1, 13)) == [int(u["name"].removeprefix("lab.c")) for u in res.metadata["unreached_covers"]]
+        assert len(res.diagnostics) == 19
+    else:
+        assert errors == [1, 2, 3, 4, 5]
+        assert res.diagnostics[-1].message == (
+            "Not all are listed here. In all: 12 unreached cover statement(s), 7 reached cover statement(s).")
+
+
+def _trace(i):
+    return [f"counterexample trace: engine_0/trace{i}.vcd", f"counterexample trace: engine_0/trace{i}.yw",
+            f"  failed assertion m.a{i} at rtl/m.sv:{i}.1-{i}.9 step {i}"]
+
+
+FIVE_TRACES = [line for i in range(5) for line in (
+    f"counterexample trace: out/work/engine_0/trace{i}.vcd", f"  failed assertion m.a{i} at rtl/m.sv:{i}.1-{i}.9 step {i}")]
+
+
+@pytest.mark.parametrize(("extra", "failed", "note"), [
+    # The file has the traces that are not in the output, each one in two formats.
+    ([*_trace(5), *_trace(6)], 7, None),
+    # One of them has no failed assertion, only a violated assumption.
+    ([*_trace(5), _trace(6)[0]], 6, None),
+    (_trace(5), 5, "In all: 5 failed assertion(s), and what is in 2 more trace(s)."),
+    ([], 5, "In all: 5 failed assertion(s), and what is in 2 more trace(s)."),
+    (None, 5, "In all: 5 failed assertion(s), and what is in 2 more trace(s)."),
+    (["  and 90 further assertions"], 5, "In all: 5 failed assertion(s), and what is in 2 more trace(s)."),
+    (["  failed assertion m.a5 at rtl/m.sv:5.1-5.9 step " + "9" * 5000], 5, "and what is in 2 more trace(s)."),
+], ids=["with sby's file", "an assumption", "one is missing", "both are missing", "without it", "a shortened file",
+        "a number that is none"])
+def test_traces_that_sby_leaves_out(tmp_path, extra, failed, note):
+    parser = formal_check.SbyParser()
+    for line in [*FIVE_TRACES, "and 2 further traces"]:
+        parser.summary(line)
+    parser.res["status"] = "FAIL"
+    if extra is not None:
+        _write(tmp_path, "out/work/FAIL", "\n".join([*(x.replace("out/work/", "") for x in FIVE_TRACES), *extra]))
+    formal_check.complete_lists(tmp_path, parser.res)
+    assert parser.res["count"]["failed"] == len(parser.res["failed"]) == failed
+    last = formal_check.diagnostics_for(parser.res, FormalCheckParams(files=["a.sv"], top="a"))[-1]
+    assert (note or "Assertion (a") in last.message
+
+
+@pytest.mark.parametrize(("change", "listed"), [
+    (lambda covers: covers, 12),
+    (lambda covers: [*covers, "  lab.c13 at rtl/lab.sv:13.5-13.50"], 5),  # one more than sby counted
+    (lambda covers: covers[:-1], 5),
+    (lambda covers: [*covers[1:], "  lab.other at rtl/lab.sv:1.1-1.2"], 5),  # without one that it printed
+    (lambda covers: [*covers, "x\r  lab.c13 at rtl/lab.sv:13.5-13.50\u2028  lab.c14 at rtl/lab.sv:14.5-14.50"], 12),
+], ids=["fits", "more", "fewer", "others", "line breaks of other kinds"])
+def test_a_summary_file_is_used_only_if_it_fits_the_output(tmp_path, change, listed):
+    parser = formal_check.SbyParser()
+    for line in ["unreached cover statements:", *MANY_COVERS[:5], "  and 7 further properties"]:
+        parser.summary(line)
+    parser.res["status"] = "FAIL"
+    _write(tmp_path, "out/work/FAIL", "\n".join(["unreached cover statements:", *change(MANY_COVERS)]))
+    formal_check.complete_lists(tmp_path, parser.res)
+    assert (parser.res["count"]["unreached"], len(parser.res["unreached"])) == (12, listed)
+
+
+def test_a_step_in_the_place_of_a_property_is_not_its_step():
+    """The place is text of the design."""
+    parser = formal_check.SbyParser()
+    for place in ("a.sv:1.1-1.2 steps 0", "a.sv:1.1-1.2 step 0"):
+        parser.summary(f"  failed assertion m.a at {place} step 5")
+        parser.summary(f"  reached cover statement m.a at {place} step 5")
+    assert parser.res["failed"] == parser.res["reached"] == []
+
+
+def test_a_file_with_more_properties_than_are_kept_fits_too(tmp_path):
+    """The one of the second trace is after the first 200."""
+    covers = [f"  reached cover statement m.r{i} at rtl/m.sv:{i + 1}.1-{i + 1}.9 step 1" for i in range(202)]
+    parser = formal_check.SbyParser()
+    traces = [f"cover trace: engine_0/trace{i}.vcd" for i in (0, 1)]
+    for line in [traces[0], *covers[:5], "  and 196 further cover statements", traces[1], covers[201],
+                 "unreached cover statements:", *MANY_COVERS[:5], "  and 7 further properties"]:
+        parser.summary(line)
+    parser.res["status"] = "FAIL"
+    _write(tmp_path, "out/work/FAIL", "\n".join(
+        [traces[0], *covers[:201], traces[1], covers[201], "unreached cover statements:", *MANY_COVERS]))
+    formal_check.complete_lists(tmp_path, parser.res)
+    assert {k: (parser.res["count"][k], len(parser.res[k])) for k in ("reached", "unreached")} == {
+        "reached": (202, 200), "unreached": (12, 12)}
+
+
+@pytest.mark.parametrize("n", [48, 49, 50, 51, 60])
+def test_the_number_of_all_stays_after_the_last_error(tmp_path, fake_sby, n):
+    _counter(tmp_path)
+    reached = [f"summary:   reached cover statement m.r{i} at rtl/m.sv:{i + 1}.1-{i + 1}.9 step {i}" for i in range(n)]
+    fake_sby(FakeProc([_sby(READ, *reached, "DONE (PASS, rc=0)")], rc=1))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover"})
+    assert res.diagnostics[0].severity == "error" and len(res.diagnostics) == min(n + 1, formal_check.MAX_DIAGNOSTICS)
+    assert [d.line for d in res.diagnostics[1:49]] == list(range(1, 49))
+    assert res.diagnostics[-1].message == {48: "Cover statement (r47) reached at step 47.", 49: "Cover statement (r48) reached at step 48."}.get(
+        n, f"Not all are listed here. In all: {n} reached cover statement(s).")
+
+
+def test_more_diagnostics_than_are_listed_are_counted():
+    parser = formal_check.SbyParser()
+    for i in range(60):
+        parser.summary(f"  failed assertion m.a{i} at rtl/m.sv:{i + 1}.1-{i + 1}.9 step 3")
+    diags = formal_check.diagnostics_for(parser.res, FormalCheckParams(files=["a.sv"], top="a"))
+    assert len(diags) == formal_check.MAX_DIAGNOSTICS - 1 and diags[-2].severity == "error"
+    assert diags[-1].message == "Not all are listed here. In all: 60 failed assertion(s)."
+
+
+@pytest.mark.parametrize(("steps", "first"), [("", None), (" step 4", 4), (" steps 4, 9", 4), (" steps 4, 5, 6, 7, 8 and 3 further steps", 4)])
+def test_a_property_that_is_hit_in_several_steps(steps, first):
+    parser = formal_check.SbyParser()
+    parser.summary(f"  failed assertion m.a at rtl/m.sv:1.1-1.9{steps}")
+    assert parser.res["failed"] == [{"name": "m.a", "where": "rtl/m.sv:1.1-1.9", "step": first}]
+    parser.summary(f"  reached cover statement m.c at rtl/m.sv:2.1-2.9{steps}")
+    assert [r["step"] for r in parser.res["reached"]] == ([first] if first else [])
+
+
+@needs_sby
+def test_real_traces_that_sby_leaves_out(tmp_path):
+    """Eight covers, no two in one trace: sby names five of the traces."""
+    covers = "\n".join(f"always @(posedge clk) cover (n == {i});" for i in range(8))
+    _write(tmp_path, "rtl/m.sv", f"module m(input clk, input [3:0] n);\n{covers}\nendmodule\n")
+    res = _real(tmp_path, {"files": ["rtl/m.sv"], "top": "m", "mode": "cover", "depth": 3})
+    assert res.status == "passed", (res.summary, res.diagnostics)
+    assert sorted(d.line for d in res.diagnostics) == list(range(2, 10)), res.diagnostics
+
+
+@needs_sby
+def test_real_lists_are_complete(tmp_path):
+    never = "\n".join(f"            n{i}: cover(r == 4'd{i} && x[0] && !x[0]);" for i in range(9))
+    fails = "\n".join(f"            f{i}: assert(r != 4'd9 || x == 4'd{i});" for i in range(8))
+    _write(tmp_path, "rtl/lab.sv", f"""
+        module lab(input clk, input [3:0] x);
+          reg [3:0] r = 0;
+          always @(posedge clk) r <= r + 4'd1;
+          always @(posedge clk) begin
+{never}
+{fails}
+          end
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/lab.sv"], "top": "lab", "mode": "cover", "depth": 5})
+    assert res.summary.startswith("FAIL: 9 cover statement(s) of lab not reached"), res.summary
+    assert sorted(u["name"] for u in res.metadata["unreached_covers"]) == [f"lab.n{i}" for i in range(9)]
+    res = _real(tmp_path, {"files": ["rtl/lab.sv"], "top": "lab", "mode": "bmc", "depth": 15})
+    assert res.metadata["result"] == "FAIL" and len(res.metadata["failed_assertions"]) == res.metadata["failed_total"] >= 7, res
+
+
 @pytest.mark.parametrize("chunks,rc,why", [
     ([_sby(READ, "DONE (PASS, rc=0)")], 2, "exit code disagrees"),
     ([_sby(READ, "summary: all good")], 0, "no DONE line"),
@@ -689,7 +851,8 @@ def test_covers_past_the_log_cap_are_still_reported(tmp_path, fake_sby, monkeypa
                   "DONE (FAIL, rc=2)")
     fake_sby(FakeProc([noise, covers], rc=2))
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover"})
-    assert res.summary.startswith(f"FAIL: {formal_check.SbyParser.MAX_ITEMS} cover statement(s)")
+    assert res.summary.startswith("FAIL: 400 cover statement(s)")
+    assert len(res.metadata["unreached_covers"]) == formal_check.SbyParser.MAX_ITEMS
     assert res.diagnostics[0].message.startswith("Cover statement (c0) not reached")
 
 
