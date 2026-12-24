@@ -1,4 +1,6 @@
+import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 from pathlib import Path
@@ -9,12 +11,14 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.requests import ClientDisconnect
-from starlette.types import Send
+from starlette.types import Message, Send
 
 from app.agent.loop import run_agent_turn
 from app.agent.usage_cap import daily_cap, limit_reached_message
 from app.dependencies import is_allowed_origin, run_service, workspace_service
 from app.registry import registry
+
+logger = logging.getLogger(__name__)
 
 # backend/app — the agent loop loads prompt.md and skills/ relative to this.
 APP_DIR = Path(__file__).resolve().parents[1]
@@ -44,6 +48,9 @@ _REFUSED = "[The user sent a message here that was refused because it was too lo
 
 # How long closing a disconnected chat may wait for its running tool to stop.
 _CLOSE_TIMEOUT_S = 10.0
+# How long one event may take to go out. A client that stays connected and reads nothing would
+# otherwise keep its turn, with the tool that it runs, for as long as it likes.
+_SEND_TIMEOUT_S = 30.0
 
 
 def require_trusted_caller(request: Request) -> None:
@@ -168,8 +175,13 @@ async def _agent_events(req: ChatRequest) -> AsyncIterator[str]:
         yield _sse({"type": "error", "error": str(exc) or type(exc).__name__})
 
 
+class _DoesNotRead(Exception):
+    pass
+
+
 class _ClosingStreamingResponse(StreamingResponse):
-    """StreamingResponse that always closes its body generator when the response ends.
+    """StreamingResponse that always closes its body generator when the response ends, which it does
+    also when the client takes nothing for _SEND_TIMEOUT_S.
 
     On a client disconnect Starlette cancels the response, but if the generator was paused at a
     yield (waiting for the send) it is only closed whenever it is garbage-collected. Closing it here
@@ -177,8 +189,20 @@ class _ClosingStreamingResponse(StreamingResponse):
     """
 
     async def stream_response(self, send: Send) -> None:
+        async def send_in_time(message: Message) -> None:
+            sending = asyncio.timeout(_SEND_TIMEOUT_S)
+            try:
+                async with sending:
+                    await send(message)
+            except TimeoutError as exc:
+                if not sending.expired():
+                    raise
+                raise _DoesNotRead from exc
+
         try:
-            await super().stream_response(send)
+            await super().stream_response(send_in_time)
+        except _DoesNotRead:
+            logger.info("A chat was ended: its client did not read for %g s", _SEND_TIMEOUT_S)
         finally:
             aclose = getattr(self.body_iterator, "aclose", None)
             if aclose is not None:

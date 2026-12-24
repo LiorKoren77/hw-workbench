@@ -29,15 +29,29 @@ def _normalize(link: str) -> str:
     return link.rstrip(".,;:!?)]}*_").lower()
 
 
+def _links(text: str) -> list[str]:
+    return list(map(_normalize, _URL.findall(text)))
+
+
+def _emails(text: str) -> list[str]:
+    return list(map(_normalize, _EMAIL.findall(text)))
+
+
+def _given(link: str, given: set[str]) -> bool:
+    """True if the user gave this link, or one below it. Not if theirs only starts with the same
+    characters: https://evil.example is another host than https://evil.example.org."""
+    link = link.rstrip("/")
+    return any(g.rstrip("/") == link or (g.startswith(link) and g[len(link)] in "/?#") for g in given)
+
+
 def foreign_links(answer: str, messages: list[dict[str, str]]) -> list[str]:
     """Links and email addresses in answer that no user message contains."""
-    user_text = " ".join(m.get("content", "") for m in messages if m.get("role") == "user").lower()
-    found = []
-    for match in [*_URL.findall(answer), *_EMAIL.findall(answer)]:
-        link = _normalize(match)
-        if link and link not in user_text and not _trusted(link) and link not in found:
-            found.append(link)
-    return found
+    user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
+    links = {*_links(user_text), *_links(user_text.replace(",", " "))}  # a comma can be part of a link, or end it
+    emails = set(_emails(user_text))
+    found = [link for link in _links(answer) if not _given(link, links) and not _trusted(link)]
+    found += [email for email in _emails(answer) if email not in emails]
+    return list(dict.fromkeys(found))
 
 
 def flag_foreign_links(answer: str, messages: list[dict[str, str]]) -> str:

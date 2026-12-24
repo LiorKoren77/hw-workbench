@@ -148,6 +148,30 @@ def test_response_closes_stream_when_send_fails_mid_tool(patch_loop, tmp_path, m
     assert asyncio.run(scenario()).cancelled
 
 
+def test_a_client_that_reads_nothing_does_not_keep_the_tool(patch_loop, tmp_path, monkeypatch):
+    """It stays connected, so no disconnect ends the turn."""
+    monkeypatch.setattr(agent_controller, "APP_DIR", tmp_path)
+    monkeypatch.setattr(agent_controller, "_SEND_TIMEOUT_S", 0.1)
+
+    async def scenario():
+        tool = SlowTool()
+        patch_loop(ToolCallingSession(), tool)
+        req = agent_controller.ChatRequest(messages=[{"role": "user", "content": "hi"}])
+        response = agent_controller._ClosingStreamingResponse(agent_controller._agent_events(req))
+        sent = []
+
+        async def send(message):
+            sent.append(message)
+            if '"run_started"' in message.get("body", b"").decode():
+                await asyncio.Event().wait()
+
+        await asyncio.wait_for(response.stream_response(send), 5)
+        return tool, sent
+
+    tool, sent = asyncio.run(scenario())
+    assert tool.cancelled and sent[-1]["more_body"] is True  # nothing more is sent to it
+
+
 def test_tool_result_still_reported_when_tool_finishes(patch_loop, tmp_path):
     async def quick_tool(name, args, **_):
         return {"ok": True}

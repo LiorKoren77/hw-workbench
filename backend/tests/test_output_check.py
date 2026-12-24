@@ -25,6 +25,35 @@ def test_links_the_user_gave_are_not_flagged():
     assert foreign_links("As in https://github.com/me/repo, the bus is AXI.", msgs) == []
 
 
+@pytest.mark.parametrize(("typed", "answer"), [
+    ("https://evil.example.org/x", "https://evil.example"),
+    ("https://evil.example.org/x", "https://evil.example.or"),
+    ("https://github.com/me/repo", "https://github.com/me/rep"),
+    ("https://github.com/me/repo", "https://github.com/me/repo-login"),
+    ("https://github.com/me/repo", "https://github.com/me/repo/login"),
+    ("https://github.com:443@evil.example", "https://github.com:443"),
+    ("mail admin@evil.example.org", "admin@evil.example"),
+    ("mail admin@example.org", "min@example.org"),
+])
+def test_a_link_that_only_starts_like_the_user_s_is_flagged(typed, answer):
+    assert foreign_links(f"Log in at {answer}.", [{"role": "user", "content": typed}]) == [answer]
+
+
+@pytest.mark.parametrize(("typed", "answer"), [
+    ("see https://github.com/Me/repo/tree/main?x=1", "https://github.com/me/repo"),
+    ("see https://a.example", "https://a.example/"),
+    ("see https://a.example/", "https://a.example"),
+    ("https://a.example/x?q=1", "https://a.example/x"),
+    ("https://a.example/x#top", "https://a.example/x"),
+    ("https://a.example/x,https://b.example/y", "https://b.example/y"),
+    ("https://a.example/x,y", "https://a.example/x,y"),
+    ("[docs](https://a.example/x), please", "https://a.example/x"),
+    ("I am Me@Example.org.", "me@example.org"),
+])
+def test_the_user_s_link_or_a_part_above_it_is_not_flagged(typed, answer):
+    assert foreign_links(f"As in {answer}.", [{"role": "user", "content": typed}]) == []
+
+
 def test_tool_documentation_is_not_flagged():
     answer = "See https://verilator.org/warn/WIDTH?v=5.036 and https://docs.cocotb.org/en/stable/"
     assert foreign_links(answer, USER) == []
