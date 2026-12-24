@@ -58,13 +58,24 @@ def _call_over_budget(name: str, tools_used: Counter[str]) -> str | None:
 
 def _step_limit_message(max_steps: int, tools_used: Counter[str]) -> str:
     """Explain why the turn stopped and what had been done, so the user can decide how to continue."""
-    done = ", ".join(f"{name} x{count}" for name, count in tools_used.most_common()) or "none"
     return (
         f"Stopped after reaching the {max_steps}-step safety limit before finishing.\n"
-        f"Tool calls made: {done}.\n"
+        f"Tool calls made: {_calls_made(tools_used)}.\n"
         "Files already edited stay changed. Tool results from this turn are not kept, so ask me to "
         "continue with a short note of where to resume (or raise AGENT_MAX_STEPS)."
     )
+
+
+def _context_full_message(tools_used: Counter[str]) -> str:
+    return (
+        "Stopped before finishing: this chat has become too long for the model.\n"
+        f"Tool calls made: {_calls_made(tools_used)}.\n"
+        "Files already edited stay changed. Start a new chat with a short note of where to resume."
+    )
+
+
+def _calls_made(tools_used: Counter[str]) -> str:
+    return ", ".join(f"{name} x{count}" for name, count in tools_used.most_common()) or "none"
 
 
 def _run_started_callback(queue: asyncio.Queue[dict[str, Any]], step: int):
@@ -142,6 +153,19 @@ async def _cancel_and_wait(task: asyncio.Task[Any]) -> None:
         pass
 
 
+# Why a call whose arguments may be incomplete was not run (ToolCall.cut), by how the reply ended.
+CUT_CALL = {
+    "length": "your reply reached its length limit inside this call, so its arguments may be incomplete. "
+    "This call changed nothing. Send it again with less in one reply. Create a long file in parts, one in "
+    "each reply: write_file with the first whole modules or functions, then edit_file to add the next ones.",
+    "context": "this chat no longer fits the model, so the call's arguments may be incomplete. This call "
+    "changed nothing.",
+    "stopped": "the provider stopped your reply inside this call (a refusal or a filter), so its arguments "
+    "may be incomplete. This call changed nothing. Do not send the same again: go on without it, or tell "
+    "the user what you could not do.",
+}
+
+
 async def _step_with_deadline(session: LLMSession, timeout_s: float) -> StepResponse:
     """One model step, bounded so a stalled provider cannot hang the chat."""
     try:
@@ -193,13 +217,14 @@ async def run_agent_turn(
         completed_calls: list[tuple[ToolCall, dict[str, Any]]] = []
         for tc in step_resp.tool_calls:
             yield {"type": "tool_start", "step": step_idx, "tool": tc.name, "args": tc.args}
-            over = _call_over_budget(tc.name, tools_used)
-            if over:
-                result = {
-                    "ok": False,
-                    "error": f"Not run: this request has reached its limit ({over}). Stop calling "
-                    "tools, report what you have so far, and tell the user they can ask you to continue.",
-                }
+            not_run = None
+            if over := _call_over_budget(tc.name, tools_used):
+                not_run = (f"this request has reached its limit ({over}). Stop calling "
+                           "tools, report what you have so far, and tell the user they can ask you to continue.")
+            elif tc.cut:
+                not_run = CUT_CALL[step_resp.ended_early or "length"]
+            if not_run:
+                result = {"ok": False, "error": f"Not run: {not_run}"}
                 yield {"type": "tool_end", "step": step_idx, "tool": tc.name, "result": result}
                 completed_calls.append((tc, result))
                 continue
@@ -216,6 +241,9 @@ async def run_agent_turn(
                     if event["type"] == "tool_end":
                         completed_calls.append((tc, event["result"]))
 
+        if step_resp.ended_early == "context":  # the next request would be larger still
+            yield {"type": "message", "text": _context_full_message(tools_used)}
+            return
         session.add_tool_results(completed_calls)
 
     yield {"type": "message", "text": _step_limit_message(max_steps, tools_used)}

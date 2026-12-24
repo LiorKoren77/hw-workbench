@@ -18,6 +18,11 @@ from app.services.workspace_service import WorkspaceService
 
 MAX_READ_CHARS = 12000
 MAX_LINE_CHARS = 2000  # of one line in read_file
+# Advice in write_file's description, not a limit: a file is part of the model's reply, and the
+# reply has a length limit (16,000 tokens for Claude, thinking included). Code has about 3
+# characters per token, so a part of this size leaves most of the reply free.
+WRITE_PART_CHARS = 12000
+WRITE_PART_LINES = 300
 
 
 class _Args(BaseModel):
@@ -42,7 +47,11 @@ class EditFileArgs(_Args):
 
 class WriteFileArgs(_Args):
     path: str = Field(description="Relative file path inside workspace/")
-    content: str = Field(description="Full UTF-8 file contents")
+    content: str = Field(description=(
+        f"Full UTF-8 file contents, at most about {WRITE_PART_LINES} lines ({WRITE_PART_CHARS:,} characters) in "
+        "one call. Plan a longer file in parts, one in each reply: the first whole modules or functions here, "
+        "the next ones with edit_file"
+    ))
 
 
 class NoArgs(_Args):

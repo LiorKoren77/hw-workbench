@@ -46,12 +46,18 @@ class OpenAISession(LLMSession):
         msg = choice.message
         self._messages.append(msg.model_dump(exclude_none=True))
 
+        ended_early = {"length": "length", "content_filter": "stopped"}.get(choice.finish_reason)
         calls = [
-            ToolCall(call_id=tc.id, name=tc.function.name, args=parse_json_args(tc.function.arguments))
+            ToolCall(
+                call_id=tc.id,
+                name=tc.function.name,
+                args=parse_json_args(tc.function.arguments),
+                cut=ended_early is not None and tc is msg.tool_calls[-1],  # the text comes before the calls
+            )
             for tc in (msg.tool_calls or [])
         ]
         text = msg.content or getattr(msg, "refusal", None) or ""
-        return StepResponse(text=_with_stop_notice(choice.finish_reason, text), tool_calls=calls)
+        return StepResponse(_with_stop_notice(choice.finish_reason, text), calls, ended_early)
 
     def add_tool_results(self, results: ToolResults) -> None:
         for tc, res in results:

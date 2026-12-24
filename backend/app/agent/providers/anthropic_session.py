@@ -14,6 +14,8 @@ from app.agent.providers.base import (
 from app.agent.specs import ToolSpec
 
 MAX_TOKENS = 16000
+# Stop reasons that can leave the last block of a reply unfinished (StepResponse.ended_early).
+_ENDED_EARLY = {"max_tokens": "length", "model_context_window_exceeded": "context", "refusal": "stopped"}
 
 
 class AnthropicSession(LLMSession):
@@ -44,13 +46,19 @@ class AnthropicSession(LLMSession):
         # Keep the full content (including thinking blocks) so the next request replays it unchanged.
         self._messages.append({"role": "assistant", "content": resp.content})
 
+        ended_early = _ENDED_EARLY.get(resp.stop_reason)
         texts = [b.text for b in resp.content if b.type == "text"]
         calls = [
-            ToolCall(call_id=b.id, name=b.name, args=b.input if isinstance(b.input, dict) else None)
+            ToolCall(
+                call_id=b.id,
+                name=b.name,
+                args=b.input if isinstance(b.input, dict) else None,
+                cut=ended_early is not None and b is resp.content[-1],
+            )
             for b in resp.content
             if b.type == "tool_use"
         ]
-        return StepResponse(text=_with_stop_notice(resp, "\n".join(texts)), tool_calls=calls)
+        return StepResponse(_with_stop_notice(resp, "\n".join(texts)), calls, ended_early)
 
     def add_tool_results(self, results: ToolResults) -> None:
         self._messages.append({

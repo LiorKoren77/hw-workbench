@@ -4,7 +4,7 @@ import json
 import os
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 # Non-streaming requests send nothing until the whole reply is ready, so this must cover a long
 # answer (MAX_TOKENS-sized), not just network latency.
@@ -33,12 +33,18 @@ class ToolCall:
     name: str
     # None when the model sent arguments that are not a JSON object; dispatch refuses the call.
     args: dict[str, Any] | None
+    # The reply ended early and this call is the last thing in it, so args may be only the
+    # beginning of what the model meant. The agent does not run it.
+    cut: bool = False
 
 
 @dataclass
 class StepResponse:
     text: str
     tool_calls: list[ToolCall]
+    # Why the reply ended before the model was done: "length" (the limit for one reply),
+    # "context" (the whole chat no longer fits the model) or "stopped" (a refusal, a filter, ...).
+    ended_early: Literal["length", "context", "stopped"] | None = None
 
 
 ToolResults = list[tuple[ToolCall, dict[str, Any]]]

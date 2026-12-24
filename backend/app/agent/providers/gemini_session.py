@@ -1,7 +1,7 @@
 """Gemini (Google AI Studio) session. Credentials: GEMINI_API_KEY."""
 
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from app.agent.providers.base import (
     LLMSession,
@@ -54,15 +54,17 @@ class GeminiSession(LLMSession):
         # Preserve native Content verbatim (retains the thought signatures)
         self._contents.append(content)
 
+        ended_early = _ended_early(resp.candidates[0].finish_reason)
         calls = [
             ToolCall(
                 call_id=getattr(fc, "id", None) or uuid.uuid4().hex[:8],
                 name=fc.name,
                 args=dict(fc.args or {}),
+                cut=ended_early is not None and fc is content.parts[-1].function_call,
             )
             for fc in (resp.function_calls or [])
         ]
-        return StepResponse(text="" if calls else (resp.text or ""), tool_calls=calls)
+        return StepResponse("" if calls else (resp.text or ""), calls, ended_early)
 
     def add_tool_results(self, results: ToolResults) -> None:
         # Gemini matches a result to its call by the id. An id made up in step() stays here.
@@ -79,6 +81,12 @@ class GeminiSession(LLMSession):
 def _name(value: Any) -> str:
     """Enum or plain value as a readable name."""
     return str(getattr(value, "name", value))
+
+
+def _ended_early(finish_reason: Any) -> Literal["length", "stopped"] | None:
+    if finish_reason is None or _name(finish_reason) in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+        return None
+    return "length" if _name(finish_reason) == "MAX_TOKENS" else "stopped"
 
 
 def _first_content(resp: Any) -> Any:

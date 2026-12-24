@@ -249,23 +249,6 @@ def test_a3_7_cut_answers_say_so(monkeypatch):
     assert unmarked == []
 
 
-# ---------------- A3-8: a tool call cut at the token limit is run ----------------
-
-@pytest.mark.skip(reason="A3-8: not fixed yet")
-def test_a3_8_cut_tool_call_is_not_run(monkeypatch, tmp_path, ws):
-    path = ws._root / "rtl/top.sv"
-    path.write_text("module top;\n  assign a = 1;\n  assign b = 2;\nendmodule\n")
-    before = path.read_text()
-    cut = NS(
-        content=[NS(type="tool_use", id="t1", name="write_file",
-                    input={"path": "rtl/top.sv", "content": "module top;\n  assign a = "})],
-        stop_reason="max_tokens", stop_details=None,
-    )
-    done = NS(content=[NS(type="text", text="done")], stop_reason="end_turn", stop_details=None)
-    _turn_events(monkeypatch, tmp_path, _claude(monkeypatch, cut, done, done), ws)
-    assert path.read_text() == before, "half of a file was written over the whole one"
-
-
 # ---------------- A3-9: OpenAI reasoning models refuse the temperature ----------------
 
 @pytest.mark.skip(reason="A3-9: not fixed yet")
