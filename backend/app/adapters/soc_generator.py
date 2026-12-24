@@ -1,11 +1,12 @@
 import json
 import re
+from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.adapters.base import ToolAdapter
+from app.adapters.base import USER_ONLY, ToolAdapter
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import (
     Diagnostic,
@@ -41,6 +42,12 @@ class SocGeneratorParams(BaseModel):
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
         max_length=64,
         description="Name of the generated top-level SystemVerilog module",
+    )
+    allow_unbridged_cdc: bool = Field(
+        default=False,
+        description="Generate even if a connection joins blocks on different clocks. The two clock "
+        "domains are then wired together without a bridge, which is not safe in hardware.",
+        json_schema_extra=USER_ONLY,
     )
 
 
@@ -85,17 +92,23 @@ class SocGeneratorAdapter(ToolAdapter):
 
         yield f"[soc-gen] Validating SoC '{spec.name}' ({len(spec.clocks)} clocks, {len(spec.blocks)} blocks)..."
         
-        diagnostics = self._validate_spec(spec, str(spec_path.relative_to(root)), protocols)
+        diagnostics = self._validate_spec(
+            spec, str(spec_path.relative_to(root)), protocols, cfg.allow_unbridged_cdc)
         for d in diagnostics:
             yield f"[soc-gen] {d.severity.upper()}: {d.message}"
 
-        if any(d.severity == "error" for d in diagnostics):
+        errors = [d.message for d in diagnostics if d.severity == "error"]
+        crossings = self._clock_crossings(spec)
+        if errors:
+            more = f" (and {len(errors) - 3} more)" if len(errors) > 3 else ""
+            force = (" To generate it without a bridge anyway, the user can set allow_unbridged_cdc in this "
+                     "tool's params.") if not cfg.allow_unbridged_cdc and len(errors) == len(crossings) else ""
             yield ToolRunResult(
                 run_id=run_id,
                 tool_id=self.tool_id,
                 capability=self.capability,
                 status="failed",
-                summary=f"Validation failed with {len(diagnostics)} diagnostic(s).",
+                summary=f"Nothing generated: {' '.join(errors[:3])}{more}{force}",
                 diagnostics=diagnostics,
             )
             return
@@ -120,7 +133,9 @@ class SocGeneratorAdapter(ToolAdapter):
             tool_id=self.tool_id,
             capability=self.capability,
             status="passed",
-            summary=f"Generated {rel_out} for '{spec.name}'.",
+            summary=f"Generated {rel_out} for '{spec.name}'." + (
+                f" WITH {len(crossings)} UNBRIDGED CLOCK CROSSING(S), not safe in hardware, and neither lint, "
+                f"simulation nor formal checks show it: {'; '.join(list(crossings)[:8])}." if crossings else ""),
             diagnostics=diagnostics,
             artifacts={"rtl": str(out_path)},
         )
@@ -152,10 +167,31 @@ class SocGeneratorAdapter(ToolAdapter):
         except ValueError as exc:
             return None, f"Invalid protocols.json: {exc}"
 
-    def _validate_spec(self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec]) -> list[Diagnostic]:
+    @staticmethod
+    def _clock_crossings(spec: SoCSpec) -> dict[str, str]:
+        """The connections between blocks on different clocks: name -> which blocks and clocks.
+        By what is wired: the `bus` of a block is only a label. Names that occur twice are
+        errors (_validate_spec), so nothing is generated from what is missing here."""
+        clocks = {b.id: b.clock for b in spec.blocks}
+        return {
+            c.name: f"{c.from_block} ({clocks[c.from_block]}) -> {c.to_block} ({clocks[c.to_block]})"
+            for c in spec.connections
+            if c.from_block in clocks and c.to_block in clocks and clocks[c.from_block] != clocks[c.to_block]
+        }
+
+    def _validate_spec(
+        self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec], allow_unbridged_cdc: bool = False
+    ) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         valid_clocks = {c.name for c in spec.clocks}
         ranges_by_bus: dict[str, list[tuple[int, int, str]]] = {}
+
+        for what, names in (("Block id", [b.id for b in spec.blocks]),
+                            ("Connection name", [c.name for c in spec.connections])):
+            for name in sorted(n for n, times in Counter(names).items() if times > 1):
+                diags.append(
+                    Diagnostic(severity="error", file=spec_file, message=f"{what} '{name}' is used more than once.")
+                )
 
         # 1. Check clock references and address ranges
         for block in spec.blocks:
@@ -190,28 +226,20 @@ class SocGeneratorAdapter(ToolAdapter):
                             )
                     ranges_by_bus.setdefault(block.bus, []).append((start, end, block.id))
 
-        # 2. Detect Clock Domain Crossings (CDC) on shared buses
-        masters_by_bus: dict[str, list[SoCBlock]] = {}
-        for b in spec.blocks:
-            if b.role == "master":
-                masters_by_bus.setdefault(b.bus, []).append(b)
-        for block in spec.blocks:
-            if block.role != "slave":
-                continue
-            for master in masters_by_bus.get(block.bus, []):
-                if block.clock == master.clock:
-                    continue
-                diags.append(
-                    Diagnostic(
-                        severity="info",
-                        file=spec_file,
-                        message=(
-                            f"CDC boundary detected on '{block.bus}': "
-                            f"{master.id} ({master.clock}) -> {block.id} ({block.clock}). "
-                            "Async CDC bridge required."
-                        ),
-                    )
+        # 2. Connections between clock domains. The generator wires them directly, so signals
+        # would be sampled while they change; no other tool here finds that.
+        for name, crossing in self._clock_crossings(spec).items():
+            diags.append(
+                Diagnostic(
+                    severity="warning" if allow_unbridged_cdc else "error",
+                    file=spec_file,
+                    message=(
+                        f"Connection '{name}' crosses clock domains without a bridge (CDC): {crossing}. "
+                        "This generator has none, and gives a block only one clock."
+                        + ("" if allow_unbridged_cdc else " Put both blocks on the same clock.")
+                    ),
                 )
+            )
 
         diags.extend(self._validate_connections(spec, spec_file, protocols))
         return diags
@@ -367,6 +395,7 @@ class SocGeneratorAdapter(ToolAdapter):
         if not spec.connections:
             return []
         lines = ["    // --- Interconnect Bus Wires ---"]
+        crossings = self._clock_crossings(spec)
         for conn in spec.connections:
             proto = protocols.get(conn.protocol)
             if not proto:
@@ -375,6 +404,8 @@ class SocGeneratorAdapter(ToolAdapter):
                 f"    // {conn.name}: {conn.from_block}.{conn.from_if} -> "
                 f"{conn.to_block}.{conn.to_if} ({conn.protocol})"
             )
+            if conn.name in crossings:
+                lines.append(f"    // WARNING: clock domain crossing without a bridge: {crossings[conn.name]}")
             for sig in proto.signals:
                 rng = f"[{sig.width - 1}:0] " if sig.width > 1 else ""
                 lines.append(f"    logic {rng}{conn.name}_{sig.name};")

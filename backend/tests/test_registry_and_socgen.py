@@ -12,8 +12,9 @@ from pydantic import ValidationError
 
 from app.adapters.soc_generator import SocGeneratorAdapter
 from app.agent.agent_controller import ChatMessage, fit_history
+from app.agent.tools import build_tool_specs
 from app.models import ProtocolSpec, SoCBlock, SoCSpec
-from app.registry import DEFAULT_CONFIG_PATH, ToolRegistry
+from app.registry import DEFAULT_CONFIG_PATH, ToolRegistry, registry
 
 REPO = Path(__file__).resolve().parents[2]
 BACKEND = REPO / "backend"
@@ -97,24 +98,63 @@ def _diags(blocks, connections=()):
 PROTOS = {"p": ProtocolSpec.model_validate({"signals": [{"name": "x", "width": 1, "dir": "m2s"}]})}
 
 
-def test_two_masters_both_cdc_checked():
-    d = _diags(
-        [
-            _block("m1", "master", "b", "clk_a"),
-            _block("m2", "master", "b", "clk_b"),
-            _block("s", "slave", "b", "clk_a", base_addr="0x0", size="4KB"),
-        ]
-    )
-    msgs = [x.message for x in d if "CDC" in x.message]
-    assert len(msgs) == 1 and "m2" in msgs[0]
-    d = _diags(
-        [
-            _block("m1", "master", "b", "clk_b"),
-            _block("m2", "master", "b", "clk_b"),
-            _block("s", "slave", "b", "clk_a", base_addr="0x0", size="4KB"),
-        ]
-    )
-    assert len([x for x in d if "CDC" in x.message]) == 2
+@pytest.mark.parametrize("ram_bus", ["axi_main", "axi_ram"])  # only a label: the connection counts
+def test_a_connection_between_two_clocks_is_refused_unless_the_user_allows_it(tmp_path, ram_bus):
+    ws = _socgen_workspace(tmp_path)
+    path = ws / "spec/soc_spec.json"
+    spec = json.loads(path.read_text())
+    spec["clocks"].append({"name": "clk_b", "freq_mhz": 50})
+    spec["blocks"][1].update(clock="clk_b", bus=ram_bus)
+    path.write_text(json.dumps(spec))
+    crossing = "cpu_0 (clk_sys) -> ram_0 (clk_b)"
+
+    result = _run_socgen(ws)[-1]
+    assert result.status == "failed" and not (ws / "rtl/soc_top.sv").exists()
+    assert "'cpu_to_ram' crosses clock domains" in result.summary and crossing in result.summary
+    assert [d.severity for d in result.diagnostics] == ["error"]
+
+    result = _run_socgen(ws, allow_unbridged_cdc=True)[-1]
+    assert result.status == "passed" and "WITH 1 UNBRIDGED CLOCK CROSSING(S)" in result.summary
+    assert "cpu_to_ram" in result.summary and [d.severity for d in result.diagnostics] == ["warning"]
+    assert f"// WARNING: clock domain crossing without a bridge: {crossing}" in (ws / "rtl/soc_top.sv").read_text()
+
+    # Forcing it does not help against another error, so it is not offered then.
+    spec["connections"][0]["protocol"] = "nope"
+    path.write_text(json.dumps(spec))
+    for allowed in (False, True):
+        result = _run_socgen(ws, allow_unbridged_cdc=allowed)[-1]
+        assert result.status == "failed" and "allow_unbridged_cdc" not in result.summary, result
+    spec["connections"][0]["protocol"] = "axi4_lite"
+
+    # Two clocks, and nothing between them.
+    spec["blocks"][0]["clock"] = "clk_b"
+    path.write_text(json.dumps(spec))
+    result = _run_socgen(ws)[-1]
+    assert result.status == "passed" and result.summary.endswith("'game_soc_v1'.") and not result.diagnostics
+
+
+def test_a_name_used_twice_cannot_hide_a_crossing():
+    iface = {"name": "i", "protocol": "p", "prefix": "i_", "role": "master"}
+    twice = [
+        _block("m", "master", "b", "clk_b", interfaces=[iface]),
+        _block("m", "master", "b", "clk_a"),  # no module, so no second instance in the RTL
+        _block("s", "slave", "b", "clk_a", base_addr="0x0", size="1KB", interfaces=[iface]),
+    ]
+    link = {"name": "c", "protocol": "p", "from_block": "m", "from_if": "i", "to_block": "s", "to_if": "i"}
+    errors = [x.message for x in _diags(twice, [link]) if x.severity == "error"]
+    assert errors == ["Block id 'm' is used more than once."]
+
+    blocks = [_block(n, "master", "b", c, interfaces=[iface])
+              for n, c in (("a", "clk_a"), ("b", "clk_b"), ("c", "clk_a"), ("d", "clk_b"))]
+    links = [{**link, "from_block": f, "to_block": t} for f, t in (("a", "b"), ("c", "d"))]
+    errors = [x.message for x in _diags(blocks, links) if x.severity == "error"]
+    assert "Connection name 'c' is used more than once." in errors
+
+
+def test_only_the_user_can_allow_an_unbridged_crossing():
+    schemas = {s.name: s.json_schema["properties"] for s in build_tool_specs(registry)}
+    assert "allow_unbridged_cdc" not in schemas["soc_generator"] and "spec_path" in schemas["soc_generator"]
+    assert "allow_unbridged_cdc" in SocGeneratorAdapter.params_schema()["properties"]
 
 
 def test_zero_size_rejected():
@@ -164,9 +204,10 @@ def _socgen_workspace(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def _run_socgen(ws: Path) -> list:
+def _run_socgen(ws: Path, **params) -> list:
     async def collect():
-        return [ev async for ev in SocGeneratorAdapter().run("t", str(ws), {"out_path": "rtl/soc_top.sv"})]
+        params.setdefault("out_path", "rtl/soc_top.sv")
+        return [ev async for ev in SocGeneratorAdapter().run("t", str(ws), params)]
     return asyncio.run(collect())
 
 
