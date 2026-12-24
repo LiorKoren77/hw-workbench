@@ -8,9 +8,9 @@ a Yosys command or a file to the job.
 Yosys reads the design the way bsc does (see ``bsc_compile``): ``$readmem`` and
 `` `include`` read files while it elaborates, so the run is contained the same way:
 - The files listed are read here (regular files, no link anywhere on the path,
-  size-capped), pass ``check_hdl_source``, and those exact bytes are copied into a new run
-  directory, ``build/formal/<run id>-XXXX/src``, at the same relative paths (so an
-  `` `include`` between listed files works). sby runs on that copy.
+  size-capped), pass ``check_hdl_source`` (a data file for ``$readmem``: holds only data), and those
+  exact bytes are copied into a new run directory, ``build/formal/<run id>-XXXX/src``, at the
+  same relative paths (so an `` `include`` between listed files works). sby runs on that copy.
 - It runs without network, in its own PID namespace, and under Landlock: it may read the
   toolchain (``/usr``, the app's Python environment for sby's ``click``, bsc's Verilog
   library) and the copy, and create only directories and regular files in ``<run>/out``.
@@ -94,8 +94,14 @@ MAX_LINE_CHARS = 2000
 # A plain relative path: each part starts with a letter, digit or underscore (so no "..",
 # no hidden files and nothing that reads as a flag), and nothing that means anything in a
 # .sby file or a Yosys script (no space, quote, ';' or '#').
-_SAFE_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*\.(?:sv|v|svh|vh)")
+_SAFE_PATH = re.compile(r"(?:[A-Za-z0-9_][A-Za-z0-9_.-]*/)*[A-Za-z0-9_][A-Za-z0-9_.-]*"
+                        r"\.(?:sv|v|svh|vh|hex|mem|dat|txt)")
 _HEADER_SUFFIXES = (".svh", ".vh")
+_DATA_SUFFIXES = (".hex", ".mem", ".dat", ".txt")  # what a $readmem loads: no Verilog
+# What such a file may hold: digits, x, z, @addresses and comments. So an `include of it brings
+# in no Verilog that check_hdl_source did not see.
+_DATA_RE = re.compile(rb"(?:[0-9a-fA-FxXzZ_@\s]|//[^\n]*|/\*(?:[^*]|\*(?!/))*+\*/)*+")
+_NO_DATA_FILE_RE = re.compile(r"Can not open file `.*` for \\?\$readmem[bh]\.$")
 _SAFE_DIR = re.compile(r"/[A-Za-z0-9_./-]+")  # bsc's library directory, written into the script
 
 ENGINES = {"smtbmc": "smtbmc z3", "abc_pdr": "abc pdr", "abc_bmc3": "abc bmc3"}
@@ -148,8 +154,9 @@ class FormalCheckParams(ToolParams):
     files: list[str] = Field(
         min_length=1, max_length=MAX_FILES,
         description="Verilog/SystemVerilog files to read, relative to the workspace (e.g. "
-        "rtl_gen/mkGCD.v, formal/eq_gcd.sv). List included headers (.vh/.svh) too. bsc's "
-        "library modules (FIFO2, RegN, ...) are found without listing them.",
+        "rtl_gen/mkGCD.v, formal/eq_gcd.sv). List included headers (.vh/.svh) too, and the "
+        "files that a $readmemh/$readmemb loads (.hex, .mem, .dat, .txt). bsc's library "
+        "modules (FIFO2, RegN, ...) are found without listing them.",
     )
     top: Ident = Field(description="The top module to check (the one with the assertions).")
     mode: Literal["bmc", "prove", "cover"] = Field(
@@ -214,12 +221,27 @@ _WRITE_PROPS = [
 ]
 
 
+def staged(files: list[str]) -> dict[str, str]:
+    """Where sby puts the files in the directory Yosys runs in: {path there: listed path}. A
+    data file under tb/ is also there as the simulation, which runs in tb/, sees it: the same
+    $readmem name works in both."""
+    places = {f: f for f in files}
+    for f in files:
+        if f.startswith("tb/") and f.endswith(_DATA_SUFFIXES):
+            name = f.removeprefix("tb/")
+            if name in places:
+                raise ValueError(f"{f} and {name} are both listed, and a $readmem of \"{name}\" means the first "
+                                 "one in a simulation and the other one here: list only the one to load")
+            places[name] = f
+    return places
+
+
 def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None,
             assume_timeout: int | None = None) -> str:
     """The .sby text. files are checked relative paths; sby copies src/<f> to <f> in its
     own work directory, so `include paths between them stay the same. With assume_timeout,
     the job that only checks the assumptions: smtbmc on the design without its assertions."""
-    script = [f"read -formal {f}" for f in files if not f.endswith(_HEADER_SUFFIXES)]
+    script = [f"read -formal {f}" for f in files if not f.endswith(_HEADER_SUFFIXES + _DATA_SUFFIXES)]
     script.append(f"hierarchy{f' -libdir {libdir}' if libdir is not None else ''} -top {cfg.top}")
     if assume_timeout is None:
         script += [*_WRITE_NAMES, f"prep -top {cfg.top}", *_WRITE_PROPS]
@@ -241,7 +263,7 @@ def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None,
         *script,
         "",
         "[files]",
-        *[f"{f} src/{f}" for f in files],
+        *[f"{place} src/{f}" for place, f in staged(files).items()],
         "",
     ])
 
@@ -250,7 +272,8 @@ def check_path(rel: str) -> str:
     """rel as a plain workspace path for a design file, or ValueError."""
     # A warning about it must fit in a line that is not cut (MAX_LINE_CHARS).
     if len(rel) > 400 or not _SAFE_PATH.fullmatch(rel):
-        raise ValueError(f"not a plain relative path to a .v/.sv/.vh/.svh file: {rel!r}")
+        raise ValueError("not a plain relative path to a .v/.sv/.vh/.svh file, or to a .hex/.mem/.dat/.txt "
+                         f"file for $readmem: {rel!r}")
     if PurePosixPath(rel).parts[0] == "build":
         raise ValueError(f"design files may not be under build/: {rel}")
     return rel
@@ -609,7 +632,9 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
     """At most MAX_DIAGNOSTICS - 1: one place is left for the reason of a run without an error."""
     diags: list[Diagnostic] = []
     for e in res["errors"]:
-        diags.append(Diagnostic(severity="error", file=e["file"], line=e["line"], message=e["message"]))
+        hint = (" List the file in `files`; its name is looked up from the workspace, from tb/ and next to "
+                "the Verilog file." if _NO_DATA_FILE_RE.match(e["message"]) else "")
+        diags.append(Diagnostic(severity="error", file=e["file"], line=e["line"], message=e["message"] + hint))
     for f in res["failed"]:
         file, line = _loc(f["where"])
         if _induction_unknown(res) and f["step"] is None:
@@ -778,7 +803,14 @@ class FormalCheckAdapter(ToolAdapter):
         """(the files' bytes, why the write check refuses any of them)."""
         sources = self._read_sources(root, files)
         problems = []
+        staged(list(sources))  # raises for two files in one place
         for rel, data in sources.items():
+            if rel.endswith(_DATA_SUFFIXES):
+                end = _DATA_RE.match(data).end()
+                if end < len(data):
+                    problems.append(f"{rel}:{data.count(b'\n', 0, end) + 1}: not memory contents for $readmem "
+                                    "(hex or binary numbers, @addresses and comments)")
+                continue
             try:
                 check_hdl_source(rel, data.decode("utf-8", errors="replace"))
             except PolicyError as exc:

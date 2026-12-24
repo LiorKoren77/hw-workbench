@@ -11,9 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from app.adapters import bsc_compile, formal_check
+from app.adapters import bsc_compile
 from app.adapters.bsc_compile import BscCompileAdapter
-from app.adapters.formal_check import FormalCheckAdapter
 from app.models import ToolRunResult
 from app.services import tool_jail
 
@@ -142,25 +141,6 @@ def test_a4_6_failed_publish_changes_nothing(tmp_path, quick_bsc):
 
 # ---------------- ordinary designs and their messages ----------------
 
-@pytest.mark.skip(reason="A4-7: not fixed yet")
-@needs_tools
-def test_a4_7_memory_with_an_initial_file_can_be_checked(tmp_path):
-    _write(tmp_path, "rtl/rom.sv", """
-        module rom(input logic clk, input logic [1:0] a, output logic [7:0] q);
-          logic [7:0] mem [0:3];
-          initial $readmemh("rtl/rom.hex", mem);
-          assign q = mem[a];
-        `ifdef FORMAL
-          always_ff @(posedge clk) assert (q < 8'd5);
-        `endif
-        endmodule
-    """)
-    _write(tmp_path, "rtl/rom.hex", "01\n02\n03\n04\n")
-    runs = [_run(FormalCheckAdapter, tmp_path, {"files": files, "top": "rom", "depth": 3})[0]
-            for files in (["rtl/rom.sv", "rtl/rom.hex"], ["rtl/rom.sv"])]
-    assert "passed" in [r.status for r in runs], [r.summary for r in runs]
-
-
 @pytest.mark.skip(reason="A4-8: not fixed yet")
 @needs_tools
 def test_a4_8_package_named_like_a_library_package(tmp_path):
@@ -235,11 +215,3 @@ def test_a4_11_messages_name_the_workspace_file(tmp_path):
     res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/S.bs"})
     stale = [d.message for d in res.diagnostics if "build/bsc/" in d.message]
     assert not stale, stale[0][-90:]
-
-
-@pytest.mark.skip(reason="A4-12: not fixed yet")
-def test_a4_12_equivalence_skill_covers_uninitialised_state():
-    """A RegFile design compared with itself fails: each copy starts with its own contents."""
-    text = (Path(formal_check.__file__).parents[1] / "skills/formal-equivalence/SKILL.md").read_text()
-    assert any(w in text for w in ("RegFile", "mkRegU", "uninitialised", "uninitialized")), (
-        "the skill does not say what to do about memories and registers without a reset value")

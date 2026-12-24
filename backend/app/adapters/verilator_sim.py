@@ -41,6 +41,7 @@ from app.services.waveform_slicer import slice_waveform_tail
 VERILATOR_DIAG_RE = re.compile(
     r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:\s][^:]*):(\d{1,9})(?::\d+)?:\s+(.*)$"
 )
+NO_DATA_FILE_RE = re.compile(r"^%Warning: (.+):0: \$readmem file not found$")
 # What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
 ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
 
@@ -341,6 +342,10 @@ class VerilatorSimAdapter(ToolAdapter):
                 line=int(line_no),
                 message=text,
             )
+        if match := NO_DATA_FILE_RE.match(line):
+            # Verilator only warns, and the memory stays empty: the tests are of another design.
+            return Diagnostic(severity="error", file=match.group(1), message=(
+                "$readmem file not found (its name is relative to the testbench's directory)"))
         match = VERILATOR_DIAG_RE.match(line)
         if not match:
             return None

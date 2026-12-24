@@ -313,6 +313,16 @@ def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, 
     assert asyncio.run(go())
 
 
+@pytest.mark.parametrize("name", ["rom.hex", "a:b.txt", "a b.txt"])
+def test_a_memory_file_that_is_missing_fails_the_run(tmp_path, monkeypatch, name):
+    """Verilator only warns, and the tests go on with an empty memory."""
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build,
+                              prints=f"'%Warning: {name}:0: $readmem file not found\\n'")
+    assert res.metadata["tests"]["passed"] == 1 and res.status == "failed"
+    [d] = res.diagnostics
+    assert (d.severity, d.file) == ("error", name) and "relative to the testbench's directory" in d.message
+
+
 def test_failed_assertion_is_a_diagnostic():
     """The line a failed RTL assertion prints while the simulation runs."""
     by_name = {"ram.sv": Path("/ws/rtl/ram.sv")}

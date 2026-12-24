@@ -111,7 +111,41 @@ def test_the_job_holds_only_checked_names(tmp_path):
     assert "aigsmt" not in smt and "smtbmc z3" in smt and "libdir" not in smt
 
 
+def test_data_files_are_copied_but_not_read_as_verilog():
+    files = ["rtl/rom.sv", "rtl/a.hex", "tb/b.txt", "p/tb/c.mem", "tb/x.sv", "d.dat"]
+    job = sby_job(FormalCheckParams(files=files, top="rom"), files, None)
+    assert [ln for ln in job.splitlines() if ln.startswith("read ")] == ["read -formal rtl/rom.sv", "read -formal tb/x.sv"]
+    # What is in tb/ is there under the name that the simulation uses too.
+    assert job.split("[files]\n")[1].splitlines() == [*(f"{f} src/{f}" for f in files), "b.txt src/tb/b.txt"]
+
+
+@pytest.mark.parametrize(("text", "line"), [
+    ("@0 01 fF\n/* two\n * lines **/ x_z // $system(1); \\\n1Z\n", None), ("", None), ("01\n02\nassign a = 1;\n", 3),
+    ('// a \\\n$system("id");\n', 2), ("01 /* no end\n", 1), ("`include \"x.vh\"", 1), ("/*/ 01 */ 02 */", 1),
+    ("/*" * 400_000, 1), ("/* */" * 200_000 + "g", 1), ("0" * 1_000_000 + "\0", 1),
+], ids=range(10))
+def test_a_data_file_holds_only_data(tmp_path, monkeypatch, text, line):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    _counter(tmp_path)
+    (tmp_path / "rom.txt").write_text(text)
+    start = time.monotonic()
+    _, problems = FormalCheckAdapter()._load(tmp_path, ["rtl/counter.sv", "rom.txt"])
+    assert time.monotonic() - start < 2
+    assert [p.split(": ")[0] for p in problems] == ([f"rom.txt:{line}"] if line else [])
+
+
+@pytest.mark.parametrize("files", [["rom.hex", "tb/rom.hex"], ["tb/rom.hex", "rom.hex"], ["tb/tb/rom.hex", "tb/rom.hex"]])
+def test_two_data_files_with_one_name_are_refused(tmp_path, monkeypatch, files):
+    monkeypatch.setattr(formal_check, "spawn_contained", _boom)
+    _counter(tmp_path)
+    for f in files:
+        _write(tmp_path, f, "00\n")
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv", *files], "top": "counter"})
+    assert res.status == "failed" and "list only the one to load" in res.summary
+
+
 @pytest.mark.parametrize("path", [
+    "../x.hex", "/etc/x.txt", ".ssh/x.txt", "a b.hex", "build/x.mem", "passwd", "x.bin", "x.hex;y.hex",
     "../x.sv", "/etc/x.sv", "a/../b.sv", ".hidden.sv", "a/.git/x.sv", "x.py", "x.sby", "a b.sv",
     "a;b.sv", "a#b.sv", "-x.sv", 'a".sv', "a\nread -formal /etc/passwd.sv", "build/formal/x.sv",
     "build/x.sv", "x.sv/", "",
@@ -754,6 +788,41 @@ def test_real_yosys_cannot_read_host_or_workspace_files(tmp_path, monkeypatch):
         res = _real(tmp_path, {"files": [f"rtl/leak{i}.sv"], "top": f"leak{i}"})
         assert res.status == "failed" and res.metadata["result"] == "ERROR", (what, res.summary)
         assert any("open" in d.message.lower() for d in res.diagnostics), (what, res.diagnostics)
+
+
+ROM = """
+    module rom(input clk, input [1:0] a);
+      reg [7:0] mem [0:3];
+      initial $readmemh("rom.txt", mem);
+      always @(posedge clk) assert (mem[a] < 8'd5);
+    endmodule
+"""
+
+
+@needs_sby
+@pytest.mark.parametrize(("data", "init"), [
+    ("tb/rom.txt", "rom.txt"), ("rtl/rom.hex", "rom.hex"), ("rtl/rom.hex", "rtl/rom.hex"), ("rom.mem", "rom.mem")])
+@pytest.mark.parametrize("engine", ["smtbmc", "abc_bmc3"])
+def test_real_memory_with_an_initial_file(tmp_path, data, init, engine):
+    """The result depends on what is in the file, wherever it is looked up."""
+    _write(tmp_path, "rtl/rom.sv", ROM.replace("rom.txt", init))
+    params = {"files": ["rtl/rom.sv", data], "top": "rom", "depth": 3, "engine": engine}
+    _write(tmp_path, data, "01\n02\n03\n04\n")
+    res = _real(tmp_path, params)
+    assert res.status == "passed", (res.summary, res.diagnostics)
+    _write(tmp_path, data, "01\n02\n05\n04\n")
+    res = _real(tmp_path, params)
+    assert res.metadata["result"] == "FAIL", res.summary
+
+
+@needs_sby
+def test_real_memory_file_that_was_not_listed(tmp_path):
+    _write(tmp_path, "rtl/rom.sv", ROM)
+    _write(tmp_path, "tb/rom.txt", "01\n")
+    res = _real(tmp_path, {"files": ["rtl/rom.sv"], "top": "rom"})
+    assert res.metadata["result"] == "ERROR"
+    assert (res.diagnostics[0].file, res.diagnostics[0].line) == ("rtl/rom.sv", 3)
+    assert "Can not open file `rom.txt`" in res.diagnostics[0].message and "in `files`" in res.diagnostics[0].message
 
 
 @needs_sby

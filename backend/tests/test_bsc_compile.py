@@ -820,6 +820,36 @@ def _simulate(ws: Path, **params) -> tuple[ToolRunResult, str]:
 
 
 @needs_cocotb
+def test_a_memory_file_has_one_name_in_the_simulation_and_the_formal_check(tmp_path):
+    from app.adapters.formal_check import FormalCheckAdapter
+
+    _cnt_workspace(tmp_path, """
+        module cnt(input logic clk, output logic [7:0] q);
+            logic [7:0] step [0:0];
+            initial $readmemh("first.txt", step);
+            initial q = 0;
+            always_ff @(posedge clk) q <= q + step[0];
+            always_ff @(posedge clk) assert (step[0] == 8'd1);
+        endmodule
+    """)
+    files = {"files": ["rtl/cnt.sv", "tb/first.txt"], "top": "cnt", "depth": 3}
+
+    def formal():
+        async def go():
+            return [x async for x in FormalCheckAdapter().run("r5", str(tmp_path), files)][-1]
+        return asyncio.run(go())
+
+    _write(tmp_path, "tb/first.txt", "01\n")
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "passed", (res, log)
+    assert formal().status == "passed"
+    (tmp_path / "tb/first.txt").unlink()
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "failed" and any(
+        d.severity == "error" and "$readmem file not found" in d.message for d in res.diagnostics), (res, log)
+
+
+@needs_cocotb
 def test_cocotb_sim_is_built_from_the_files_as_they_are_now(tmp_path):
     """Changes that file times do not show: an included header, and a source replaced by
     one with an older time. Then no source at all, with the last build still there. The

@@ -395,6 +395,9 @@ HDL_BYPASSES = {
     "fdisplayh": 'initial $fdisplayh(1, "x");',
     "getenv": 'initial s = $getenv("ANTHROPIC_API_KEY");',
     "readmem_variable": "initial $readmemh(path, mem);",
+    # Not judged by the check of the parsed design either: a parameter can have another value
+    # there than in the build.
+    "readmem_parameter": 'parameter F = "rom.hex"; initial $readmemh(F, mem);',
     "readmem_absolute": 'initial $readmemh("/etc/passwd", mem);',
     "readmem_parent": 'initial $readmemh("rtl/../../secret", mem);',
     "readmem_macro": '`define P "/etc/passwd"\ninitial $readmemh(`P, mem);',
