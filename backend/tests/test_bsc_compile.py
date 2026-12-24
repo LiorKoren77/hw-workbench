@@ -431,6 +431,39 @@ def test_bsc_landlock_jail(tmp_path):
     assert (rw / "out").read_text() == "x"
 
 
+@needs_landlock
+def test_a_jailed_tool_cannot_change_a_file_s_metadata(tmp_path):
+    """Landlock has no right for it. The calls say that they worked: tools copy files with their mode."""
+    rw, other = tmp_path / "rw", tmp_path / "other"
+    rw.mkdir()
+    other.write_text("x")
+    other.chmod(0o640)
+    os.utime(other, (1000, 1000))
+    code = textwrap.dedent(f"""
+        import ctypes, os
+        fd = os.open({str(rw)!r}, os.O_RDONLY)
+        for f in ({str(other)!r}, {str(rw)!r}, fd):
+            os.chmod(f, 0)
+            os.utime(f, (1, 1))
+            os.chown(f, os.getuid(), os.getgid())
+            os.setxattr(f, "user.x", b"1")
+        os.utime({str(other)!r}, (1, 1), follow_symlinks=False)
+        os.lchown({str(other)!r}, os.getuid(), os.getgid())
+        libc = ctypes.CDLL(None)
+        print(libc.syscall(452, -100, {str(other).encode()!r}, 0, 0))  # fchmodat2
+        # The same calls as the kernel's x32 interface has them.
+        print(libc.syscall(0x40000000 + 90, {str(other).encode()!r}, 0) if os.uname().machine == "x86_64" else -1)
+        print(os.waitstatus_to_exitcode(os.system("chmod 0 {other}")))
+        # The attribute flags: done with no file at all, so nothing was done. Another request is an error.
+        print([libc.ioctl(-1, ctypes.c_ulong(n), 0) for n in (0x40086602, 0x401C5820, 0x40806685, 0x80086601)])
+    """)
+    r = _jailed_python(code, [], [rw])
+    assert (r.returncode, r.stdout.split()) == (0, ["0", "-1", "0", "[0,", "0,", "0,", "-1]"]), r.stderr
+    info = other.stat()
+    assert (info.st_mode & 0o777, info.st_mtime) == (0o640, 1000) and rw.stat().st_mode & 0o700 == 0o700
+    assert os.listxattr(rw) == []
+
+
 def test_bsc_landlock_wrapper_fails_closed(tmp_path, monkeypatch):
     """Without Landlock the wrapper exits 97 and never runs the command."""
     marker = tmp_path / "ran"

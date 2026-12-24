@@ -8,7 +8,10 @@ under each --rw path, reading, writing, and creating or removing directories and
 files, but not running files nor making links, FIFOs, sockets or devices (a link made
 there could lead an unconfined reader elsewhere); and nothing else: no other file
 anywhere can be read, written, created or deleted, /proc included (so a tool cannot read
-the server's environment through /proc/<pid>/environ). Then it execs CMD.
+the server's environment through /proc/<pid>/environ). Landlock does not cover the mode, the
+times, the owner and the attributes of a file: a seccomp filter makes the calls that change them
+do nothing, for every file. They still say that they succeeded, because tools copy files with
+their mode. (That a file exists, and its size and times, can still be seen.) Then it execs CMD.
 
 It needs no privileges and no mount, which the container's seccomp profile refuses. A
 kernel without Landlock makes it exit with LANDLOCK_UNAVAILABLE before CMD runs: it never
@@ -33,6 +36,21 @@ REMOVE_DIR, REMOVE_FILE, MAKE_CHAR, MAKE_DIR = 1 << 4, 1 << 5, 1 << 6, 1 << 7
 MAKE_REG, MAKE_SOCK, MAKE_FIFO, MAKE_BLOCK, MAKE_SYM = 1 << 8, 1 << 9, 1 << 10, 1 << 11, 1 << 12
 REFER, TRUNCATE, IOCTL_DEV = 1 << 13, 1 << 14, 1 << 15
 _ABI1 = (1 << 13) - 1
+
+_PR_SET_SECCOMP, _SECCOMP_MODE_FILTER = 22, 2
+_ALLOW, _ERRNO, _ENOSYS = 0x7FFF0000, 0x00050000, 38
+_LOAD, _IF_EQUAL, _IF_AT_LEAST, _RETURN = 0x20, 0x15, 0x35, 0x06
+_X32 = 0x40000000  # x86_64 has every call a second time from here on
+# (the kernel's name of the machine; chmod, fchmod, fchmodat, fchmodat2; chown, fchown, lchown, fchownat;
+# utime, utimes, futimesat, utimensat; set/lset/fset/setxattrat; remove/lremove/fremove/removexattrat;
+# file_setattr)
+_METADATA_CALLS = {
+    "x86_64": (0xC000003E, (90, 91, 268, 452, 92, 93, 94, 260, 132, 235, 261, 280, 188, 189, 190, 463,
+                            197, 198, 199, 466, 469)),
+    "aarch64": (0xC00000B7, (52, 53, 452, 54, 55, 88, 5, 6, 7, 463, 14, 15, 16, 466, 469)),
+}
+_IOCTL = {"x86_64": 16, "aarch64": 29}
+_METADATA_IOCTLS = (0x40086602, 0x401C5820, 0x40806685)  # FS_IOC_SETFLAGS, _FSSETXATTR, _ENABLE_VERITY
 
 
 def _handled(abi: int) -> int:
@@ -61,6 +79,15 @@ class _RulesetAttr(ctypes.Structure):
 class _PathBeneath(ctypes.Structure):
     _pack_ = 1
     _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
+
+
+class _Instruction(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint16), ("if_true", ctypes.c_uint8), ("if_false", ctypes.c_uint8),
+                ("value", ctypes.c_uint32)]
+
+
+class _Program(ctypes.Structure):
+    _fields_ = [("length", ctypes.c_ushort), ("start", ctypes.POINTER(_Instruction))]
 
 
 def _fail(msg: str, code: int = LANDLOCK_UNAVAILABLE) -> None:
@@ -112,6 +139,27 @@ def restrict(ro: list[str], rw: list[str]) -> int:
     return abi
 
 
+def keep_metadata() -> None:
+    """Make the calls that change a file's metadata do nothing, here and in every process this one
+    starts. After restrict(), which sets the no_new_privs that this needs."""
+    machine = os.uname().machine
+    arch, calls = _METADATA_CALLS[machine]
+    steps = [(_LOAD, 0, 0, 4), (_IF_EQUAL, 1, 0, arch), (_RETURN, 0, 0, _ERRNO | _ENOSYS),
+             (_LOAD, 0, 0, 0), (_IF_AT_LEAST, 0, 1, _X32), (_RETURN, 0, 0, _ERRNO | _ENOSYS)]
+    for call in calls:
+        steps += [(_IF_EQUAL, 0, 1, call), (_RETURN, 0, 0, _ERRNO | 0)]
+    steps += [(_IF_EQUAL, 0, 1 + 2 * len(_METADATA_IOCTLS), _IOCTL[machine]), (_LOAD, 0, 0, 24)]  # its request
+    for request in _METADATA_IOCTLS:
+        steps += [(_IF_EQUAL, 0, 1, request), (_RETURN, 0, 0, _ERRNO | 0)]
+    steps.append((_RETURN, 0, 0, _ALLOW))
+    program = _Program(len(steps), (_Instruction * len(steps))(*steps))
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.prctl.restype = ctypes.c_int
+    if libc.prctl(ctypes.c_int(_PR_SET_SECCOMP), ctypes.c_ulong(_SECCOMP_MODE_FILTER), ctypes.byref(program),
+                  ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
+        _fail(f"the seccomp filter was refused (errno {ctypes.get_errno()})", 1)
+
+
 def main(argv: list[str]) -> None:
     ro: list[str] = []
     rw: list[str] = []
@@ -129,6 +177,7 @@ def main(argv: list[str]) -> None:
         restrict(ro, rw)
     except OSError as exc:
         _fail(f"cannot open a path to allow: {exc}", 1)
+    keep_metadata()
     os.execvp(cmd[0], cmd)
 
 
