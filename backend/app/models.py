@@ -1,7 +1,7 @@
 from enum import Enum
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 
 class ToolCapability(str, Enum):
@@ -40,30 +40,38 @@ Ident = Annotated[str, StringConstraints(pattern=r"^[A-Za-z_][A-Za-z0-9_]*$", ma
 CommentText = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_ .,:()+\-]*$", max_length=100)]
 # A parameter value given as a string: a number or identifier such as 8, 32'h1000, WIDTH.
 ParamText = Annotated[str, StringConstraints(pattern=r"^[A-Za-z0-9_']+$", max_length=64)]
-AddressText = Annotated[str, StringConstraints(pattern=r"^[0-9A-Fa-fxX_]+$", max_length=40)]
+# With its 0x: "10000000" could be meant as either.
+AddressText = Annotated[str, StringConstraints(pattern=r"^0[xX][0-9A-Fa-f_]+$", max_length=40)]
 SizeText = Annotated[str, StringConstraints(pattern=r"^\s*\d+\s*[A-Za-z]{0,2}\s*$", max_length=20)]
 
 
-class ClockDomain(BaseModel):
+class SpecModel(BaseModel):
+    """A part of the files in spec/. An unknown name in them is an error: a misspelled one would
+    be ignored, and the RTL would come out without what it says."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ClockDomain(SpecModel):
     name: Ident
     freq_mhz: float
 
-class SignalDef(BaseModel):
+class SignalDef(SpecModel):
     name: Ident
-    width: int = 1
+    width: int = Field(default=1, ge=1)
     dir: Literal["m2s", "s2m"]
 
-class ProtocolSpec(BaseModel):
+class ProtocolSpec(SpecModel):
     description: str = ""
     signals: list[SignalDef] = []
 
-class BusInterface(BaseModel):
+class BusInterface(SpecModel):
     name: Ident
     protocol: Ident = "axi4_lite"
     role: Literal["master", "slave"]
     prefix: Ident
 
-class BusConnection(BaseModel):
+class BusConnection(SpecModel):
     name: Ident
     protocol: Ident = "axi4_lite"
     from_block: Ident
@@ -71,7 +79,7 @@ class BusConnection(BaseModel):
     to_block: Ident
     to_if: Ident
 
-class SoCBlock(BaseModel):
+class SoCBlock(SpecModel):
     id: Ident
     type: Ident
     module: Ident | None = None
@@ -85,7 +93,7 @@ class SoCBlock(BaseModel):
     parameters: dict[Ident, int | ParamText] = {}
     interfaces: list[BusInterface] = []
 
-class SoCSpec(BaseModel):
+class SoCSpec(SpecModel):
     name: CommentText
     clocks: list[ClockDomain] = []
     blocks: list[SoCBlock] = []

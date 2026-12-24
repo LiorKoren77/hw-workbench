@@ -2,7 +2,7 @@ from abc import ABC, abstractmethod
 from collections import Counter
 from collections.abc import AsyncIterator
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.tool_jail import cut
@@ -41,8 +41,16 @@ class DiagnosticList:
         return f" There were {counts}; the first {MAX_DIAGNOSTICS} of each are listed."
 
 
-class EmptyParams(BaseModel):
+class ToolParams(BaseModel):
+    """Base of every tool's params. An unknown name is an error: ignored, the run would check
+    something else than asked (verilator_lint takes `files`, bsc_compile `file`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class EmptyParams(ToolParams):
     pass
+
 
 # json_schema_extra of an option that only the user may set, in the UI: the agent is not
 # offered it, and a call from the agent that has it is refused.

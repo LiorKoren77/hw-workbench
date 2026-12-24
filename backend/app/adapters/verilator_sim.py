@@ -8,9 +8,9 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter
+from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter, ToolParams
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib, check_design
@@ -51,7 +51,7 @@ def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
     return {p.name: p for p in sources if used[p.name] == 1}
 
 
-class VerilatorSimParams(BaseModel):
+class VerilatorSimParams(ToolParams):
     tb_dir: str = Field(default="tb", description="Testbench directory under workspace")
     coverage: bool = Field(default=True, description="Enable Verilator code coverage")
     testcase: str | None = Field(

@@ -31,9 +31,9 @@ import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from app.adapters.base import ToolAdapter
+from app.adapters.base import ToolAdapter, ToolParams
 from app.agent.policy import PolicyError, check_bh_source, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
 from app.services import bsc_sources, landlock_exec
@@ -86,7 +86,7 @@ _read_regular = read_regular
 _remove_tree = remove_tree
 
 
-class BscCompileParams(BaseModel):
+class BscCompileParams(ToolParams):
     file: str = Field(
         description="The top .bs file, relative to the workspace (e.g. bh/GCD.bs). Packages it "
         "imports must be .bs files in the same directory.",

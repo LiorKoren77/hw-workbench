@@ -3,9 +3,9 @@ import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import Field
 
-from app.adapters.base import DiagnosticList, ToolAdapter
+from app.adapters.base import DiagnosticList, ToolAdapter, ToolParams
 from app.adapters.verilator_sim import BSC_WARNINGS_OFF, VERILATOR_DIAG_RE
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
@@ -19,7 +19,7 @@ from app.services.sandbox import (
 from app.services.tool_jail import MAX_LINE_BYTES, read_lines
 
 
-class VerilatorLintParams(BaseModel):
+class VerilatorLintParams(ToolParams):
     rtl_dir: str = Field(
         default="rtl",
         description="Subdirectory under workspace to lint",

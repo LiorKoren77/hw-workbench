@@ -4,9 +4,9 @@ from collections import Counter
 from collections.abc import AsyncIterator
 from pathlib import Path
 
-from pydantic import BaseModel, Field
+from pydantic import Field, TypeAdapter, ValidationError
 
-from app.adapters.base import USER_ONLY, ToolAdapter
+from app.adapters.base import USER_ONLY, ToolAdapter, ToolParams
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import (
     Diagnostic,
@@ -24,7 +24,7 @@ SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
 SIZE_MULT = {"B": 1, "KB": 1024, "MB": 1024**2, "GB": 1024**3}
 MAX_SPEC_BYTES = 1024 * 1024  # the path may name any file of the workspace
 
-class SocGeneratorParams(BaseModel):
+class SocGeneratorParams(ToolParams):
     spec_path: str = Field(
         default="spec/soc_spec.json",
         description="Relative path to SoC IR JSON",
@@ -49,6 +49,24 @@ class SocGeneratorParams(BaseModel):
         "domains are then wired together without a bridge, which is not safe in hardware.",
         json_schema_extra=USER_ONLY,
     )
+    allow_missing_modules: bool = Field(
+        default=False,
+        description="Generate even if a block has no `module`. Such a block is left out of the RTL, "
+        "and what is connected to it is wired to nothing.",
+        json_schema_extra=USER_ONLY,
+    )
+
+
+def _describe(exc: ValueError) -> str:
+    """What is wrong with a file of spec/, in one line."""
+    if not isinstance(exc, ValidationError):
+        return str(exc)
+    problems = []
+    for e in exc.errors(include_url=False):
+        where = ".".join(str(part) for part in e["loc"]) or "the file"
+        problems.append(f"{where}: " + ("unknown field" if e["type"] == "extra_forbidden" else e["msg"]))
+    more = f"; and {len(problems) - 8} more" if len(problems) > 8 else ""
+    return "; ".join(problems[:8]) + more
 
 
 class SocGeneratorAdapter(ToolAdapter):
@@ -93,16 +111,22 @@ class SocGeneratorAdapter(ToolAdapter):
         yield f"[soc-gen] Validating SoC '{spec.name}' ({len(spec.clocks)} clocks, {len(spec.blocks)} blocks)..."
         
         diagnostics = self._validate_spec(
-            spec, str(spec_path.relative_to(root)), protocols, cfg.allow_unbridged_cdc)
+            spec, str(spec_path.relative_to(root)), protocols, cfg.allow_unbridged_cdc, cfg.allow_missing_modules)
         for d in diagnostics:
             yield f"[soc-gen] {d.severity.upper()}: {d.message}"
 
         errors = [d.message for d in diagnostics if d.severity == "error"]
         crossings = self._clock_crossings(spec)
+        left_out = [b.id for b in spec.blocks if not b.module]
         if errors:
             more = f" (and {len(errors) - 3} more)" if len(errors) > 3 else ""
-            force = (" To generate it without a bridge anyway, the user can set allow_unbridged_cdc in this "
-                     "tool's params.") if not cfg.allow_unbridged_cdc and len(errors) == len(crossings) else ""
+            # What the user can allow, if there is no other error.
+            allow = [(found, how) for found, allowed, how in (
+                (crossings, cfg.allow_unbridged_cdc, "allow_unbridged_cdc (without a bridge)"),
+                (left_out, cfg.allow_missing_modules, "allow_missing_modules (without those blocks)"),
+            ) if found and not allowed]
+            force = (f" To generate it anyway, the user can set {' and '.join(how for _, how in allow)} in this "
+                     "tool's params.") if len(errors) == sum(len(found) for found, _ in allow) else ""
             yield ToolRunResult(
                 run_id=run_id,
                 tool_id=self.tool_id,
@@ -127,6 +151,8 @@ class SocGeneratorAdapter(ToolAdapter):
         write_beneath(root, out_path.relative_to(root).as_posix(), sv_code.encode("utf-8"))
 
         yield f"[soc-gen] Generated {rel_out} ({len(sv_code.splitlines())} lines)."
+        if any(b.base_addr for b in spec.blocks):
+            yield "[soc-gen] Addresses are only checked for overlaps: the RTL has no address decoder."
 
         yield ToolRunResult(
             run_id=run_id,
@@ -134,6 +160,8 @@ class SocGeneratorAdapter(ToolAdapter):
             capability=self.capability,
             status="passed",
             summary=f"Generated {rel_out} for '{spec.name}'." + (
+                f" WITHOUT {len(left_out)} BLOCK(S), which have no module: {', '.join(left_out[:8])}."
+                if left_out else "") + (
                 f" WITH {len(crossings)} UNBRIDGED CLOCK CROSSING(S), not safe in hardware, and neither lint, "
                 f"simulation nor formal checks show it: {'; '.join(list(crossings)[:8])}." if crossings else ""),
             diagnostics=diagnostics,
@@ -147,7 +175,7 @@ class SocGeneratorAdapter(ToolAdapter):
             raw = json.loads(read_beneath(root, spec_path.relative_to(root).as_posix(), MAX_SPEC_BYTES))
             return SoCSpec.model_validate(raw), None
         except ValueError as exc:  # also not JSON, not the schema, or too large
-            return None, f"Invalid SoC spec: {exc}"
+            return None, f"Invalid SoC spec: {_describe(exc)}"
 
     def _load_protocols(
         self, root: Path, protocols_path: Path
@@ -163,9 +191,9 @@ class SocGeneratorAdapter(ToolAdapter):
                 return None, (
                     f"Invalid protocols.json: protocol names must be plain identifiers: {bad[:3]}"
                 )
-            return {k: ProtocolSpec.model_validate(v) for k, v in raw.items()}, None
+            return TypeAdapter(dict[str, ProtocolSpec]).validate_python(raw), None
         except ValueError as exc:
-            return None, f"Invalid protocols.json: {exc}"
+            return None, f"Invalid protocols.json: {_describe(exc)}"
 
     @staticmethod
     def _clock_crossings(spec: SoCSpec) -> dict[str, str]:
@@ -180,7 +208,8 @@ class SocGeneratorAdapter(ToolAdapter):
         }
 
     def _validate_spec(
-        self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec], allow_unbridged_cdc: bool = False
+        self, spec: SoCSpec, spec_file: str, protocols: dict[str, ProtocolSpec],
+        allow_unbridged_cdc: bool = False, allow_missing_modules: bool = False,
     ) -> list[Diagnostic]:
         diags: list[Diagnostic] = []
         valid_clocks = {c.name for c in spec.clocks}
@@ -193,8 +222,24 @@ class SocGeneratorAdapter(ToolAdapter):
                     Diagnostic(severity="error", file=spec_file, message=f"{what} '{name}' is used more than once.")
                 )
 
-        # 1. Check clock references and address ranges
+        if not spec.blocks:
+            diags.append(Diagnostic(severity="error", file=spec_file, message="The spec has no blocks."))
+
+        # 1. Check modules, clock references and address ranges
         for block in spec.blocks:
+            if not block.module:
+                diags.append(
+                    Diagnostic(
+                        severity="warning" if allow_missing_modules else "error",
+                        file=spec_file,
+                        message=(
+                            f"Block '{block.id}' has no 'module', so it is left out of the RTL."
+                            if allow_missing_modules else
+                            f"Block '{block.id}' has no 'module', so it would be left out of the RTL. "
+                            "Name its module, or remove the block and its connections."
+                        ),
+                    )
+                )
             if block.clock not in valid_clocks:
                 diags.append(
                     Diagnostic(
@@ -225,6 +270,17 @@ class SocGeneratorAdapter(ToolAdapter):
                                 )
                             )
                     ranges_by_bus.setdefault(block.bus, []).append((start, end, block.id))
+            elif block.base_addr is not None or block.size is not None:
+                diags.append(
+                    Diagnostic(
+                        severity="error",
+                        file=spec_file,
+                        message=(
+                            f"Block '{block.id}' is a {block.role}, and base_addr and size are only "
+                            "used for a slave. Remove them."
+                        ),
+                    )
+                )
 
         # 2. Connections between clock domains. The generator wires them directly, so signals
         # would be sampled while they change; no other tool here finds that.

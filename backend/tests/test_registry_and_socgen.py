@@ -12,9 +12,10 @@ from pydantic import ValidationError
 
 from app.adapters.soc_generator import SocGeneratorAdapter
 from app.agent.agent_controller import ChatMessage, fit_history
-from app.agent.tools import build_tool_specs
+from app.agent.tools import build_tool_specs, dispatch_tool
 from app.models import ProtocolSpec, SoCBlock, SoCSpec
 from app.registry import DEFAULT_CONFIG_PATH, ToolRegistry, registry
+from app.services.run_service import RunService
 
 REPO = Path(__file__).resolve().parents[2]
 BACKEND = REPO / "backend"
@@ -77,7 +78,7 @@ def test_lifespan_syncs(tmp_path, monkeypatch):
 # ---- soc_generator ----
 
 def _block(id, role, bus, clock, **kw):
-    return SoCBlock(id=id, type="t", role=role, bus=bus, clock=clock, **kw)
+    return SoCBlock(**{"id": id, "type": "t", "module": "m", "role": role, "bus": bus, "clock": clock, **kw})
 
 
 def _spec(blocks, connections=()):
@@ -137,7 +138,7 @@ def test_a_name_used_twice_cannot_hide_a_crossing():
     iface = {"name": "i", "protocol": "p", "prefix": "i_", "role": "master"}
     twice = [
         _block("m", "master", "b", "clk_b", interfaces=[iface]),
-        _block("m", "master", "b", "clk_a"),  # no module, so no second instance in the RTL
+        _block("m", "master", "b", "clk_a"),
         _block("s", "slave", "b", "clk_a", base_addr="0x0", size="1KB", interfaces=[iface]),
     ]
     link = {"name": "c", "protocol": "p", "from_block": "m", "from_if": "i", "to_block": "s", "to_if": "i"}
@@ -151,10 +152,74 @@ def test_a_name_used_twice_cannot_hide_a_crossing():
     assert "Connection name 'c' is used more than once." in errors
 
 
-def test_only_the_user_can_allow_an_unbridged_crossing():
+def test_only_the_user_can_allow_what_the_generator_refuses():
     schemas = {s.name: s.json_schema["properties"] for s in build_tool_specs(registry)}
-    assert "allow_unbridged_cdc" not in schemas["soc_generator"] and "spec_path" in schemas["soc_generator"]
-    assert "allow_unbridged_cdc" in SocGeneratorAdapter.params_schema()["properties"]
+    allow = {"allow_unbridged_cdc", "allow_missing_modules"}
+    assert not allow & schemas["soc_generator"].keys() and "spec_path" in schemas["soc_generator"]
+    assert allow <= SocGeneratorAdapter.params_schema()["properties"].keys()
+
+
+@pytest.mark.parametrize(("edit", "said"), [
+    (lambda s, p: s["blocks"][1].update(params={"DEPTH": 4096}), "blocks.1.params: unknown field"),
+    (lambda s, p: s["blocks"][1].update(modul=s["blocks"][1].pop("module")), "blocks.1.modul: unknown field"),
+    (lambda s, p: s.update(clock=s.pop("clocks")), "clock: unknown field"),
+    (lambda s, p: s.update(block=s.pop("blocks")), "block: unknown field"),
+    (lambda s, p: s.update(blocks=[], connections=[]), "The spec has no blocks"),
+    (lambda s, p: s["connections"][0].update(clock="clk_sys"), "connections.0.clock: unknown field"),
+    (lambda s, p: s["blocks"][1].update(base_addr="10000000"), "blocks.1.base_addr: String should match"),
+    (lambda s, p: s["blocks"][0].update(base_addr="0x0"), "Block 'cpu_0' is a master, and base_addr and size are only"),
+    (lambda s, p: s["blocks"][0].update(role="bridge", size="4KB"), "Block 'cpu_0' is a bridge, and base_addr and size"),
+    (lambda s, p: p["axi4_lite"]["signals"][2].update(width=0), "axi4_lite.signals.2.width: Input should be greater"),
+    (lambda s, p: p["axi4_lite"]["signals"][2].update(widht=32), "axi4_lite.signals.2.widht: unknown field"),
+], ids=["params", "modul", "clock", "block", "no blocks", "connection", "address without 0x", "address of a master", "size of a bridge", "width", "widht"])
+def test_what_the_generator_would_ignore_is_an_error(tmp_path, edit, said):
+    ws = _socgen_workspace(tmp_path)
+    files = [ws / "spec/soc_spec.json", ws / "spec/protocols.json"]
+    texts = [json.loads(f.read_text()) for f in files]
+    edit(*texts)
+    for f, text in zip(files, texts, strict=True):
+        f.write_text(json.dumps(text))
+    result = _run_socgen(ws)[-1]
+    assert result.status == "failed" and said in result.summary, result.summary
+    assert "\n" not in result.summary and "http" not in result.summary
+    assert not (ws / "rtl/soc_top.sv").exists()
+
+
+def test_a_block_without_a_module_is_left_out_only_if_the_user_allows_it(tmp_path):
+    ws = _socgen_workspace(tmp_path)
+    path = ws / "spec/soc_spec.json"
+    spec = json.loads(path.read_text())
+    del spec["blocks"][1]["module"]
+    path.write_text(json.dumps(spec))
+    result = _run_socgen(ws)[-1]
+    assert result.status == "failed" and "Block 'ram_0' has no 'module'" in result.summary
+    assert "the user can set allow_missing_modules (without those blocks) in this tool's params" in result.summary
+    result = _run_socgen(ws, allow_missing_modules=True)[-1]
+    assert result.status == "passed" and "WITHOUT 1 BLOCK(S), which have no module: ram_0." in result.summary
+    assert [d.severity for d in result.diagnostics] == ["warning"] and "[SKIP] ram_0" in (ws / "rtl/soc_top.sv").read_text()
+
+    # Two things to allow: both are named, and one of them is not enough.
+    spec["clocks"].append({"name": "clk_b", "freq_mhz": 50})
+    spec["blocks"][1]["clock"] = "clk_b"
+    path.write_text(json.dumps(spec))
+    both = "allow_unbridged_cdc (without a bridge) and allow_missing_modules (without those blocks)"
+    assert both in _run_socgen(ws)[-1].summary
+    result = _run_socgen(ws, allow_missing_modules=True)[-1]
+    assert result.status == "failed" and "can set allow_unbridged_cdc (without a bridge) in" in result.summary
+    result = _run_socgen(ws, allow_missing_modules=True, allow_unbridged_cdc=True)[-1]
+    assert result.status == "passed" and "WITHOUT 1 BLOCK(S)" in result.summary and "UNBRIDGED" in result.summary
+
+
+@pytest.mark.parametrize("tool_id", ["bsc_compile", "formal_check", "soc_generator", "verilator_lint", "verilator_sim"])
+def test_a_tool_refuses_a_parameter_it_does_not_have(tool_id):
+    needed = {"bsc_compile": {"file": "bh/A.bs"}, "formal_check": {"files": ["rtl/a.sv"], "top": "a"}}.get(tool_id, {})
+    model = registry.get(tool_id).params_model
+    model.model_validate(needed)
+    with pytest.raises(ValidationError, match="nope"):
+        model.model_validate({**needed, "nope": 1})
+    result = asyncio.run(dispatch_tool(tool_id, {**needed, "nope": 1}, allowed=frozenset({tool_id}),
+                                       run_service=RunService(registry), workspace_service=None))
+    assert result["ok"] is False and result["details"][0]["loc"] == ("nope",)
 
 
 def test_zero_size_rejected():

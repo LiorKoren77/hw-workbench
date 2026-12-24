@@ -41,9 +41,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import Field, model_validator
 
-from app.adapters.base import USER_ONLY, ToolAdapter
+from app.adapters.base import USER_ONLY, ToolAdapter, ToolParams
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
 from app.services import bsc_sources, landlock_exec, waveform_slicer
@@ -136,7 +136,7 @@ MAX_TABLE_LINES = 40
 MAX_TABLE_CHARS = 4000
 
 
-class FormalCheckParams(BaseModel):
+class FormalCheckParams(ToolParams):
     files: list[str] = Field(
         min_length=1, max_length=MAX_FILES,
         description="Verilog/SystemVerilog files to read, relative to the workspace (e.g. "
