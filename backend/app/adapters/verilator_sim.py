@@ -61,7 +61,9 @@ MAX_EXPECTED = 100  # listed
 
 def _defines_of(makefile: Path) -> str:
     """The first macro that it gives Verilator, or "". Not one for the C++ compiler."""
-    text = re.sub(r"-CFLAGS\s+(\"[^\"]*\"|'[^']*'|\S+)", "", makefile.read_text(encoding="utf-8", errors="replace"))
+    text = makefile.read_text(encoding="utf-8", errors="replace").replace("\\\n", " ")
+    text = re.sub(r"-CFLAGS\s+(\"[^\"]*\"|'[^']*'|\S+)|^[ \w]*(CFLAGS|CXXFLAGS|CPPFLAGS|LDFLAGS)\s*[:+?]*=.*", "",
+                  text, flags=re.MULTILINE)
     found = re.search(r"^[^#\n]*?(?<![\w-])(-D ?\w+|\+define\+\w+)", text, re.MULTILINE)
     return found.group(1) if found else ""
 

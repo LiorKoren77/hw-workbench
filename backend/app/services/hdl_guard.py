@@ -122,9 +122,6 @@ _FORBIDDEN_TEXT = [
      "`pragma, or a directive that is made by a macro or is in a string"),
     (b'"', re.compile(b'"' + _CUT + _CUT.join([b"D", b"P", b"I"]) + rb"(?:" + _CUT + _CUT.join([b"-", b"C"])
                       + b")?" + _CUT + b'"'), "DPI imports/exports run native code"),
-    # However the string is written.
-    *((word, re.compile(word + rb'(?:\s|`line [^\n]*\n|/\*[^*]*\*/)*"'), "DPI imports/exports run native code")
-      for word in (b"import", b"export")),
     (b"$dumpfile", re.compile(rb"\$dumpfile\b(?!\s*\(\s*" + SAFE_PATH.encode() + rb"\s*\))"),
      "$dumpfile needs one relative \"path\" literal inside the workspace"),
 ]

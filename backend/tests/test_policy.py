@@ -451,6 +451,8 @@ HDL_BYPASSES = {
     "dumpfile_argument_from_a_macro": "`define P (f)\ninitial $dumpfile `P;",
     "define_in_the_middle_of_a_line": "logic a; `define I import\n",
     "define_after_a_comment_of_two_lines": "`define I /*\n*/ import\n",
+    "define_joined_to_its_name_by_a_comment": "`define/* */I/* */import\n",
+    "define_goes_on_after_a_string_of_two_lines": '`define I "a \\\n" import\n',
     "string_of_two_lines": 'wire w; x "D\\\nPI-C" function int f(string s);',
     "import_in_a_macro_call": '`define F(x) x\n`F(import) "D\\\nPI-C" function int f(string s);',
     "import_and_string_in_a_macro_call": '`define F(x, y) x y\n`F(import, "DPI-C") function int f(string s);',

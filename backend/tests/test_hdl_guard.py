@@ -296,10 +296,24 @@ def test_an_error_does_not_quote_a_file_of_the_server(tmp_path, line):
     assert problems and "root" not in "".join(problems), problems
 
 
+@needs_verilator
+@pytest.mark.parametrize("spec", [r"\104PI-C", r"\x44PI-C", r"D\PI-C", "DPI-C "])
+def test_verilator_takes_the_name_of_an_import_as_it_is_written(tmp_path, spec):
+    """problems_in_text looks for "DPI" and "DPI-C" only."""
+    (tmp_path / "x.sv").write_text(f'module top; import "{spec}" function int f(); endmodule\n')
+    run = subprocess.run(["verilator", "--lint-only", str(tmp_path / "x.sv")], capture_output=True, text=True, check=False)
+    assert run.returncode != 0 and "Unsupported DPI type" in run.stderr, run.stderr
+
+
 def test_problems_in_text_name_the_line():
     text = (b'`line 1 "a.sv" 1\nmodule a;\n initial $dumpfile("x.vcd");\n\n`line 9 "b.svh" 0\n\n'
             b'import "DPI-C" function int f();\ninitial $dumpfile("/x");\n')
     assert [p[:18] for p in hdl_guard.problems_in_text(text)] == ["b.svh:10: DPI impo", "b.svh:11: $dumpfil"]
+
+
+def test_ordinary_messages_are_allowed():
+    text = b'`line 1 "a.sv" 1\n$display("failed to import");\n$display("export", "DPI off", "import \\"x\\"");\n'
+    assert hdl_guard.problems_in_text(text) == []
 
 
 def test_problems_in_text_are_found_fast_and_the_search_can_be_stopped():
@@ -663,7 +677,8 @@ def test_a_macro_in_the_makefile_is_refused(tmp_path):
     makefile = tmp_path / "Makefile"
     for text, found in (("EXTRA_ARGS += --trace -DWIDTH=8", "-DWIDTH"), ("COMPILE_ARGS = +define+A+B", "+define+A"),
                         ("X = -D FOO", "-D FOO"), ('EXTRA_ARGS += -CFLAGS "-O2 -DFOO"', ""), ("# -DFOO", ""),
-                        ("A = --Debug x-DFOO", ""), ((REPO / "workspace/tb/Makefile").read_text(), "")):
+                        ("A = --Debug x-DFOO", ""), ("export CXXFLAGS += -O2 \\\n  -DFOO", ""),
+                        ("CPPFLAGS=-DFOO\nEXTRA_ARGS += \\\n  -DBAR", "-DBAR"), ((REPO / "workspace/tb/Makefile").read_text(), "")):
         makefile.write_text(f"SIM = verilator\n{text}\n")
         assert _defines_of(makefile) == found, text
 

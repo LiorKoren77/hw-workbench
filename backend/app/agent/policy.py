@@ -330,12 +330,12 @@ _LEFT_OUT_PROBLEM = (
 )
 
 
-def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
+def _lex_hdl(source: str, comment: str) -> tuple[str, str, list[str]]:
     """Remove comments in one left-to-right pass, the way the Verilog lexer does.
 
     Returns (code with string literals kept, but with ` and $ in them as %; code with string
-    literals reduced to ""; problems). A comment of many lines becomes a space, and so does a
-    backslash-newline outside a string (a `define goes on after both).
+    literals reduced to ""; problems). ``comment`` takes the place of each comment, also of many
+    lines, and a space that of a backslash-newline outside a string: a `define goes on after both.
     """
     keep: list[str] = []
     blank: list[str] = []
@@ -354,7 +354,7 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
             literal = source[i:end]
             # A string goes on after a backslash-newline.
             keep.append(literal.replace("\\\n", "").replace("`", "%").replace("$", "%"))
-            blank.append('""' + "\n" * literal.count("\n"))
+            blank.append('""')
             i = end
         elif source.startswith("//", i):
             j = source.find("\n", i)
@@ -365,10 +365,8 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
         elif source.startswith("/*", i):
             j = source.find("*/", i + 2)
             j = n if j < 0 else j + 2
-            # A `define goes on after a comment, also after one of many lines.
-            space = " " if "\n" in source[i:j] else ""
-            keep.append(space)
-            blank.append(space)
+            keep.append(comment)
+            blank.append(comment)
             i = j
         elif c == "\\":
             if source.startswith("\n", i + 1):
@@ -389,11 +387,14 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
 
 def check_hdl_source(rel_path: str, source: str) -> None:
     source = source.removeprefix("\ufeff").replace("\r\n", "\n")
-    kept, blanked, problems = _lex_hdl(source)
+    # Verilator reads the words around a comment as two. Words that are unsafe when they are
+    # joined are refused too.
+    kept, blanked, problems = _lex_hdl(source, " ")
+    joined = _lex_hdl(source, "")
     if _LEFT_OUT.search(source):  # anywhere, also in a comment: it can hide the comment's end
         problems.append(_LEFT_OUT_PROBLEM)
-    views = {True: kept, False: blanked}
-    problems += [why for pattern, why, keep in _HDL_RULES if pattern.search(views[keep])]
+    views = {True: (kept, joined[0]), False: (blanked, joined[1])}
+    problems += [why for pattern, why, keep in _HDL_RULES if any(pattern.search(view) for view in views[keep])]
     if problems:
         raise PolicyError(f"{rel_path}: refused for safety ({'; '.join(problems)}).")
 

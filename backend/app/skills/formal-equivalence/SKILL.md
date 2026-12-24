@@ -57,7 +57,7 @@ Then `verilator_lint` with `files` set to the two designs and the miter, and fix
 
 `formal_check` with `files` (bsc's `.v`, the other design, the miter), `top` (the miter), `mode: "bmc"`, `depth: 6`.
 
-- Keep the depth small. Finding a difference is fast, but showing there is none up to a depth gets much slower as the depth grows with datapaths (on the example: depth 6 ~1 s, 8 ~10 s, 10 ~80 s; the time limit is 230 s). The proof in step 5 covers every depth anyway.
+- Keep the depth small. Finding a difference is fast, but showing there is none up to a depth gets much slower as the depth grows with datapaths (on the example: depth 6 ~10 s, 7 ~20 s, 8 ~60 s; the time limit is 230 s). The proof in step 5 covers every depth anyway.
 - PASS here only means no difference in the first `depth` cycles. Say so if you stop here.
 - FAIL: go to step 6.
 
