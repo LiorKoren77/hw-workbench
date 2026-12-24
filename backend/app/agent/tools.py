@@ -22,7 +22,9 @@ from app.services.run_service import RunService, RunState, TooManyRuns
 from app.services.sandbox import SandboxError
 from app.services.workspace_service import WorkspaceService
 
-EDA_TIMEOUT_SEC = 300.0  # from when the tool starts to work on the run
+# From when the tool starts to work on the run. Its own limit (ToolAdapter.time_limit_s) comes
+# first; this one is for a run that does not end when it is stopped.
+EDA_TIMEOUT_SEC = 310.0
 EDA_QUEUE_SEC = 300.0  # before that: how long a run may wait for the others on this server
 STOP_WAIT_SEC = 10.0  # how long to wait for a timed-out run to be killed
 MAX_LOG_CHARS = 12000
@@ -235,4 +237,6 @@ def _format_run_output(run: RunState) -> dict[str, Any]:
     }
     if (result.status != "passed" or not diagnostics) and run.logs:
         payload["log_tail"] = log_tail
+    if run.stopped_by_user:
+        payload["note"] = "The user stopped this run. Do not start it again unless they ask for it."
     return payload

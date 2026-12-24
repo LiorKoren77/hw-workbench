@@ -74,6 +74,8 @@ export class FakeRun {
   readonly viewers = new Set<Duplex>();
   ended = false;
   viewerCount = 0;
+  /** How often the page asked to stop it. The test then ends it, as the server would. */
+  stops = 0;
 
   constructor(id: string, tool: string, params: Json = {}) {
     this.id = id;
@@ -251,6 +253,14 @@ export class FakeServer {
       if (next) next(run);
       else this.started.push(run);
       return json({ status: 200, body: { run_id: run.id, tool_id: run.tool } });
+    }
+    const stopped = url.pathname.match(/^\/api\/runs\/(.+)\/stop$/);
+    if (stopped && req.method === "POST") {
+      const run = this.runs.get(stopped[1]);
+      if (!run) return json({ status: 404, body: { detail: "Run not found" } });
+      if (req.headers["content-type"] !== "application/json") return json({ status: 415, body: { detail: "" } }); // as require_trusted_caller
+      run.stops++;
+      return json({ status: 200, body: { run_id: run.id, stopped: !run.ended } });
     }
     const known = url.pathname.match(/^\/api\/runs\/(.+)$/);
     if (known) {

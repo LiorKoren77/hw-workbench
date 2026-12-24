@@ -87,6 +87,48 @@ test("a click on a badge shows that run while the user's own goes on", async (t)
   await tools.getByText("my line").waitFor();
 });
 
+test("Stop ends the run that is shown, and the other one goes on", async (t) => {
+  const { fake, tool, runButton, tools, ask } = await open(t);
+  const stop = tools.getByRole("button", { name: "Stop" });
+  await tool("Verilator Lint").click();
+  assert.equal(await stop.count(), 0);
+  await runButton.click();
+  const mine = await fake.nextRun();
+  mine.log("my line");
+  const other = fake.addRun("77aa77aa", "verilator_lint");
+  (await ask("lint rtl/b.sv")).send(...lintStarted(other.id));
+  other.log("line of the agent");
+  await tools.getByRole("button", { name: "Agent's run #77aa77aa: running", pressed: false }).waitFor();
+
+  await stop.click();
+  await tools.getByRole("button", { name: "Stopping..." }).waitFor();
+  assert.ok(await becomes(async () => mine.stops === 1, 2000));
+  mine.finish("failed", "Stopped by the user before it ended.");
+  await tools.getByText("Stopped by the user before it ended.").waitFor();
+  assert.equal(await stop.count(), 0, "it has ended");
+  assert.ok(await runButton.isEnabled());
+
+  await tools.getByRole("button", { name: "Agent's run #77aa77aa: running" }).click();
+  await stop.click();
+  assert.ok(await becomes(async () => other.stops === 1, 2000));
+  assert.equal(mine.stops, 1);
+});
+
+test("Stop says when the server did not take it, and can be used again", async (t) => {
+  const { fake, tool, runButton, tools } = await open(t);
+  await tool("Verilator Lint").click();
+  await runButton.click();
+  const run = await fake.nextRun();
+  fake.answers[`POST /api/runs/${run.id}/stop`] = () => ({ status: 502, body: "" });
+  await tools.getByRole("button", { name: "Stop" }).click();
+  await tools.getByText("Could not stop it: the server answered 502").waitFor();
+
+  delete fake.answers[`POST /api/runs/${run.id}/stop`];
+  await tools.getByRole("button", { name: "Stop" }).click();
+  assert.ok(await becomes(async () => run.stops === 1, 2000));
+  assert.equal(await tools.getByText("Could not stop it").count(), 0);
+});
+
 test("a refused run is not mixed with the agent's run that starts meanwhile", async (t) => {
   const { fake, tool, runButton, tools, ask } = await open(t);
   let refuse = () => {};

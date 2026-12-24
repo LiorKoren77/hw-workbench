@@ -271,6 +271,7 @@ class _HangingAdapter:
         self.pids: list[int] = []
 
     params_model = EmptyParams
+    time_limit_s, time_limit_hint = 295.0, ""
 
     async def run(self, run_id: str, workspace_dir: str, params: dict) -> AsyncIterator[str | ToolRunResult]:
         proc = await sandbox.spawn_contained(_tree_cmd(), stdout=asyncio.subprocess.PIPE)
@@ -328,6 +329,26 @@ def test_cancelled_agent_cancels_run(monkeypatch, tmp_path):
     run = asyncio.run(main())
     assert run.task.cancelled()
     assert _wait_dead(adapter.pids, timeout=3.0)
+
+
+def test_two_requests_to_stop_a_run_still_end_all_its_processes(monkeypatch, tmp_path):
+    """The second must not cut short how the first one waits for them."""
+    monkeypatch.setattr(sandbox, "KILL_GRACE_SEC", 0.5)
+    adapter = _HangingAdapter()
+    service = RunService(_Registry(adapter), workspace_dir=tmp_path)
+
+    async def main():
+        run = service.start_run("hang")
+        while len(adapter.pids) < 3:
+            await asyncio.sleep(0.02)
+        assert service.stop_run(run.run_id)
+        await asyncio.sleep(0)
+        assert service.stop_run(run.run_id)
+        await asyncio.wait_for(run.ended.wait(), 5)
+        assert not any(map(_alive, adapter.pids))  # when it says it has ended, they are gone
+        return run
+
+    assert asyncio.run(main()).result.summary.startswith("Stopped by the user")
 
 
 def test_cancel_run_unknown_or_finished(tmp_path):

@@ -21,6 +21,7 @@ class Params(BaseModel):
 class FakeAdapter:
     capability = ToolCapability.SIMULATOR
     params_model = Params
+    time_limit_s, time_limit_hint = 295.0, ""
 
     def __init__(self, tool_id, mode):
         self.tool_id = tool_id

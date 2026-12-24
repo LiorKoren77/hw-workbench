@@ -58,6 +58,14 @@ async def get_run(run_id: str, since: Annotated[int, Query(ge=0)] = 0):
         "result": run.result.model_dump() if run.result else None,
     }
 
+@router.post("/api/runs/{run_id}/stop", dependencies=[Depends(require_trusted_caller)])
+async def stop_run(run_id: str):
+    """Stop a run that waits or is going on. Its result, which says so, comes when its processes
+    are gone, as every result does: over the WebSocket or with get_run."""
+    if not run_service.get_run(run_id):
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"run_id": run_id, "stopped": run_service.stop_run(run_id)}
+
 @router.websocket("/ws/runs/{run_id}")
 async def stream_run(websocket: WebSocket, run_id: str):
     run = run_service.get_run(run_id)

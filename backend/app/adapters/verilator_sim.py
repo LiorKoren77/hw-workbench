@@ -148,6 +148,8 @@ class VerilatorSimAdapter(ToolAdapter):
     capability = ToolCapability.SIMULATOR
     params_model = VerilatorSimParams
     heavy = True
+    time_limit_hint = ("Check for a test that never ends (a loop with no exit condition, or a wait without a "
+                       "timeout), or run fewer tests at once (testcase).")
 
     async def run(
         self, run_id: str, workspace_dir: str, params: dict

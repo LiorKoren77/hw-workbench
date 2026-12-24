@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import pytest
@@ -33,11 +34,13 @@ from app.services.run_service import (
     RunState,
     TooManyRuns,
 )
+from app.services.sandbox import KILL_GRACE_SEC
 
 
 class _Adapter:
     capability = ToolCapability.LINTER
     params_model = EmptyParams
+    time_limit_s, time_limit_hint = 295.0, "Look for a loop."
 
     def __init__(self, tool_id, heavy=False, lines=()):
         self.tool_id, self.heavy, self.lines = tool_id, heavy, lines
@@ -134,6 +137,82 @@ def test_the_agent_is_told_that_the_server_is_busy():
 
     result = asyncio.run(scenario())
     assert result["ok"] is False and "Nothing was started" in result["error"] and result["not_started"]
+
+
+def test_a_run_that_does_not_end_is_stopped_for_the_user_too(monkeypatch):
+    """Nobody waits for a run from the page: it would keep the slot for ever."""
+    async def scenario():
+        sim = _SlotAdapter(asyncio.Semaphore(1))
+        sim.time_limit_s = 0.4
+        service = RunService(_Registry(sim), workspace_dir=".")
+        first, second = service.start_run("sim"), service.start_run("sim")
+        await asyncio.wait_for(first.ended.wait(), 5)
+        await asyncio.sleep(0.2)  # the wait for the slot does not count for the second one
+        assert second.started.is_set() and not second.ended.is_set()
+        sim.go.set()
+        await asyncio.wait_for(second.ended.wait(), 5)
+        agent = asyncio.create_task(_call(service, "sim"))
+        sim.go.clear()
+        return first, second, await asyncio.wait_for(agent, 5)
+
+    first, second, told = asyncio.run(scenario())
+    assert (first.result.status, first.result.summary) == (
+        "failed", "Stopped: it did not finish within 0.4 s. Look for a loop.")
+    assert first.logs == ["compiling"] and second.result.status == "passed"
+    assert told["ok"] is False and told["summary"] == first.result.summary and told["log_tail"] == "compiling"
+    assert "note" not in told
+
+
+def test_every_tool_has_a_time_limit_and_the_agent_waits_for_it():
+    adapters = (VerilatorSimAdapter, BscCompileAdapter, FormalCheckAdapter, VerilatorLintAdapter)
+    longest = max(a.time_limit_s for a in adapters)
+    assert all(0 < a.time_limit_s for a in adapters)
+    assert longest + 2 * KILL_GRACE_SEC < tools.EDA_TIMEOUT_SEC
+    assert BscCompileAdapter.time_limit_s > bsc_compile.COMPILE_TIMEOUT_S + 10
+
+
+def test_the_user_can_stop_a_run_that_waits_or_goes_on(monkeypatch):
+    app = FastAPI()
+    app.include_router(controller.router)
+    monkeypatch.setattr(controller, "run_service", None)
+
+    def stop(client, run_id, **kwargs):
+        return client.post(f"/api/runs/{run_id}/stop", **({"json": {}} | kwargs))
+
+    def ended(client, run_id):
+        for _ in range(100):
+            if result := client.get(f"/api/runs/{run_id}").json()["result"]:
+                return result
+            time.sleep(0.02)
+        raise AssertionError("the run goes on")
+
+    with TestClient(app) as client:
+        sim = _SlotAdapter(asyncio.Semaphore(1))
+        monkeypatch.setattr(controller, "run_service", RunService(_Registry(sim), workspace_dir="."))
+        going, waiting = (client.post("/api/runs", json={"tool_id": "sim"}).json()["run_id"] for _ in range(2))
+        for run_id in (waiting, going):
+            assert stop(client, run_id).json() == {"run_id": run_id, "stopped": True}
+            result = ended(client, run_id)
+            assert result["status"] == "failed" and result["summary"].startswith("Stopped by the user")
+            assert stop(client, run_id).json() == {"run_id": run_id, "stopped": False}
+        assert ended(client, going)["summary"].startswith("Stopped by the user")  # the first reason stays
+        assert stop(client, "00000000").status_code == 404
+        assert stop(client, going, headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.post(f"/api/runs/{going}/stop", content="").status_code == 415
+
+
+def test_the_agent_is_told_that_the_user_stopped_its_run():
+    async def scenario():
+        service = RunService(_Registry(_Adapter("sim", heavy=True, lines=["compiling"])), workspace_dir=".")
+        call = asyncio.create_task(_call(service, "sim"))
+        while not service._runs or not (run := next(iter(service._runs.values()))).started.is_set():
+            await asyncio.sleep(0.01)
+        assert service.stop_run(run.run_id)
+        return await asyncio.wait_for(call, 5)
+
+    told = asyncio.run(scenario())
+    assert told["ok"] is False and told["summary"].startswith("Stopped by the user")
+    assert "Do not start it again" in told["note"]
 
 
 def _call(service, tool_id):

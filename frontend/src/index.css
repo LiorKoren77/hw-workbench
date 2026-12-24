@@ -38,6 +38,9 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 .log-output { flex: 1; min-height: 0; padding: 10px; font-family: monospace; font-size: 13px; overflow-y: auto; }
 .run-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 10px; border-bottom: 1px solid #2d333b; }
 .run-bar .tab { font-size: 12px; }
+.run-bar .stop-run { margin-left: auto; color: #f85149; }
+.run-bar .stop-run:disabled { color: #8b949e; cursor: default; }
+.stop-problem { flex-basis: 100%; font-size: 12px; color: #f85149; }
 .run-note { padding: 8px 10px; font-size: 13px; border-top: 1px solid #2d333b; background: #2b2411; color: #d29922; }
 .run-badge { margin-left: 6px; opacity: 0.75; background: none; border: none; color: inherit; font: inherit; cursor: pointer; }
 .run-badge:hover, .run-badge:focus-visible { opacity: 1; color: #58a6ff; }

@@ -6,7 +6,7 @@ import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from app.adapters.base import user_only_params
+from app.adapters.base import ToolAdapter, user_only_params
 from app.models import ToolRunResult
 from app.registry import ToolRegistry
 from app.services.sandbox import process_scope
@@ -46,6 +46,9 @@ class RunState:
     # Set when the task is over, however it ended: the result and the last line are there, and
     # its processes are gone.
     ended: asyncio.Event = field(default_factory=asyncio.Event)
+    # Why it was stopped before its end, if it was; and whether the user did it.
+    stopped: str = ""
+    stopped_by_user: bool = False
     # One per open viewer, set when there is a new line or the result. Viewers read the log
     # itself (next_line): nothing is stored for one that reads slowly.
     viewers: set[asyncio.Event] = field(default_factory=set)
@@ -119,7 +122,7 @@ class RunService:
     def _finish(self, run: RunState, task: asyncio.Task) -> None:
         if run.result is None:
             run.result = self._failed(
-                run, "Run cancelled" if task.cancelled() else "Tool finished without producing a result"
+                run, run.stopped or "Run cancelled" if task.cancelled() else "Tool finished without producing a result"
             )
         run.started.set()
         run.ended.set()
@@ -159,8 +162,9 @@ class RunService:
         run.dropped_logs += drop
         run.logs[:] = [_dropped_marker(run.dropped_logs), *body[drop:]]
 
-    def cancel_run(self, run_id: str) -> asyncio.Task | None:
-        """Cancel a run; its subprocess groups are killed as the task unwinds.
+    def cancel_run(self, run_id: str, why: str = "Run cancelled", by_user: bool = False) -> asyncio.Task | None:
+        """Cancel a run; its subprocess groups are killed as the task unwinds. why becomes the
+        summary of its result.
 
         Returns the task (await it to wait for the kill to finish), or None if the run is
         unknown or already finished.
@@ -168,8 +172,15 @@ class RunService:
         run = self._runs.get(run_id)
         if run is None or run.task is None or run.task.done():
             return None
-        run.task.cancel()
+        if not run.stopped:  # once: a second cancel would cut the first one's clean-up short
+            run.stopped, run.stopped_by_user = why, by_user
+            run.task.cancel()
         return run.task
+
+    def stop_run(self, run_id: str) -> bool:
+        """The user stops a run, their own or one of the agent. False if it had ended before."""
+        why = "Stopped by the user before it ended, so this says nothing about the design."
+        return self.cancel_run(run_id, why, by_user=True) is not None
 
     async def _run_contained(self, run: RunState, params: dict) -> None:
         # Every process the adapter spawns via sandbox.spawn_contained during this task is
@@ -200,6 +211,7 @@ class RunService:
             self._append_log(run, f"Waiting: {before} other simulation(s), compile(s) or formal check(s) "
                              "are before this one on this server, and one runs at a time.")
             run.notify()
+        limit = asyncio.create_task(self._limit_time(run, adapter))
         try:
             async for item in adapter.run(run.run_id, self._workspace_dir, params):
                 run.started.set()
@@ -213,3 +225,11 @@ class RunService:
             if run.result is None:
                 run.result = self._failed(run, f"Internal error: {exc}")
             run.notify()
+        finally:
+            limit.cancel()
+
+    async def _limit_time(self, run: RunState, adapter: ToolAdapter) -> None:
+        await run.started.wait()  # the wait for the slot does not count
+        await asyncio.sleep(adapter.time_limit_s)
+        hint = f" {adapter.time_limit_hint}" if adapter.time_limit_hint else ""
+        self.cancel_run(run.run_id, f"Stopped: it did not finish within {adapter.time_limit_s:g} s.{hint}")

@@ -69,6 +69,11 @@ class ToolAdapter(ABC):
     params_model: type[BaseModel] = EmptyParams
     heavy: bool = False  # runs under tool_jail.heavy_tool_slot, so one at a time
     enabled_by_default: bool = True  # when tools.yaml does not name it
+    # The run service stops a run that takes longer, from when the tool starts to work on it: one
+    # that never ends would keep its place on the server, and a heavy one also the slot. Below
+    # agent.tools.EDA_TIMEOUT_SEC, so that the agent gets the result that says so.
+    time_limit_s: float = 295.0
+    time_limit_hint: str = ""  # what to look for then
 
     @classmethod
     def params_schema(cls) -> dict:

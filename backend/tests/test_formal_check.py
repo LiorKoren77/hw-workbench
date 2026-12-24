@@ -1501,9 +1501,8 @@ def test_an_smtbmc_proof_fail_shows_the_base_case_trace(tmp_path, fake_sby):
     assert "fails" in cex["table"] and res.summary.endswith("rtl/counter.sv:8, step 10 (prove, smtbmc, depth 20).")
 
 
-def test_sby_and_slicer_together_fit_in_the_agent_timeout():
-    from app.agent import tools
-    assert formal_check.RUN_TIMEOUT_S + formal_check.TRACE_TIMEOUT_S < tools.EDA_TIMEOUT_SEC
+def test_sby_and_slicer_together_fit_in_the_time_of_a_run():
+    assert formal_check.RUN_TIMEOUT_S + formal_check.TRACE_TIMEOUT_S < formal_check.FormalCheckAdapter.time_limit_s - 10
     assert formal_check.SBY_TIMEOUT_S < formal_check.RUN_TIMEOUT_S
 
 

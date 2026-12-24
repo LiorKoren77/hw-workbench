@@ -40,6 +40,7 @@ class VerilatorLintAdapter(ToolAdapter):
     display_name = "Verilator Lint"
     capability = ToolCapability.LINTER
     params_model = VerilatorLintParams
+    time_limit_s = 120.0
 
     async def run(
         self, run_id: str, workspace_dir: str, params: dict

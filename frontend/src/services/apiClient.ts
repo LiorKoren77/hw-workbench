@@ -42,6 +42,17 @@ export async function fetchRun(runId: string, since: number, signal: AbortSignal
   return res.json();
 }
 
+/** Ask the server to stop a run. Its result, which says that it was stopped, comes as every other. */
+export async function stopToolRun(runId: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}/stop`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: "{}",
+    signal: AbortSignal.timeout(20_000),
+  });
+  if (!res.ok) throw new Error(`the server answered ${res.status}`);
+}
+
 export function subscribeToRun(
   runId: string,
   onEvent: (event: RunStreamEvent) => void,

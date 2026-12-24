@@ -79,7 +79,7 @@ MAX_READ_BYTES = 16 * 1024 * 1024
 # Nothing else heavy runs meanwhile: bsc, verilator_sim and this share heavy_tool_slot.
 MEMORY_CAP_BYTES = 768 * 1024 * 1024
 MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
-# The agent waits EDA_TIMEOUT_SEC (300 s) for a run: sby and then reading its trace fit in it.
+# sby, and then reading its trace, fit in ToolAdapter.time_limit_s.
 RUN_TIMEOUT_S = 250.0
 SBY_TIMEOUT_S = 230  # sby stops its engines first and reports TIMEOUT
 ASSUME_TIMEOUT_S = 60  # the assumption check after an abc PASS, inside RUN_TIMEOUT_S too
@@ -146,7 +146,7 @@ MAX_TRACE_SIGNALS = 16
 _SIGNAL_PATTERN = r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$"
 MAX_TRACE_BYTES = 64 * 1024 * 1024  # larger traces are not shown
 TRACE_MEMORY_CAP_BYTES = 512 * 1024 * 1024
-TRACE_TIMEOUT_S = 30.0  # after sby; RUN_TIMEOUT_S + this stays under EDA_TIMEOUT_SEC
+TRACE_TIMEOUT_S = 30.0  # after sby; RUN_TIMEOUT_S + this stays under ToolAdapter.time_limit_s
 MAX_TABLE_LINES = 40
 MAX_TABLE_CHARS = 4000
 

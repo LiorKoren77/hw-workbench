@@ -55,6 +55,7 @@ class _QuickAdapter:
     tool_id = "quick"
     capability = ToolCapability.SIMULATOR
     params_model = _EmptyParams
+    time_limit_s, time_limit_hint = 295.0, ""
 
     async def run(self, run_id, workspace, params):
         yield ToolRunResult(
