@@ -29,6 +29,25 @@ One module (the top for `formal_check`) that instantiates both designs:
 - **Reset.** `reg init = 1'b1; always @(posedge clk) init <= 1'b0;` and drive both resets from `rst_n = rst_n_in && !init`. Both start from reset in the first cycle; the free `rst_n_in` lets the solver also reset both later.
 - **EN→RDY assumptions.** For each bsc Action/ActionValue method: `always @(*) assume (!EN_<m> || RDY_<m>);` Drive the other design's matching enable from the same signal.
 - **Output asserts.** In `always @(*)` under `if (!init)`: every `RDY_` equals the other design's matching ready/valid, and every method result equals the other design's matching output while its `RDY_` is high (a result is undefined while not ready). Every `RDY_` must be asserted: one that is only used in an assume could stay low and silently block every call. If the other design has no ready output for a method, assert that `RDY_<m>` is always 1 (or tell the user the interfaces differ).
+- **State without a reset value.** A memory (bsc's `RegFile`, a BRAM, a `reg [7:0] mem [0:15]`) and a register made with `mkRegU` start with unknown contents, and the solver chooses them separately for each design: a design then even differs from a copy of itself. Look for them in both designs before you write the asserts. Compare what is read from such state only after it was written. For a memory, watch one address that the solver chooses (`watch_in`, `we`, `waddr`, `raddr` and `wdata` are ports of the miter; the proof then holds for every address):
+
+  ```verilog
+  reg [1:0] watch;                 // as wide as the address
+  reg       written = 1'b0;
+  always @(posedge clk) begin
+      if (init) watch <= watch_in;
+      else if (we && waddr == watch) written <= 1'b1;
+  end
+  wire hit = written && raddr == watch;
+  always @(*) if (!init && hit) begin
+      assert (a_rdata == b_rdata);
+      cover (a_rdata != 0);
+  end
+  ```
+
+  These lines are for a read that answers in the same cycle and a write of the whole word. If the data comes L cycles after the address (a BRAM: 1), use `hit` (and the read enable, or `!we` if a write holds the read data) delayed by L registers that start at 0. With byte enables, keep one `written` bit for each byte and compare only the bytes that were written. If the read data has a `RDY_`, add it to the condition of the `assert` and the `cover`, after any delay.
+
+  A memory of a design that is not visible at its ports (a cache, a register file inside a processor) cannot be watched this way. If its contents reach an output before they were written, ask the user whether both designs really start with the same contents (loaded from the same file, or cleared by software); do not assume it yourself.
 - **Covers (vacuity).** In `always @(*)` under `if (!init)`, a `cover` for each kind of transaction actually happening: a call is busy (`!RDY_start`), and a call finishes with a non-trivial result (track "was busy" in a register). A mistake in the reset or an assume that rules out every call makes every assert hold trivially: the covers catch that.
 - Plain immediate `assert`/`assume`; no hierarchical references into the designs. Declare every wire, as wide as the port it is on, and use one clock: `formal_check` refuses the rest.
 
@@ -61,13 +80,14 @@ The result gives the failing assert's `file:line` (which output differs) and `me
 1. Name the step and the inputs that led there (`go`/`EN_` and data, step by step from reset).
 2. Name the outputs that differ on the marked row, and from which earlier step the designs' behaviour split.
 3. If you need internal signals, rerun with `trace_signals` naming them (e.g. `bsv.x`, `hand.y`).
-4. Decide where the bug is: in one of the designs (say which, and the line), or in the miter (a wrong port mapping, or an input the real callers never drive, which needs an assume you can justify). Report before changing anything.
+4. Rule out unknown starting contents: the outputs split where a value is read from a memory or register that has no reset value in both designs, and no input wrote it (that address) since the start (add the read data to `trace_signals`). Then the designs are not shown to differ: correct the miter as step 2 says, and run again. If only one design lacks the reset value, or an input did write it, it is a real difference.
+5. Decide where the bug is: in one of the designs (say which, and the line), or in the miter (a wrong port mapping, or an input the real callers never drive, which needs an assume you can justify). Report before changing anything.
 
 To show that the check has teeth (only when the user asks): never edit the real design for this. Copy it to `formal/<name>_mutant.v` or `.sv` (the same extension as the original, which decides how it is parsed; the same module name), change one thing in the copy, and run the BMC of step 3 with the copy in `files` in place of the original. Show the FAIL and the table. The original is never touched, so nothing is left broken if the request stops early; say the mutant file can be deleted.
 
 ## 7. Report
 
 1. What was compared: the two designs, the miter file, the port mapping.
-2. The conditions of the result: every `assume` and why it is justified, and every output compared only while its `RDY_` is high (so a user whose logic reads that output without checking ready knows it was not compared then).
+2. The conditions of the result: every `assume` and why it is justified, and every output compared only while its `RDY_` is high (so a user whose logic reads that output without checking ready knows it was not compared then). Also every memory or register without a reset value that was compared only after it was written: the designs may differ in what they give before.
 3. Each check run: mode, engine, depth, result and time; the cover result.
 4. Verdict: equivalent (PDR PASS and every cover reached), not equivalent (the counterexample, explained as in step 6), or not proven (what ran, what did not close, or a cover not reached).

@@ -11,6 +11,7 @@ import pytest
 
 from app.adapters.bsc_compile import BscCompileAdapter
 from app.adapters.formal_check import FormalCheckAdapter
+from app.adapters.verilator_lint import VerilatorLintAdapter
 from app.agent import policy, skills
 from app.models import ToolRunResult
 from tests.test_bsc_compile import needs_bsc
@@ -156,3 +157,94 @@ def test_bsc_gcd_vacuous_miter_passes_bmc_but_fails_cover(gcd_ws):
     _, cover = _run(FormalCheckAdapter(), gcd_ws, {"files": FILES, "top": "eq_gcd", "mode": "cover", "depth": 6})
     assert cover.status == "failed", cover
     assert len(cover.metadata["unreached_covers"]) == 2, cover.metadata
+
+
+# ---------------- memories: the skill's own lines, with the real tools ----------------
+
+MEM_BS = """package Mem where
+import RegFile
+
+interface Mem =
+    write :: Bit 2 -> Bit 8 -> Action
+    read :: Bit 2 -> Bit 8
+
+{-# verilog mkMem #-}
+mkMem :: Module Mem
+mkMem = module
+    rf :: RegFile (Bit 2) (Bit 8) <- mkRegFileFull
+    interface
+        write a d = rf.upd a d
+        read a = rf.sub a
+"""
+MEM_HAND = """module mem_hand(input wire clk, input wire we, input wire [1:0] waddr, input wire [7:0] wdata,
+                input wire [1:0] raddr, output wire [7:0] rdata);
+    reg [7:0] mem [0:3];
+    always @(posedge clk) if (we) mem[waddr] <= wdata;
+    assign rdata = mem[raddr];
+endmodule
+"""
+MEM_MITER = """module eq_mem(input wire clk, input wire we, input wire [1:0] waddr, input wire [7:0] wdata,
+              input wire [1:0] raddr, input wire [1:0] watch_in);
+    reg init = 1'b1;
+    always @(posedge clk) init <= 1'b0;
+    wire [7:0] a_rdata, b_rdata;
+    wire rdy_write, rdy_read;
+    mkMem a(.CLK(clk), .RST_N(!init), .write_1(waddr), .write_2(wdata), .EN_write(we), .RDY_write(rdy_write),
+            .read_1(raddr), .read(a_rdata), .RDY_read(rdy_read));
+    mem_hand b(.clk(clk), .we(we), .waddr(waddr), .wdata(wdata), .raddr(raddr), .rdata(b_rdata));
+    always @(*) if (!init) assert (rdy_write && rdy_read);
+COMPARE
+endmodule
+"""
+
+
+def _skill_lines() -> str:
+    return skills.load_skill("formal-equivalence").body.split("```verilog\n")[1].split("```")[0]
+
+
+@needs_sby
+@pytest.mark.parametrize(("delayed", "result"), [(True, "PASS"), (False, "FAIL")])
+def test_a_memory_with_a_synchronous_read(tmp_path, delayed, result):
+    """Two equal ones, with `hit` as the skill says for data that comes a cycle later."""
+    lines = _skill_lines()
+    if delayed:
+        assert lines.count("if (!init && hit)") == 1
+        lines = "reg hit_q = 1'b0;\nalways @(posedge clk) hit_q <= !init && hit;\n" + lines.replace("if (!init && hit)", "if (!init && hit_q)")
+    ram = MEM_HAND.replace("output wire", "output reg").replace("assign rdata =", "always @(posedge clk) rdata <=")
+    miter = MEM_MITER.replace("COMPARE", lines).replace("RDY_write(rdy_write)", "").split("    wire rdy_write")
+    miter = miter[0] + """    ram_a a(.clk(clk), .we(we), .waddr(waddr), .wdata(wdata), .raddr(raddr), .rdata(a_rdata));
+    mem_hand b(""" + miter[1].split("mem_hand b(")[1].replace("    always @(*) if (!init) assert (rdy_write && rdy_read);\n", "")
+    files = {"ram_a.v": ram.replace("mem_hand", "ram_a"), "ram_b.v": ram, "eq_mem.sv": miter}
+    for name, text in files.items():
+        policy.check_write(name, text)
+        (tmp_path / name).write_text(text)
+    _, proof = _run(FormalCheckAdapter(), tmp_path,
+                    {"files": list(files), "top": "eq_mem", "mode": "prove", "engine": "abc_pdr"})
+    assert proof.metadata["result"] == result, proof
+
+
+@needs_bsc
+@needs_sby
+@pytest.mark.parametrize(("compare", "hand", "result"), [
+    ("skill", MEM_HAND, "PASS"),
+    ("skill", MEM_HAND.replace("if (we)", "if (we && waddr != 2)"), "FAIL"),  # and it still finds a bug
+    ("always @(*) if (!init) assert (a_rdata == b_rdata);", MEM_HAND, "FAIL"),  # what the skill warns about
+], ids=["as the skill says", "with a bug", "compared from the start"])
+def test_a_memory_is_compared_after_it_was_written(tmp_path, compare, hand, result):
+    if compare == "skill":
+        compare = _skill_lines()
+    for rel, text in (("bh/Mem.bs", MEM_BS), ("formal/mem_hand.v", hand),
+                      ("formal/eq_mem.sv", MEM_MITER.replace("COMPARE", compare))):
+        (tmp_path / rel).parent.mkdir(exist_ok=True)
+        (tmp_path / rel).write_text(text)
+        policy.check_write(rel, text)
+    _, made = _run(BscCompileAdapter(), tmp_path, {"file": "bh/Mem.bs"})
+    assert made.status == "passed", made
+    params = {"files": ["rtl_gen/mkMem.v", "formal/mem_hand.v", "formal/eq_mem.sv"], "top": "eq_mem"}
+    _, proof = _run(FormalCheckAdapter(), tmp_path, {**params, "mode": "prove", "engine": "abc_pdr"})
+    assert proof.metadata["result"] == result, proof
+    if result == "PASS":
+        _, cover = _run(FormalCheckAdapter(), tmp_path, {**params, "mode": "cover", "depth": 6})
+        assert cover.status == "passed", cover
+        _, lint = _run(VerilatorLintAdapter(), tmp_path, {"files": params["files"]})
+        assert not [d for d in lint.diagnostics if d.file == "formal/eq_mem.sv" and d.severity == "error"], lint
