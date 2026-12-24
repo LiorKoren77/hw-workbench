@@ -80,6 +80,51 @@ def test_truncation_on_whole_lines(ws):
     assert f"start_line={end + 1}" in r["note"]
 
 
+# ---------------- line endings, and lines as the tools count them ----------------
+
+def _edited(ws, raw: bytes, old_text: str, new_text: str) -> bytes:
+    (ws._root / "rtl/x.sv").write_bytes(raw)
+    ws.edit_file("rtl/x.sv", old_text, new_text, check=policy.check_write)
+    return (ws._root / "rtl/x.sv").read_bytes()
+
+
+def test_an_edit_keeps_the_line_endings(ws):
+    crlf = b"module top;\r\n// note\r\nendmodule\r\n"
+    assert _edited(ws, crlf, "// note", "// done") == b"module top;\r\n// done\r\nendmodule\r\n"
+    # New lines end as the line they go to; the text can come with either ending.
+    for old, new in (("// note\n", "// a\n// b\n"), ("// note\r\n", "// a\r\n// b\r\n")):
+        assert _edited(ws, crlf, old, new) == b"module top;\r\n// a\r\n// b\r\nendmodule\r\n"
+    assert _edited(ws, b"// a\n// b\n", "// b", "// c\r\n// d") == b"// a\n// c\n// d\n"
+
+
+def test_an_edit_of_a_file_with_mixed_line_endings_changes_only_its_place(ws):
+    mixed = b"// 1\r\n// 2\n// 3\r\n// 4\r\n// 5"
+    assert _edited(ws, mixed, "// 2\n", "// x\n// y\n") == b"// 1\r\n// x\n// y\n// 3\r\n// 4\r\n// 5"
+    assert _edited(ws, mixed, "3\n// 4", "3\n// x\n// y") == b"// 1\r\n// 2\n// 3\r\n// x\r\n// y\r\n// 5"
+    # The last line has no ending: as the one before.
+    assert _edited(ws, mixed, "// 5", "// 5\n// 6\n") == mixed + b"\r\n// 6\r\n"
+    assert _edited(ws, mixed, "\n// 5", "") == b"// 1\r\n// 2\n// 3\r\n// 4"
+    assert _edited(ws, b"// only", "only", "a\n// b") == b"// a\n// b"
+
+
+@pytest.mark.parametrize("raw", [b"a <= 0;\na <= 0;\na <= 0;\n", b"a <= 0;\r\na <= 0;\r\na <= 0;\r\n"])
+def test_a_match_that_overlaps_another_is_not_unique(ws, raw):
+    path = ws._root / "rtl/x.sv"
+    path.write_bytes(raw)
+    with pytest.raises(ValueError, match="at line 1 and at line 2"):
+        ws.edit_file("rtl/x.sv", "a <= 0;\na <= 0;\n", "a <= 1;\n")
+    assert path.read_bytes() == raw
+
+
+def test_lines_are_counted_as_the_tools_count_them(ws):
+    # Only \n ends a line for the EDA tools: not a form feed, and none of the Unicode line ends.
+    (ws._root / "rtl/x.sv").write_bytes("// a\u2028b\x85c\r\n\f\r\nmodule top;\x0b\r\nendmodule\r\n".encode())
+    r = wt._read_file(wt.ReadFileArgs(path="rtl/x.sv"), ws)
+    assert r["total_lines"] == 4 and r["content"].split("\n")[2] == "3: module top;\x0b"
+    assert ws.write_file("rtl/y.sv", "// a\n\f\nmodule top; endmodule")["lines"] == 3
+    assert ws.write_file("rtl/y.sv", "")["lines"] == 0
+
+
 def test_list_files_subtree_only(ws):
     r = wt._list_files(wt.ListFilesArgs(path="rtl"), ws)
     paths = {e["path"] for e in r["entries"]}

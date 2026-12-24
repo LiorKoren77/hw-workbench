@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.agent import policy, skills
 from app.agent.specs import ToolSpec, spec_from_model
 from app.models import FileNode
-from app.services.workspace_service import WorkspaceService
+from app.services.workspace_service import WorkspaceService, text_lines
 
 MAX_READ_CHARS = 12000
 MAX_LINE_CHARS = 2000  # of one line in read_file
@@ -142,7 +142,7 @@ def _numbered_slice(lines: list[str], start: int, end: int) -> tuple[str, int, b
 def _read_file(args: ReadFileArgs, ws: WorkspaceService) -> dict[str, Any]:
     rel = ws.resolve_rel(args.path)  # refuses symlinks / escapes; policy sees the real path
     policy.check_readable(rel)
-    lines = ws.read_file(rel).splitlines()
+    lines = text_lines(ws.read_file(rel))
     total = len(lines)
     start = args.start_line or 1
     end = min(total, args.end_line or total)

@@ -62,6 +62,7 @@ def check_readable(rel_path: str) -> None:
 
 # Top-level modules a cocotb testbench may import.
 _ALLOWED_IMPORTS = frozenset({
+    "__future__",  # compiler flags only
     "cocotb", "cocotb_bus",
     "abc", "bisect", "collections", "copy", "dataclasses", "decimal", "enum", "fractions",
     "functools", "heapq", "itertools", "logging", "math", "numbers", "operator", "random",

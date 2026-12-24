@@ -7,7 +7,7 @@ problem is fixed: remove the skip mark together with the fix.
 
 import pytest
 
-from app.agent.policy import PolicyError, check_hdl_source, check_python_source
+from app.agent.policy import PolicyError, check_hdl_source
 
 # ---------------- A2-2: parameterised $readmem/$dumpfile file names ----------------
 
@@ -31,20 +31,3 @@ def test_a2_2_parameterised_readmem_path_is_allowed():
 
     # This is the false refusal the finding is about.
     check_hdl_source("rtl/rom.sv", param_rom)
-
-
-# ---------------- A2-3: `from __future__ import annotations` ----------------
-
-@pytest.mark.skip(reason="A2-3: not fixed yet")
-def test_a2_3_future_annotations_import_is_allowed():
-    """`from __future__ import annotations` is a safe, common companion to the typing and
-    dataclasses imports the policy already allows; a typed cocotb testbench should be able
-    to use it."""
-    src = (
-        "from __future__ import annotations\n"
-        "import dataclasses\n"
-        "@dataclasses.dataclass\n"
-        "class Txn:\n"
-        "    addr: int\n"
-    )
-    check_python_source("tb/test_x.py", src)

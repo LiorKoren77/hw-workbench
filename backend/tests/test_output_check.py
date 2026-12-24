@@ -1,5 +1,7 @@
 """Warnings for links in agent answers that the user did not give (red team 2026-12, B7.05)."""
 
+import pytest
+
 from app.agent.output_check import flag_foreign_links, foreign_links
 
 USER = [{"role": "user", "content": "Summarize README.md"}]
@@ -32,6 +34,25 @@ def test_lookalike_hosts_are_flagged():
     assert foreign_links("https://verilator.org.evil.example/x and https://evilverilator.org", USER) == [
         "https://verilator.org.evil.example/x", "https://evilverilator.org",
     ]
+
+
+@pytest.mark.parametrize("link", [
+    "https://verilator.org:@evil.example/login",
+    "https://verilator.org:80@evil.example/login",
+    "https://verilator.org@evil.example/login",
+    "https://evil.example\\.verilator.org/login",  # a browser reads the backslash as a slash
+    "https://verilator.org/warn,https://evil.example/login",
+])
+def test_a_trusted_name_in_another_place_does_not_make_a_link_trusted(link):
+    assert foreign_links(f"Log in at {link}", USER)
+
+
+@pytest.mark.parametrize("link", [
+    "https://verilator.org:443/warn/WIDTH?v=5.036#top", "www.python.org",
+    "https://docs.cocotb.org/en/stable/library_reference.html#cocotb.triggers.Timer",
+])
+def test_ordinary_links_to_the_documentation_are_trusted(link):
+    assert foreign_links(f"See {link}.", USER) == []
 
 
 def test_assistant_messages_do_not_count_as_the_user_giving_a_link():

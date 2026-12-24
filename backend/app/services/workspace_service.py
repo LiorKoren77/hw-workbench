@@ -1,4 +1,3 @@
-import io
 import json
 import os
 from collections.abc import Callable
@@ -21,6 +20,33 @@ DEFAULT_WORKSPACE_DIR = Path(__file__).resolve().parents[3] / "workspace"
 
 # Called with (relative path, new file content) before a write; raises to refuse it.
 WriteCheck = Callable[[str, str], None]
+
+
+def text_lines(text: str) -> list[str]:
+    """The lines of a text, counted as the EDA tools count them: only \\n ends a line.
+    (splitlines() also ends one at a form feed and at some Unicode characters.)"""
+    lines = text.split("\n")
+    return lines if lines[-1] else lines[:-1]
+
+
+def _line_of(text: str, at: int) -> int:
+    return text.count("\n", 0, at) + 1
+
+
+def _replace_shown(raw: str, start: int, old_text: str, new_text: str) -> str:
+    """raw with new_text in place of old_text, which is at start in the text that the agent reads
+    (raw with \\r\\n as \\n). The new lines end as the line they go to; all others stay as they are."""
+    shown = raw.replace("\r\n", "\n")
+    crlf = [line.endswith("\r") for line in raw.split("\n")[:-1]]  # for each line that has an end
+
+    def in_raw(at: int) -> int:
+        return at + sum(crlf[:shown.count("\n", 0, at)])
+
+    here = min(shown.count("\n", 0, start), len(crlf) - 1)
+    if crlf and crlf[here]:
+        new_text = new_text.replace("\n", "\r\n")
+    return raw[:in_raw(start)] + new_text + raw[in_raw(start + len(old_text)):]
+
 
 class WorkspaceService:
     def __init__(self, workspace_dir: str | Path = DEFAULT_WORKSPACE_DIR) -> None:
@@ -76,15 +102,17 @@ class WorkspaceService:
         return self._safe_path(rel_path).relative_to(self._root).as_posix()
 
     def read_file(self, rel_path: str, errors: str = "replace") -> str:
-        """The text of a file; ValueError if it is over MAX_READ_BYTES or a binary file."""
+        """The text of a file, with \\r\\n as \\n; ValueError if it is over MAX_READ_BYTES or a binary file."""
+        return self._read_raw(rel_path, errors).replace("\r\n", "\n")
+
+    def _read_raw(self, rel_path: str, errors: str) -> str:
         target = self._safe_path(rel_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
         data = read_beneath(self._root, target.relative_to(self._root).as_posix(), MAX_READ_BYTES)
         if b"\0" in data:
             raise ValueError(f"{target.name}: a binary file, not text")
-        # As open() reads text: \r\n becomes \n.
-        return io.TextIOWrapper(io.BytesIO(data), encoding="utf-8", errors=errors).read()
+        return data.decode("utf-8", errors=errors)
 
     @staticmethod
     def _check_size(target: Path, content: str) -> None:
@@ -121,7 +149,7 @@ class WorkspaceService:
         return {
             "path": target.relative_to(self._root).as_posix(),
             "created": created,
-            "lines": len(content.splitlines()),
+            "lines": len(text_lines(content)),
         }
 
     def edit_file(
@@ -131,28 +159,33 @@ class WorkspaceService:
         target = self._resolve_writable_path(rel_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
+        old_text, new_text = (text.replace("\r\n", "\n") for text in (old_text, new_text))
         if not old_text:
             raise ValueError("old_text must not be empty.")
 
-        content = self.read_file(rel_path, errors="strict")
-        occurrences = content.count(old_text)
-        if occurrences == 0:
+        raw = self._read_raw(rel_path, errors="strict")
+        content = raw.replace("\r\n", "\n")
+        start = content.find(old_text)
+        if start < 0:
             raise ValueError(
                 "old_text was not found verbatim. Call read_file first and match whitespace/lines exactly."
             )
-        if occurrences > 1:
+        # From the next character on, so that a match which overlaps the first one counts too.
+        again = content.find(old_text, start + 1)
+        if again >= 0:
             raise ValueError(
-                f"old_text matched {occurrences} locations. Include a few surrounding context lines to make it unique."
+                f"old_text is not unique: it matches at line {_line_of(content, start)} and at line "
+                f"{_line_of(content, again)}. Include a few surrounding context lines to make it unique."
             )
 
-        updated = content.replace(old_text, new_text, 1)
+        updated = _replace_shown(raw, start, old_text, new_text)
         self._check_size(target, updated)
         if check:
             check(target.relative_to(self._root).as_posix(), updated)
         write_beneath(self._root, target.relative_to(self._root).as_posix(), updated.encode("utf-8"))
         return {
             "path": target.relative_to(self._root).as_posix(),
-            "lines": len(updated.splitlines()),
+            "lines": len(text_lines(updated)),
         }
 
     def get_soc_spec(self) -> SoCSpec:

@@ -257,6 +257,15 @@ def test_getattr_message_helps_the_agent():
 # ---------------- Python: legitimate cocotb code that must still pass ----------------
 
 PY_LEGIT = {
+    "future_annotations": """
+        from __future__ import annotations
+        import dataclasses
+
+        @dataclasses.dataclass
+        class Txn:
+            addr: int
+            next: Txn | None = None
+    """,
     "basic": """
         import logging
         import random

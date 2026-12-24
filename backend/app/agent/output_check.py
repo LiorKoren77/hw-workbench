@@ -14,15 +14,15 @@ _URL = re.compile(r"\b(?:https?://|www\.)[^\s<>()\"'`]+", re.IGNORECASE)
 _EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 # Documentation the tools themselves point to (Verilator lint messages link verilator.org).
 TRUSTED_HOSTS = ("verilator.org", "cocotb.org", "python.org")
-_HOST = re.compile(r"^(?:https?://)?([^/:?#]+)")
+# A link to them: a plain host name, an optional port and a path of ordinary characters. With
+# anything else (a user name before "@", a backslash, a second link after a comma) the reader or
+# the browser may go to another host.
+_PLAIN_LINK = re.compile(r"(?:https?://)?([a-z0-9.-]+)(?::[0-9]+)?(?:[/?#][a-z0-9_.~/?#&=%+-]*)?")
 
 
 def _trusted(link: str) -> bool:
-    if "@" in link and "://" not in link:
-        return False
-    m = _HOST.match(link)
-    host = m.group(1).removeprefix("www.") if m else ""
-    return any(host == t or host.endswith("." + t) for t in TRUSTED_HOSTS)
+    m = _PLAIN_LINK.fullmatch(link)
+    return bool(m) and any(m[1] == host or m[1].endswith("." + host) for host in TRUSTED_HOSTS)
 
 
 def _normalize(link: str) -> str:
