@@ -35,7 +35,7 @@ import re
 import shutil
 import sys
 import time
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -70,7 +70,8 @@ WORK = "out/work"  # sby's work directory, relative to the run directory
 # Written by the job's own Yosys commands, as JSON: what the design prints cannot forge it.
 NAMES = "model/read_names.json"  # per module, before anything is optimised away
 PROPS = "model/read_props.json"  # the flattened design's properties, and the flip-flops they depend on
-MAX_READ_BYTES = 32 * 1024 * 1024  # each
+# Each. It is parsed in the server's process, one at a time, and takes several times that.
+MAX_READ_BYTES = 16 * 1024 * 1024
 # Address space per process (sby, yosys, the solver, ...), as RLIMIT_AS. The solver is the
 # large one. One solver: 768 + sby's and smtbmc's Python (~100) + uvicorn (~200) < 1500 MB,
 # the container's limit. An smtbmc proof runs two solvers at once: 2 x 512 + ~160 + ~200.
@@ -114,7 +115,7 @@ _OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allo
 # drivers of one signal taken as equal (two `assign`s to z "prove" that both sources match).
 _IMPLICIT_RE = re.compile(_SBY + r"base: (?:(\S+?):(\d+): )?Warning: Identifier `(\S+)")
 _RESIZED_RE = re.compile(_SBY + r"base: Warning: Resizing cell port (.+?)(?: from (\d+) bits to (\d+) bits\.)?$")
-_DRIVERS_RE = re.compile(_SBY + r"base: Warning: multiple conflicting drivers for (.+?)(?: \[\d+\])?:$")
+_DRIVERS_RE = re.compile(_SBY + r"base: Warning: multiple conflicting drivers for (.+?)(?: \[\d+\])?:?$")
 _READ_RE = re.compile(_SBY + r"base: finished \(returncode=0\)$")
 _ASSUME_STEP_RE = re.compile(_SBY + r"engine_0(?:\.basecase)?: ##\s+\d+:\d\d:\d\d\s+"
                              r"(?:Checking assumptions in step (\d+)\.\.|(Assumptions are unsatisfiable!))$")
@@ -236,7 +237,8 @@ def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None,
 
 def check_path(rel: str) -> str:
     """rel as a plain workspace path for a design file, or ValueError."""
-    if not _SAFE_PATH.fullmatch(rel):
+    # A warning about it must fit in a line that is not cut (MAX_LINE_CHARS).
+    if len(rel) > 400 or not _SAFE_PATH.fullmatch(rel):
         raise ValueError(f"not a plain relative path to a .v/.sv/.vh/.svh file: {rel!r}")
     if PurePosixPath(rel).parts[0] == "build":
         raise ValueError(f"design files may not be under build/: {rel}")
@@ -259,7 +261,7 @@ class SbyParser:
     guessed at, and how far smtbmc found the assumptions satisfiable."""
 
     MAX_ITEMS = 200  # per list
-    MAX_GUESSES = 20_000  # names and ports in all; more is refused, not ignored
+    MAX_GUESSES = 5_000  # names and ports in all; more is refused, not ignored
 
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
@@ -403,7 +405,7 @@ def _clocks(module: dict) -> list[str]:
         bits, first = nets[net]["bits"], nets[net].get("offset", 0)
         for i, bit in enumerate(bits):
             names.setdefault(bit, net if len(bits) == 1 else f"{net}[{first + i}]")
-    return sorted(edge + str(names.get(bit, bit if bit == "$global_clock" else f"a constant ({bit})"))
+    return sorted(edge + str(names.get(bit, bit if bit == "$global_clock" else f"a constant ({bit})"))[:120]
                   for bit, edge in edges)
 
 
@@ -415,23 +417,27 @@ def _guesses(res: dict, modules: dict) -> list[Diagnostic]:
     An undeclared plain name, or a signal narrower than its port, is legal Verilog and read
     as such; it counts in the modules between the assertions and the design (those that hold
     a property or have one below them), not inside the design itself."""
+    spans = defaultdict(list)  # by file: a module, its first and last line
+    for m, x in modules.items():
+        if s := _SPAN_RE.fullmatch(x["attributes"].get("src", "")):
+            spans[s.group(1)].append((m, int(s.group(2)), int(s.group(3))))
+
     def any_holds(ms: set[str], file: str | None, line: int | None) -> bool:
-        spans = (_SPAN_RE.fullmatch(modules[m]["attributes"].get("src", "")) for m in ms)
-        return line is not None and any(
-            s and s.group(1) == file and int(s.group(2)) <= line <= int(s.group(3)) for s in spans)
+        return line is not None and any(m in ms and a <= line <= b for m, a, b in spans.get(file, ()))
 
     checking = {m for m, x in modules.items() if any(_property(c) for c in x["cells"].values())}
     while above := {m for m, x in modules.items() if m not in checking
                     and any(c["type"] in checking for c in x["cells"].values())}:
         checking |= above
     design = set(modules) - checking
+    instances = {f"{m}.{c}": (m, c) for m, x in modules.items() for c in x["cells"]}
     diags = []
     for g in res["implicit"]:
         name, at = g["name"], (g["file"], g["line"])
         if "." in name:
             # A member of an interface is warned about too, before Yosys resolves it: its
             # wire then has the module's own place, not that of the expression.
-            wires = [x["netnames"][name]["attributes"].get("src") == x["attributes"].get("src")
+            wires = [x["netnames"][name]["attributes"].get("src") == x["attributes"].get("src") is not None
                      for x in modules.values() if name in x["netnames"]]
             if wires and all(wires):
                 continue
@@ -446,12 +452,13 @@ def _guesses(res: dict, modules: dict) -> list[Diagnostic]:
         diags.append(Diagnostic(severity="error", file=at[0], line=at[1], message=message))
     for g in res["resized"]:
         # "<module>.<instance>.<port>": any of the three may have a dot in it.
-        found = [(m, c) for m, x in modules.items() for c in x["cells"] if g["port"].startswith(f"{m}.{c}.")]
+        port = g["port"]
+        found = [instances[port[:i]] for i, ch in enumerate(port) if ch == "." and port[:i] in instances]
         if found and all(m in design for m, _ in found):
             continue
         file, line = None, None
         if found:
-            m, c = max(found, key=lambda mc: len(mc[0]) + len(mc[1]))
+            m, c = found[-1]
             file, line = _loc(modules[m]["cells"][c]["attributes"].get("src", ""))
         diags.append(Diagnostic(severity="error", file=file, line=line, message=(
             f"The signal on port {g['port']} has {g['bits'] or 'fewer'} bit(s), the port {g['width'] or 'more'}: "
@@ -467,21 +474,36 @@ def _guesses(res: dict, modules: dict) -> list[Diagnostic]:
     return diags
 
 
-def judge_read(res: dict, names: dict, props: dict, cfg: FormalCheckParams) -> Read:
-    """What the job's two JSON files (NAMES and PROPS) and Yosys's warnings say was read."""
-    top = props["modules"].get(cfg.top, {"cells": {}, "netnames": {}, "ports": {}})  # none if it has nothing
+def _properties(modules: dict, cfg: FormalCheckParams) -> Read:
+    """What PROPS, the flattened design, says there is to check."""
+    top = modules.get(cfg.top, {"cells": {}, "netnames": {}, "ports": {}})  # none if it has nothing
     kinds = [(kind, c) for c in top["cells"].values() if (kind := _property(c))]
-    read = Read(count={k: sum(kind == k for kind, _ in kinds) for k in ("assert", "assume", "cover")},
+    return Read(count={k: sum(kind == k for kind, _ in kinds) for k in ("assert", "assume", "cover")},
                 clocks=_clocks(top),
                 assumes=[c["attributes"].get("src", "") for kind, c in kinds if kind == "assume"])
+
+
+def read_design(run_dir: Path, res: dict, cfg: FormalCheckParams) -> Read:
+    """What Yosys read, from the job's two JSON files and Yosys's warnings (res), and whether
+    a PASS would mean anything. Without the files there is no PASS."""
+    def modules(file: str) -> dict:
+        return json.loads(read_beneath(run_dir, f"{WORK}/{file}", MAX_READ_BYTES).decode(errors="replace"))["modules"]
+
+    try:
+        read = _properties(modules(PROPS), cfg)
+        # Only for the warnings; the parsed PROPS is gone from memory by now.
+        judge = not res["too_many_guesses"] and (res["implicit"] or res["resized"] or res["drivers"])
+        guessed = _guesses(res, modules(NAMES)) if judge else []
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError, MemoryError) as exc:
+        return Read({}, [], [], problem=f"what Yosys read of {cfg.top} cannot be checked: {exc!r}")
     want, other = ("cover", "assert") if cfg.mode == "cover" else ("assert", "cover")
     if res["too_many_guesses"]:
         read.problem = f"more than {SbyParser.MAX_GUESSES} names in it are not declared"
-    elif diags := _guesses(res, names["modules"]):
-        read.diagnostics = diags
-        more = f" (and {len(diags) - 1} more like this)" if len(diags) > 1 else ""
-        where = f"{diags[0].file}:{diags[0].line}: " if diags[0].file else ""
-        read.problem = f"{where}{diags[0].message}{more}"
+    elif guessed:
+        read.diagnostics = guessed
+        more = f" (and {len(guessed) - 1} more like this)" if len(guessed) > 1 else ""
+        where = f"{guessed[0].file}:{guessed[0].line}: " if guessed[0].file else ""
+        read.problem = f"{where}{guessed[0].message}{more}"
     elif not read.count[want]:
         instead = (f" It has {read.count[other]} {other} statement(s): those need mode "
                    f"{'bmc or prove' if other == 'assert' else 'cover'}." if read.count[other] else "")
@@ -497,16 +519,6 @@ def judge_read(res: dict, names: dict, props: dict, cfg: FormalCheckParams) -> R
             "together on every step, which the hardware does not do. Check one clock at a time: a top module "
             "whose assertions depend on one clock and edge, with the signals from the other side as inputs.")
     return read
-
-
-def read_design(run_dir: Path, res: dict, cfg: FormalCheckParams) -> Read:
-    """judge_read on the files in the run directory. Without them there is no PASS."""
-    try:
-        names, props = (json.loads(read_beneath(run_dir, f"{WORK}/{f}", MAX_READ_BYTES).decode(errors="replace"))
-                        for f in (NAMES, PROPS))
-        return judge_read(res, names, props, cfg)
-    except (OSError, ValueError, LookupError) as exc:
-        return Read({}, [], [], problem=f"what Yosys read of {cfg.top} cannot be checked: {exc!r}")
 
 
 def memory_cap(cfg: "FormalCheckParams") -> int:
@@ -576,7 +588,7 @@ def _checked(cfg: FormalCheckParams, read: Read, assume_steps: int) -> str:
     if n := read.count["assume"]:
         text += f", under {n} assumption(s)"
         # A reached cover, or a BMC of the same steps, needs no more than the steps it looked at.
-        if cfg.mode == "prove" or (cfg.mode == "bmc" and assume_steps < cfg.depth):
+        if cfg.mode == "prove":
             text += f" checked for a contradiction only in the first {assume_steps} step(s)"
     return text
 
@@ -765,22 +777,26 @@ class FormalCheckAdapter(ToolAdapter):
             summary = f"Not a check of {cfg.top}: {read.problem}"
             diagnostics = read.diagnostics or [Diagnostic(severity="error", message=summary)]
         elif read is not None and res["assume_unsat"]:
+            passed, result = False, "ERROR"
             summary, diagnostics = contradiction(cfg, read, res["assume_step"])
         elif passed and cfg.engine.startswith("abc") and read is not None and read.count["assume"]:
             # abc does not look whether any input satisfies the assumptions; smtbmc does. A
             # FAIL needs no such check: its trace satisfies them.
-            yield f"[sby] {cfg.engine} passed; now checking that the assumptions do not contradict each other"
             second = SbyRun("assume.sby", MEMORY_CAP_BYTES)
-            limit = max(1, min(ASSUME_TIMEOUT_S, int(deadline - time.monotonic()) - 5))
-            job = sby_job(cfg, list(dict.fromkeys(cfg.files)), libdir, assume_timeout=limit)
-            await asyncio.to_thread((run_dir / second.job).write_text, job, encoding="utf-8")
-            try:
-                async with contextlib.aclosing(self._sby(second, run_dir, sby, prlimit, libdir, deadline)) as lines:
-                    async for line in lines:
-                        yield line
-            except (FileNotFoundError, SandboxError) as exc:
-                yield f"[sby] ERROR: {exc}"
-            run.last = second.last
+            limit = min(ASSUME_TIMEOUT_S, int(deadline - time.monotonic()) - 5)
+            if limit < 5:
+                yield f"[sby] {cfg.engine} passed; no time left to check the assumptions"
+            else:
+                yield f"[sby] {cfg.engine} passed; now checking that the assumptions do not contradict each other"
+                job = sby_job(cfg, list(dict.fromkeys(cfg.files)), libdir, assume_timeout=limit)
+                await asyncio.to_thread((run_dir / second.job).write_text, job, encoding="utf-8")
+                try:
+                    async with contextlib.aclosing(self._sby(second, run_dir, sby, prlimit, libdir, deadline)) as lines:
+                        async for line in lines:
+                            yield line
+                except (FileNotFoundError, SandboxError) as exc:
+                    yield f"[sby] ERROR: {exc}"
+                run.last = second.last
             # Steps are counted from 0, and the last one begun has no answer.
             assume_steps = second.parser.res["assume_step"]
             if verdict_is(second.parser.res, second.rc, "PASS"):
@@ -788,11 +804,12 @@ class FormalCheckAdapter(ToolAdapter):
             if second.parser.res["assume_unsat"]:
                 passed, result = False, "ERROR"
                 summary, diagnostics = contradiction(cfg, read, assume_steps)
-            elif not assume_steps:
+            elif not assume_steps or (cfg.mode == "bmc" and assume_steps < cfg.depth):
                 passed, result = False, "UNKNOWN"
                 summary = (f"No result for {cfg.top}: {cfg.engine} passed, but whether its "
-                           f"{read.count['assume']} assumption(s) contradict each other could not be checked, and "
-                           "if they do every assertion passes. Try mode cover, with a cover of what should happen.")
+                           f"{read.count['assume']} assumption(s) contradict each other could be checked in only "
+                           f"{assume_steps} of {cfg.depth} steps, and from where they do every assertion passes. "
+                           "Lower depth, or use mode cover with a cover of what should happen.")
             else:
                 _, summary = summary_for(res, cfg, rc, run.timed_out, read, assume_steps)
         if rc == landlock_exec.LANDLOCK_UNAVAILABLE and res["status"] is None:
@@ -842,7 +859,7 @@ class FormalCheckAdapter(ToolAdapter):
                 "failed_assertions": res["failed"], "unreached_covers": res["unreached"],
                 "counterexample": counterexample,
                 "properties": read.count if read is not None else None,
-                "clocks": read.clocks if read is not None else None,
+                "clocks": read.clocks[:64] if read is not None else None,
                 "assumptions_checked_steps": assume_steps if read is not None and read.count.get("assume") else None,
             },
         )
@@ -862,6 +879,9 @@ class FormalCheckAdapter(ToolAdapter):
         env["PATH"] = os.pathsep.join([str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"])
         env["HOME"] = str(run_dir / "out" / "home")
         env["TMPDIR"] = str(run_dir / "out" / "tmp")
+        # More threads are not faster here, and their stacks do not fit under the memory cap:
+        # Yosys then aborts on a large design.
+        env["YOSYS_MAX_THREADS"] = "1"
         proc = await spawn_contained(
             without_network(jailed(cmd, ro, [run_dir / "out", Path(os.devnull)])),
             cwd=str(run_dir),

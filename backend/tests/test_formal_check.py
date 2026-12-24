@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import textwrap
+import time
 from pathlib import Path
 
 import pytest
@@ -1264,6 +1265,7 @@ NAMES["counter"]["netnames"]["u.count"]["attributes"]["src"] = "rtl/counter.sv:8
     ("Warning: Resizing cell port counter.u.y from 1 bits to 8 bits.", 6, "port counter.u.y has 1 bit(s), the port 8"),
     ("Warning: Resizing cell port other.u.y from 1 bits to 8 bits.", None, "port other.u.y has 1 bit(s), the port 8"),
     ("Warning: Resizing cell port counter.u.y from 1 bits t", 6, "has fewer bit(s)"),  # a cut line
+    ("Warning: multiple conflicting drivers for counter.\\lev", None, "More than one driver on `counter.lev`"),  # cut
     ("Warning: multiple conflicting drivers for counter.\\level [3]:", None, "More than one driver on `counter.level`"),
     ("Warning: multiple conflicting drivers for counter.$rtl/counter.sv:9$add$2_Y:", 9, "More than one driver on the signal"),
     # Legal Verilog that Yosys reads as it is written:
@@ -1303,14 +1305,17 @@ STEPS = [f"engine_0: ##   0:00:00  Checking assumptions in step {i}.." for i in 
     ([*STEPS, "DONE (PASS, rc=0)"], 0, "passed", "under 1 assumption(s)"),
     ([*STEPS, "engine_0: ##   0:00:00  Assumptions are unsatisfiable!", "DONE (ERROR, rc=16)"], 16, "failed",
      "its 1 assumption(s) contradict each other (or the design) at step 3"),
-    ([*STEPS, "DONE (TIMEOUT, rc=8)"], 8, "passed", "checked for a contradiction only in the first 3 step(s)"),
-    ([STEPS[0], "DONE (TIMEOUT, rc=8)"], 8, "failed", "could not be checked"),
-    (["DONE (ERROR, rc=16)"], 16, "failed", "could not be checked"),
+    # A proof says how far it looked; a BMC of 5 steps needs all 5.
+    ([*STEPS, "DONE (TIMEOUT, rc=8)"], 8, {"prove": "passed", "bmc": "failed"},
+     {"prove": "checked for a contradiction only in the first 3 step(s)", "bmc": "checked in only 3 of 5 steps"}),
+    ([STEPS[0], "DONE (TIMEOUT, rc=8)"], 8, "failed", "checked in only 0 of 5 steps"),
+    (["DONE (ERROR, rc=16)"], 16, "failed", "checked in only 0 of 5 steps"),
     # Only smtbmc's own lines count.
     ([f"base: {STEPS[3]}", "engine_0: Checking assumptions in step 3..", "DONE (ERROR, rc=16)"], 16, "failed",
-     "could not be checked"),
+     "checked in only 0 of 5 steps"),
 ])
 def test_abc_passes_only_with_assumptions_that_can_hold(tmp_path, fake_sby, params, lines, rc, status, why):
+    status, why = (x[params["mode"]] if isinstance(x, dict) else x for x in (status, why))
     _counter(tmp_path)
     seen = fake_sby(FakeProc([PASS_OUT]), read_files(ASSUMING), FakeProc([_sby(READ, *lines)], rc=rc))
     out, res = run_formal(tmp_path, {**COUNTER_PARAMS, **params, "depth": 5})
@@ -1335,6 +1340,37 @@ def test_the_assumption_check_only_follows_an_abc_pass_and_fits_its_time(tmp_pat
     _, res = run_formal(tmp_path, {**COUNTER_PARAMS, **PDR})
     assert res.metadata["result"] == "FAIL" and "assume_cmd" not in seen
     assert formal_check.ASSUME_TIMEOUT_S < formal_check.SBY_TIMEOUT_S
+
+
+def test_no_assumption_check_is_started_without_time_for_it(tmp_path, fake_sby, monkeypatch):
+    _counter(tmp_path)
+    monkeypatch.setattr(formal_check, "RUN_TIMEOUT_S", 9)
+    seen = fake_sby(FakeProc([PASS_OUT]), read_files(ASSUMING))
+    _, res = run_formal(tmp_path, {**COUNTER_PARAMS, **PDR})
+    assert "assume_cmd" not in seen and seen["env"]["YOSYS_MAX_THREADS"] == "1"
+    assert res.status == "failed" and res.metadata["result"] == "UNKNOWN", res.summary
+
+
+def test_smtbmc_contradiction_is_an_error_whatever_sby_says(tmp_path, fake_sby):
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(READ, STEPS[0], "engine_0: ##   0:00:00  Assumptions are unsatisfiable!",
+                            "DONE (TIMEOUT, rc=8)")], rc=8), read_files(ASSUMING))
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    assert res.status == "failed" and res.metadata["result"] == "ERROR", res
+
+
+def test_many_guesses_in_a_large_design_are_judged_fast(tmp_path, fake_sby):
+    """5000 narrow ports on 5000 instances: not 25 million comparisons."""
+    _counter(tmp_path)
+    n = formal_check.SbyParser.MAX_GUESSES
+    names = {"counter": NAMES["counter"], "dut": module({f"g[{i}].v": _cell("leaf", {}) for i in range(n)},
+                                                         src="rtl/counter.sv:30.1-40.10"), "leaf": NAMES["leaf"]}
+    warnings = [f"base: Warning: Resizing cell port dut.g[{i}].v.d from 4 bits to 8 bits." for i in range(n)]
+    fake_sby(FakeProc([_sby(*warnings), PASS_OUT]), read_files(ONE_EACH, names))
+    start = time.monotonic()
+    _, res = run_formal(tmp_path, COUNTER_PARAMS)
+    assert res.status == "passed", res.summary
+    assert time.monotonic() - start < 3
 
 
 def test_smtbmc_contradiction_is_explained(tmp_path, fake_sby):
@@ -1406,6 +1442,26 @@ def test_real_assumption_that_becomes_impossible(tmp_path, params):
         endmodule
     """, **params)
     assert res.status == "failed" and "at step 3" in res.summary, res.summary
+
+
+@needs_sby
+def test_real_large_design_fits_in_the_memory_cap(tmp_path):
+    """8000 32-bit registers, each a module of its own. With a thread per core Yosys aborts."""
+    res = _real_text(tmp_path, "large", """
+        module reg32(input clk, input [31:0] d, output reg [31:0] q);
+          always @(posedge clk) q <= d + 1;
+        endmodule
+        module large(input clk, input [31:0] d);
+          wire [32*8001-1:0] w;
+          assign w[31:0] = d;
+          genvar g, h;
+          generate for (h = 0; h < 4; h = h + 1) begin : m for (g = 0; g < 2000; g = g + 1) begin : l
+            reg32 r(.clk(clk), .d(w[32*(h*2000+g) +: 32]), .q(w[32*(h*2000+g+1) +: 32]));
+          end end endgenerate
+          always @(posedge clk) assert (w[32*8000 +: 32] != 7);
+        endmodule
+    """, mode="bmc", depth=1)
+    assert res.status == "passed", res.summary
 
 
 @needs_sby
