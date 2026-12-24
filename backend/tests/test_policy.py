@@ -422,10 +422,9 @@ HDL_BYPASSES = {
     "fread": "initial r = $fread(mem, fd);",
     "fdisplayh": 'initial $fdisplayh(1, "x");',
     "getenv": 'initial s = $getenv("ANTHROPIC_API_KEY");',
-    "readmem_variable": "initial $readmemh(path, mem);",
-    # Not judged by the check of the parsed design either: a parameter can have another value
-    # there than in the build.
-    "readmem_parameter": 'parameter F = "rom.hex"; initial $readmemh(F, mem);',
+    # Only $readmem may have a name that is no literal.
+    "writemem_parameter": 'parameter F = "rom.hex"; initial $writememh(F, mem);',
+    "dumpfile_parameter": 'parameter F = "x.fst"; initial $dumpfile(F);',
     "readmem_macro_in_the_name": 'initial $readmemh("`P/x", mem);',
     "readmem_dollar_in_the_name": 'initial $readmemh("$HOME/x", mem);',
     "readmem_absolute": 'initial $readmemh("/etc/passwd", mem);',
@@ -462,6 +461,24 @@ HDL_BYPASSES = {
     "triple_quoted_string": 'initial $display("""\n/* """); import "DPI-C" function int f(string s); /* */',
     "triple_quoted_string_with_a_quote": 'initial $display(""" " /* """); import "DPI-C" function int f(string s); /* " */',
 }
+
+
+@pytest.mark.parametrize("source", ["X = " + "-" * 200_000 + "1\n", "X = " + "(" * 5_000 + ")" * 5_000,
+                                    "X = " + "+".join(["1"] * 50_000)])
+def test_python_that_is_nested_too_deeply_is_refused(source):
+    with pytest.raises(PolicyError, match="nested too deeply|syntax error"):
+        check_python_source("tb/test_a.py", source)
+
+
+@pytest.mark.parametrize("name", ["INIT", "{DIR, \"/rom.hex\"}", "(INIT)", "INIT /* rom.hex */", "\"rom.hex\""])
+def test_a_memory_file_may_have_its_name_from_a_parameter(name):
+    """The usual way to use one module for memories with different contents."""
+    check_hdl_source("rtl/rom.sv", f"""module rom #(parameter INIT = "rom.hex", DIR = "tb")
+        (input logic clk, output logic [7:0] q);
+        logic [7:0] mem [0:3];
+        initial $readmemh({name}, mem);
+        always_ff @(posedge clk) q <= mem[0];
+        endmodule""")
 
 
 @pytest.mark.parametrize("src", HDL_BYPASSES.values(), ids=HDL_BYPASSES.keys())

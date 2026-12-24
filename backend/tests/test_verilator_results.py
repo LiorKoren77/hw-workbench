@@ -16,7 +16,7 @@ from app.adapters.verilator_sim import VerilatorSimAdapter, _test_selection, una
 from app.agent import tools
 from app.models import Diagnostic
 from app.registry import registry
-from app.services import verilator_reports
+from app.services import testbench, verilator_reports
 from app.services.bsc_sources import record
 from app.services.run_service import RunService
 from app.services.tool_jail import MAX_LINE_BYTES
@@ -147,60 +147,20 @@ def test_build_error_diagnostic(tmp_path):
     assert "the first: rtl/a.sv:3: yyy" in summary and len(summary) < 450
 
 
-def test_clear_stale_outputs(tmp_path):
+def test_what_an_earlier_run_left_is_removed(tmp_path):
     tb = tmp_path / "tb"
-    (tb / "sim_build").mkdir(parents=True)
-    (tb / ".hidden").mkdir()
-    stale = [
-        tb / "results.xml",
-        tb / "coverage.info",
-        tb / "sim_build" / "coverage.dat",
-        tb / "sim_build" / "dump.fst",
-        tb / "sim_build" / "dump.fst.hier",
-        tb / "sim_build" / "Vtop.mk",
-        tb / "dump.vcd",
-    ]
-    keep = [
-        tb / "Makefile",
-        tb / "test_soc.py",
-        tb / "top.sv",
-        tb / ".hidden" / "keep.fst",
-        tmp_path / "outside.fst",
-    ]
+    for d in ("sub", ".hidden", "sim_build"):
+        (tb / d).mkdir(parents=True)
+    stale = [tb / "results.xml", tb / "coverage.info", tb / "coverage.dat", tb / "dump.vcd", tb / "sub/dump.fst",
+             tb / "sub/dump.fst.hier"]
+    keep = [tb / "Makefile", tb / "test_soc.py", tb / "top.sv", tb / ".hidden/keep.fst", tmp_path / "outside.fst",
+            tb / "sim_build/Vtop"]  # of a run by hand
     for f in stale + keep:
         f.write_text("x")
-    VerilatorSimAdapter()._clear_stale_outputs(tb)
-    assert not any(f.exists() for f in stale)
+    (tb / "link.fst").symlink_to(tmp_path / "outside.fst")
+    testbench.clear_outputs(tmp_path, "tb")
+    assert not any(f.exists() for f in stale) and not (tb / "link.fst").is_symlink()
     assert all(f.exists() for f in keep)
-    assert not (tb / "sim_build").exists()
-
-
-def test_the_old_build_is_removed_without_following_links(tmp_path):
-    outside = tmp_path / "outside"
-    (outside / "sub").mkdir(parents=True)
-    (outside / "keep.cpp").write_text("x")
-    (outside / "sub/keep.o").write_text("x")
-    kept = sorted(outside.rglob("*"))
-    tb = tmp_path / "ws/tb"
-    build = tb / "sim_build"
-    clear = VerilatorSimAdapter()._clear_stale_outputs
-
-    build.mkdir(parents=True)
-    (build / "sub").symlink_to(outside / "sub")
-    (build / "verilated.o").symlink_to(outside / "keep.cpp")
-    (build / "locked").mkdir(mode=0)  # what a testbench made unreadable goes too
-    clear(tb)
-    assert not os.path.lexists(build)
-    build.symlink_to(outside)
-    clear(tb)
-    assert not os.path.lexists(build)
-    build.symlink_to("nowhere")
-    clear(tb)
-    assert not os.path.lexists(build)
-    build.write_text("a file")
-    clear(tb)
-    assert not os.path.lexists(build)
-    assert sorted(outside.rglob("*")) == kept
 
 
 async def _no_problems(*args):
@@ -208,16 +168,21 @@ async def _no_problems(*args):
 
 
 def _run_with_fake_make(ws: Path, monkeypatch, make, prints="", **params):
-    """Run the adapter with make(tb_dir) in place of the real process, whose output is what the
-    Python expression `prints` gives. Returns the result; its log is in .metadata["log"]."""
+    """Run the adapter with make(copy of tb/) in place of the simulation, whose output is what the
+    Python expression `prints` gives, after a build that works. Returns the result; its log is in
+    .metadata["log"]."""
     (ws / "rtl").mkdir(exist_ok=True)
     (ws / "rtl/top.sv").write_text("")
     (ws / "tb").mkdir(exist_ok=True)
     (ws / "tb/Makefile").write_text("")
 
-    async def spawn(self, cmd):
-        make(ws / "tb")
-        cmd = [sys.executable, "-c", f"print({prints}, end='')"] if prints else ["true"]
+    async def spawn(self, stage, cmd, build, lib):
+        if build:
+            (stage.build / "Vtop").write_text("")
+            cmd = ["true"]
+        else:
+            make(stage.tb)
+            cmd = [sys.executable, "-c", f"print({prints}, end='')"] if prints else ["true"]
         return await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
 
     monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
@@ -232,8 +197,6 @@ def _run_with_fake_make(ws: Path, monkeypatch, make, prints="", **params):
 
 
 def _passing_build(tb: Path) -> None:
-    (tb / "sim_build").mkdir()
-    (tb / "sim_build/Vtop.mk").write_text("")
     _xml(tb, '<testcase name="a"/>')
 
 
@@ -263,30 +226,62 @@ def test_a_long_line_does_not_stop_the_server():
     assert time.monotonic() - start < 1  # it was 10 s
 
 
-@pytest.mark.parametrize(("build_dir", "status"), [("sim_build", "passed"), ("other", "failed")])
-def test_a_pass_needs_a_build_in_the_emptied_directory(tmp_path, monkeypatch, build_dir, status):
-    """A Makefile can still build elsewhere (`override SIM_BUILD`), where an older build may be."""
-    def make(tb):
-        assert not (tb / "sim_build").exists()
-        (tb / build_dir).mkdir(exist_ok=True)
-        (tb / build_dir / "Vtop.mk").write_text("")
-        _xml(tb, '<testcase name="a"/>')
-
+@pytest.mark.parametrize(("program", "code", "why"), [
+    ("Vtop", 0, None), (None, 0, "the build failed"), ("Vtop", 2, "the build failed"),
+    ("link", 0, "the build failed"), ("directory", 0, "the build failed")])
+def test_only_what_this_run_built_is_simulated(tmp_path, monkeypatch, program, code, why):
+    """A Makefile can build elsewhere (`override SIM_BUILD`), where an older build may be."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl/top.sv").write_text("")
     (tmp_path / "tb/sim_build").mkdir(parents=True)
-    (tmp_path / "tb/sim_build/Vtop.mk").write_text("")
-    res = _run_with_fake_make(tmp_path, monkeypatch, make)
-    assert res.status == status
-    assert ("SIM_BUILD" in res.summary) == (status == "failed")
+    (tmp_path / "tb/sim_build/Vtop").write_text("an old one")
+    (tmp_path / "tb/Makefile").write_text("")
+    _xml(tmp_path / "tb", '<testcase name="of_the_last_run"/>')
+    steps = []
+
+    async def spawn(self, stage, cmd, build, lib):
+        steps.append(build)
+        if build:
+            assert list(stage.build.iterdir()) == [] and not (stage.tb / "sim_build").exists()
+            vtop = stage.build / "Vtop"
+            if program == "Vtop":
+                vtop.write_text("")
+            elif program == "link":
+                vtop.symlink_to("/bin/true")
+            elif program == "directory":
+                vtop.mkdir()
+        else:
+            assert (stage.build / "Vtop").stat().st_mode & 0o777 == 0o700
+            _xml(stage.tb, '<testcase name="a"/>')
+        return await asyncio.create_subprocess_exec("sh", "-c", f"exit {code}", stdout=asyncio.subprocess.PIPE)
+
+    monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
+    monkeypatch.setattr(VerilatorSimAdapter, "_spawn_process", spawn)
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r", str(tmp_path), {"coverage": False})][-1]
+
+    res = asyncio.run(go())
+    assert steps == ([True] if why else [True, False])
+    assert res.status == ("failed" if why else "passed"), res.summary
+    assert (res.metadata["tests"] is None and why in res.summary) if why else "1/1 tests passed" in res.summary
+    assert list((tmp_path / "build/sim").iterdir()) == []  # nothing is left of the run
 
 
-def test_a_build_that_cannot_be_removed_fails_the_run(tmp_path, monkeypatch):
-    def refuse(self, tb_dir):
-        raise PermissionError(13, "Permission denied", str(tb_dir / "sim_build"))
+def test_a_makefile_without_the_rule_says_what_to_change():
+    diag = VerilatorSimAdapter._no_target("make: *** No rule to make target '/w/build/sim/r-1/sim_build/Vtop'.  Stop.")
+    assert diag.severity == "error" and "Remove SIM_BUILD" in diag.message
+    assert VerilatorSimAdapter._no_target("make: *** No rule to make target 'gen.v', needed by 'x'.  Stop.") is None
 
-    monkeypatch.setattr(VerilatorSimAdapter, "_clear_stale_outputs", refuse)
+
+def test_a_testbench_that_cannot_be_prepared_fails_the_run(tmp_path, monkeypatch):
+    def refuse(root, rel):
+        raise PermissionError(13, "Permission denied", f"{rel}/results.xml")
+
+    monkeypatch.setattr(verilator_sim, "clear_outputs", refuse)
     started = []
     res = _run_with_fake_make(tmp_path, monkeypatch, started.append)
-    assert res.status == "failed" and "Permission denied" in res.summary and "sim_build" in res.summary
+    assert res.status == "failed" and "Permission denied" in res.summary and "nothing was run" in res.summary
     assert started == []
 
 
@@ -295,13 +290,13 @@ def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, 
     """The thread goes on after a cancel: it must not delete files of the next run."""
     begun, done = threading.Event(), threading.Event()
 
-    def slow(self, tb_dir):
+    def slow(root, rel):
         begun.set()
         time.sleep(0.2)
         done.set()
 
     monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
-    monkeypatch.setattr(VerilatorSimAdapter, "_clear_stale_outputs", slow)
+    monkeypatch.setattr(verilator_sim, "clear_outputs", slow)
     (tmp_path / "tb").mkdir()
     (tmp_path / "tb/Makefile").write_text("")
 
@@ -398,7 +393,6 @@ def test_tests_that_fail_as_expected_are_not_counted_as_passed(tmp_path, monkeyp
     tests = res.metadata["tests"]
     assert (tests["total"], tests["passed"], tests["expected_failures"]) == (3, 1, 2)
     # A design can print such a line too.
-    shutil.rmtree(tmp_path / "tb/sim_build", ignore_errors=True)
     res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr("\n".join(lines[:2])))
     assert res.metadata["tests"]["passed"] == 0 and "0/1 tests passed, 1 FAILED AS EXPECTED: test_top.known_bug)" in res.summary
 
@@ -539,8 +533,6 @@ def test_read_coverage(tmp_path, monkeypatch):
 def test_a_simulation_of_out_of_date_verilog_is_refused_unless_the_user_forces_it(tmp_path, monkeypatch):
     def make(tb):
         started.append(tb)
-        (tb / "sim_build").mkdir()
-        (tb / "sim_build/Vtop.mk").write_text("")
         _xml(tb, '<testcase name="a"/>')
 
     started: list[Path] = []

@@ -3,7 +3,8 @@ import contextlib
 import os
 import re
 import shutil
-import tempfile
+import sys
+import threading
 from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -14,30 +15,45 @@ from pydantic import Field
 from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter, ToolParams
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
-from app.services.hdl_guard import bsc_verilog_lib, check_design
+from app.services.hdl_guard import bsc_verilog_lib, check_design, verilator_files
+from app.services.landlock_exec import LANDLOCK_UNAVAILABLE
 from app.services.rtl_files import include_dirs, verilog_files
 from app.services.sandbox import (
     SandboxError,
     kill_process_group,
     resolve_in_workspace,
     spawn_contained,
+    to_the_end,
     tool_env,
     without_network,
 )
+from app.services.testbench import (
+    BUILD_DIR,
+    SUBDIRS,
+    Copied,
+    Stage,
+    TestbenchError,
+    clear_outputs,
+    copy_testbench,
+    finish_build,
+    publish,
+)
 from app.services.tool_jail import (
     MAX_LINE_BYTES,
+    NoRunDirectory,
     cut,
     heavy_tool_slot,
+    jailed,
     read_lines,
-    remove_tree,
+    run_directory,
     to_thread_to_the_end,
 )
+from app.services.trace_table import trace_table
 from app.services.verilator_reports import (
     MAX_TEST_NAME_CHARS,
     parse_cocotb_results,
     read_coverage,
 )
-from app.services.waveform_slicer import slice_waveform_tail
 
 # A design can print any line. Matching takes time linear in its length only if the file name
 # cannot start with a space: the space before it could be divided in many ways otherwise.
@@ -85,7 +101,8 @@ def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
 
 
 class VerilatorSimParams(ToolParams):
-    tb_dir: str = Field(default="tb", description="Testbench directory under workspace")
+    tb_dir: str = Field(default="tb", description="Testbench directory under workspace. The simulation "
+                        "gets a copy of it and sees no other file of the workspace, except the design.")
     coverage: bool = Field(default=True, description="Enable Verilator code coverage")
     testcase: str | None = Field(
         default=None,
@@ -95,6 +112,12 @@ class VerilatorSimParams(ToolParams):
     allow_outdated: bool = Field(
         default=False, description=bsc_sources.ALLOW_OUTDATED, json_schema_extra=USER_ONLY
     )
+    allow_unchecked_python: bool = Field(
+        default=False, json_schema_extra=USER_ONLY,
+        description="Also run Python files of the testbench that the safety check refuses (they import os or "
+        "open files, for example). They still have no network and reach only the copy of the testbench.",
+    )
+
 
 @dataclass
 class WaveformPreview:
@@ -102,16 +125,13 @@ class WaveformPreview:
     table: str = ""  # ASCII table of the last timestamps; empty if slicing failed
     error: str = ""  # set when slicing failed
 
-WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
 
-# Where the testbench builds, under its directory. Passed on make's command line, so it also
-# replaces a SIM_BUILD set in the Makefile. Removed before every run: make and Verilator
-# compare file times, so they would reuse a build made from other files or with other flags.
-SIM_BUILD = "sim_build"
 # Switches Verilator's warnings off for bsc's output and library, and nothing else. It goes
 # before the sources in VERILOG_SOURCES, so it works with any testbench's Makefile.
 # verilator_lint uses it too. The guard does not need it: warnings do not stop its parse.
 BSC_WARNINGS_OFF = Path(__file__).resolve().with_name("bsc_generated.vlt")
+# Compiled into every simulation: see there.
+SIM_TMPFILE = Path(__file__).resolve().with_name("sim_tmpfile.cpp")
 # A path make passes on without splitting or expanding it: no space, $, quote, #, ...
 _MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
@@ -128,6 +148,16 @@ def sim_sources(tb_dir: Path) -> list[Path]:
 def unsafe_for_make(paths: list[Path]) -> list[str]:
     """Paths make would split or expand, so the build would not get them as checked."""
     return [str(p) for p in paths if not _MAKE_SAFE_PATH.fullmatch(str(p))]
+
+
+def _ccache_dir() -> Path | None:
+    """ccache's usual directory, made if it is missing; None if that is not possible."""
+    path = Path(os.environ.get("CCACHE_DIR") or Path.home() / ".cache" / "ccache")
+    try:
+        (path / "tmp").mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return path.resolve()
 
 
 def _test_selection(testcase: str | None) -> list[str]:
@@ -154,33 +184,35 @@ class VerilatorSimAdapter(ToolAdapter):
     async def run(
         self, run_id: str, workspace_dir: str, params: dict
     ) -> AsyncIterator[str | ToolRunResult]:
+        cfg = VerilatorSimParams.model_validate(params)
         # One heavy tool at a time: Verilator's C++ build can take hundreds of MB, and so can
         # bsc and the formal solvers, in a 1500 MB container shared with uvicorn.
         async with heavy_tool_slot:
-            # For the text of the design as it was checked. Not in the workspace: nobody else writes there.
-            with tempfile.TemporaryDirectory(prefix="verilator-sim-") as tmp:
-                async with contextlib.aclosing(self._run(run_id, workspace_dir, params, Path(tmp))) as items:
+            root = Path(workspace_dir).resolve()
+            try:
+                # New for every run: make and Verilator compare file times, so in an old one they
+                # would reuse a build made from other files or with other flags.
+                async with (
+                    run_directory(root, BUILD_DIR, run_id, SUBDIRS) as run_dir,
+                    contextlib.aclosing(self._run(run_id, root, cfg, Stage(run_dir))) as items,
+                ):
                     async for item in items:
                         yield item
+            except NoRunDirectory as exc:
+                yield f"[verilator] ERROR: {exc}"
+                yield self._failed_result(run_id, str(exc))
 
     async def _run(
-        self, run_id: str, workspace_dir: str, params: dict, tmp: Path
+        self, run_id: str, root: Path, cfg: VerilatorSimParams, stage: Stage
     ) -> AsyncIterator[str | ToolRunResult]:
-        cfg = VerilatorSimParams.model_validate(params)
         try:
-            tb_dir = resolve_in_workspace(Path(workspace_dir), cfg.tb_dir)
+            tb_dir = resolve_in_workspace(root, cfg.tb_dir)
         except SandboxError as exc:
             yield f"[verilator] ERROR: {exc}"
             yield self._failed_result(run_id, str(exc))
             return
         if not (tb_dir / "Makefile").is_file():
             msg = f"No Makefile found in {tb_dir}"
-            yield f"[verilator] ERROR: {msg}"
-            yield self._failed_result(run_id, msg)
-            return
-        if defines := _defines_of(tb_dir / "Makefile"):
-            msg = (f"The testbench's Makefile gives Verilator a macro ({defines}), which the design would not get: "
-                   "it is checked and put together before make runs. Put a `define in a header under rtl/.")
             yield f"[verilator] ERROR: {msg}"
             yield self._failed_result(run_id, msg)
             return
@@ -193,7 +225,6 @@ class VerilatorSimAdapter(ToolAdapter):
         # Check the files the build compiles, as Verilator parses them (with bsc's library
         # on the search path), before anything is compiled or run.
         lib = bsc_verilog_lib()
-        root = Path(workspace_dir).resolve()
         # Before Verilator reads them: its messages print lines of the files. The directories
         # first: one elsewhere is not even listed.
         outside = [d for d in (tb_dir.parent / "rtl", tb_dir.parent / "rtl_gen") if not d.resolve().is_relative_to(root)]
@@ -204,7 +235,7 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
         includes = include_dirs(root, tb_dir.parent)
-        unsafe = unsafe_for_make([*sources, *includes, BSC_WARNINGS_OFF, *([lib] if lib is not None else [])])
+        unsafe = unsafe_for_make([*sources, *includes, stage.run_dir, *([lib] if lib is not None else [])])
         if unsafe:
             msg = ("Rename these files (letters, digits and _ . + - only), so make gets "
                    "them as checked: " + ", ".join(unsafe[:8]))
@@ -221,8 +252,31 @@ class VerilatorSimAdapter(ToolAdapter):
             return
         for note in fresh.notes():
             yield f"[verilator] {note}"
+
+        yield f"[verilator] Copying and checking {tb_dir.relative_to(root)}/..."
+        try:
+            copied = await self._copy_testbench(root, tb_dir, cfg, stage)
+        except (OSError, TestbenchError) as exc:
+            msg = f"Could not prepare the testbench, so nothing was run: {exc}"
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+        for path, why in copied.left_out.items():
+            yield f"[verilator] LEFT OUT {path}: {why}"
+        if not (stage.tb / "Makefile").is_file():
+            msg = f"The Makefile in {tb_dir} is not a file of the workspace."
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+        if defines := _defines_of(stage.tb / "Makefile"):
+            msg = (f"The testbench's Makefile gives Verilator a macro ({defines}), which the design would not get: "
+                   "it is checked and put together before make runs. Put a `define in a header under rtl/.")
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
-        design = tmp / "design.sv"
+        design = stage.design / "design.sv"
         try:
             problems = await check_design(
                 root, tb_dir, sources, [lib] if lib is not None else None, includes, design
@@ -238,35 +292,62 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        by_name = await asyncio.to_thread(unambiguous, Path(workspace_dir), sources)
+        by_name = await asyncio.to_thread(unambiguous, root, sources)
+        for own in (BSC_WARNINGS_OFF, SIM_TMPFILE):
+            await asyncio.to_thread(shutil.copyfile, own, stage.design / own.name)
         cmd = [
             "make",
             "-C",
-            str(tb_dir),
+            str(stage.tb),
             "SIM=verilator",
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
-            # Exactly the text the guard checked, after the warning settings, and no directory
-            # to find more in; overrides the Makefile's variables.
-            f"VERILOG_SOURCES={BSC_WARNINGS_OFF} {design}",
+            # Exactly the text the guard checked, next to files of the app, and no directory to
+            # find more in; overrides the Makefile's variables.
+            f"VERILOG_SOURCES={stage.design / BSC_WARNINGS_OFF.name} {design} {stage.design / SIM_TMPFILE.name}",
             "VERILOG_INCLUDE_DIRS=",
-            f"SIM_BUILD={SIM_BUILD}",
+            f"SIM_BUILD={stage.build}",
         ]
         if lib is not None:
             # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
             cmd.append(f"BSC_VERILOG_LIB={lib}")
         cmd += _test_selection(cfg.testcase)
-        yield f"[verilator] Running: {' '.join(cmd)}"
 
+        diagnostics = DiagnosticList()
+        for path, why in copied.left_out.items():
+            diagnostics.add(Diagnostic(severity="warning", file=path, message=f"Left out of the simulation: {why}"))
+        expected = named = 0
+        expected_names: list[str] = []
+        rc, built = 0, False
         try:
-            await to_thread_to_the_end(self._clear_stale_outputs, tb_dir)
-        except OSError as exc:
-            msg = f"Could not remove the previous run's files, so nothing was run: {exc}"
-            yield f"[verilator] ERROR: {msg}"
-            yield self._failed_result(run_id, msg)
-            return
-        try:
-            proc = await self._spawn_process(cmd)
+            # Two steps, so that the simulation can change neither its program nor the compiler's
+            # cache, from which other runs take theirs. The second one finds the program up to date.
+            for build in (True, False):
+                step = [*cmd, f"{stage.build}/Vtop"] if build else cmd
+                yield f"[verilator] {'Building' if build else 'Running'}: {' '.join(step)}"
+                async with contextlib.aclosing(self._output(stage, step, build, lib)) as lines:
+                    async for line in lines:
+                        if isinstance(line, int):
+                            rc = line
+                            continue
+                        line = line.replace(str(stage.tb), str(tb_dir))  # tracebacks name the copy
+                        yield line
+                        if diag := self._parse_diagnostic(line, by_name) or (build and self._no_target(line)):
+                            diagnostics.add(diag)
+                        elif match := PASSED_RE.match(line):
+                            named += 1
+                            expected += bool(match.group(2))
+                            if match.group(2) and expected <= MAX_EXPECTED:
+                                expected_names.append(cut(match.group(1), MAX_TEST_NAME_CHARS))
+                if rc == LANDLOCK_UNAVAILABLE:
+                    msg = "This kernel has no Landlock, which every simulation runs under, so nothing was run."
+                    yield f"[verilator] ERROR: {msg}"
+                    yield self._failed_result(run_id, msg)
+                    return
+                if build:
+                    built = rc == 0 and await asyncio.to_thread(finish_build, stage)
+                if not built:
+                    break
         except SandboxError as exc:
             yield f"[verilator] ERROR: {exc}"
             yield self._failed_result(run_id, str(exc))
@@ -277,50 +358,19 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        diagnostics = DiagnosticList()
-        expected = named = 0
-        expected_names: list[str] = []
-        assert proc.stdout is not None
-        try:
-            async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
-                async for line in lines:
-                    yield line
-                    if diag := self._parse_diagnostic(line, by_name):
-                        diagnostics.add(diag)
-                    elif match := PASSED_RE.match(line):
-                        named += 1
-                        expected += bool(match.group(2))
-                        if match.group(2) and expected <= MAX_EXPECTED:
-                            expected_names.append(cut(match.group(1), MAX_TEST_NAME_CHARS))
-            rc = await proc.wait()
-        finally:
-            # On cancellation or an early close: the build and the simulation are gone
-            # before run() gives up heavy_tool_slot.
-            if proc.returncode is None:
-                await asyncio.shield(kill_process_group(proc))
-
-        tests = await asyncio.to_thread(parse_cocotb_results, tb_dir / "results.xml")
+        tests = await asyncio.to_thread(parse_cocotb_results, stage.tb / "results.xml")
         if tests is not None:
+            for failure in tests["failures"]:
+                failure["message"] = failure["message"].replace(str(stage.tb), str(tb_dir))
             expected = min(expected, tests["passed"])
             # The testbench or its Makefile can turn cocotb's log off, or give it another form.
             tests |= {"not_in_log": max(tests["passed"] - named, 0), "passed": tests["passed"] - expected,
                       "expected_failures": expected, "expected_failure_names": expected_names[:expected]}
-        if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
-            # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
-            msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
-                   "of older files. Remove SIM_BUILD from the Makefile and include cocotb's Makefile.sim.")
-            yield f"[verilator] ERROR: {msg}"
-            yield self._failed_result(run_id, msg)
-            return
 
         artifacts: dict[str, str] = {}
         waveform_table = ""
-        preview = await self._preview_waveform(tb_dir, tests)
+        preview = await self._preview_waveform(stage.tb, tests)
         if preview is not None:
-            try:
-                artifacts["fst"] = preview.path.relative_to(Path(workspace_dir).resolve()).as_posix()
-            except ValueError:
-                artifacts["fst"] = preview.path.name
             yield ""
             yield f"[pywellen] {preview.path.name}:"
             if preview.error:
@@ -331,58 +381,96 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         coverage, coverage_logs = (
-            await to_thread_to_the_end(read_coverage, tb_dir, root)
+            await to_thread_to_the_end(read_coverage, stage.tb, root)
             if (cfg.coverage and rc == 0)
             else (None, [])
         )
         for log_line in coverage_logs:
             yield log_line
 
+        for source in (stage.tb / "results.xml", stage.tb / "coverage.dat", preview and preview.path):
+            if source is None or not os.path.lexists(source):
+                continue
+            rel = f"{tb_dir.relative_to(root).as_posix()}/{source.name}"
+            try:
+                await to_thread_to_the_end(publish, stage, source, root, rel)
+            except (OSError, ValueError) as exc:
+                yield f"[verilator] Could not keep {rel}: {exc}"
+                continue
+            if preview and source == preview.path:
+                artifacts["fst"] = rel
+
         yield fresh.mark(self._build_result(
             run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage, cfg.testcase,
-            no_coverage=bool(coverage_logs) and coverage is None,
+            no_coverage=bool(coverage_logs) and coverage is None, left_out=list(copied.left_out), built=built,
         ))
 
-    def _clear_stale_outputs(self, tb_dir: Path) -> None:
-        # The whole build, also what a killed run left half written. A link is removed, not
-        # followed: what it points to may be outside the workspace.
-        build = tb_dir / SIM_BUILD
-        if build.is_symlink() or build.is_file():
-            build.unlink()
-        remove_tree(build)
-        if os.path.lexists(build):
-            raise OSError(f"cannot remove {build}")
-        # Remove outputs from a previous run so a failed run cannot report stale results.
-        (tb_dir / "results.xml").unlink(missing_ok=True)
-        (tb_dir / "coverage.info").unlink(missing_ok=True)  # written by earlier versions
-        for cov_dat in tb_dir.rglob("coverage.dat"):
-            cov_dat.unlink(missing_ok=True)
-        # Waveform dumps too, otherwise _preview_waveform would show an earlier run's.
-        for pattern in ("*.fst", "*.vcd", "*.fst.hier"):
-            for dump in tb_dir.rglob(pattern):
-                rel = dump.relative_to(tb_dir)
-                if any(part.startswith(".") for part in rel.parts[:-1]):
-                    continue
-                if dump.is_file() or dump.is_symlink():
-                    dump.unlink(missing_ok=True)
+    async def _copy_testbench(self, root: Path, tb_dir: Path, cfg: VerilatorSimParams, stage: Stage) -> Copied:
+        stop = threading.Event()
 
-    async def _spawn_process(self, cmd: list[str]) -> asyncio.subprocess.Process:
-        # Raises FileNotFoundError if the executable is missing, SandboxError if the
-        # run cannot be cut off from the network; run() reports both.
-        # No network: the testbench is Python the agent may have written.
+        def prepare() -> Copied:
+            rel = tb_dir.relative_to(root).as_posix()
+            clear_outputs(root, rel)
+            return copy_testbench(root, rel, stage.tb, cfg.allow_unchecked_python, stop)
+
+        return await to_thread_to_the_end(prepare, on_cancel=stop.set)
+
+    async def _output(self, stage: Stage, cmd: list[str], build: bool, lib: Path | None) -> AsyncIterator[str | int]:
+        """Run one step: its lines, and at the end its exit code. Closed early, it kills it."""
+        proc = await self._spawn_process(stage, cmd, build, lib)
+        try:
+            assert proc.stdout is not None
+            async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
+                async for line in lines:
+                    yield line
+            yield await proc.wait()
+        finally:
+            # Also after a normal exit: without a PID namespace (HW_SANDBOX_ALLOW_NETWORK=1) a
+            # child that it left behind could still write what is read next.
+            await to_the_end(kill_process_group(proc))
+
+    @staticmethod
+    def _no_target(line: str) -> Diagnostic | None:
+        """An `override SIM_BUILD`, or a Makefile without cocotb's rules."""
+        if not (line.startswith("make: *** No rule to make target") and "/Vtop'" in line):
+            return None
+        return Diagnostic(severity="error", message=(
+            "The Makefile has no rule for a simulation in the directory it is given. Remove SIM_BUILD from it "
+            "and include cocotb's Makefile.sim, as tb/Makefile does."))
+
+    async def _spawn_process(
+        self, stage: Stage, cmd: list[str], build: bool, lib: Path | None
+    ) -> asyncio.subprocess.Process:
+        # Raises FileNotFoundError if an executable is missing, SandboxError if the run cannot
+        # be cut off from the network; _run() reports both.
         # Own process group + minimal env (no API keys); killed by the run's process_scope.
         # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
         # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
         # command line it would replace the Makefile's own flags.
-        env = {**tool_env(), "EXTRA_ARGS": "--assert"}
-        # Every build starts empty (see SIM_BUILD), so without a cache each run compiles
-        # Verilator's runtime again (about a minute). ccache keeps objects by the content they
-        # are made from (compiler, flags, preprocessed source), never by file times.
-        # Verilator's makefile puts OBJCACHE in front of every C++ compile and sets the rest.
-        if shutil.which("ccache", path=env["PATH"]):
-            env |= {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M"}
+        env = {**tool_env(), "EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp),
+               "PWD": str(stage.tb)}
+        ro = [*verilator_files(), stage.design, *map(Path, dict.fromkeys((sys.prefix, sys.base_prefix)))]
+        rw = [stage.tb, stage.tmp, Path(os.devnull)]
+        cache = []
+        if build:
+            # The Makefile calls cocotb's tools with `python -m`, in the testbench's directory: a
+            # file there with the name of a module that they import would run now, before its time.
+            env["PYTHONSAFEPATH"] = "1"
+            ro += [lib] if lib is not None else []
+            rw.append(stage.build)
+            # Every build starts empty, so without a cache each run compiles Verilator's runtime
+            # again (about a minute). ccache keeps objects by the content they are made from
+            # (compiler, flags, preprocessed source), never by file times. Verilator's makefile
+            # puts OBJCACHE in front of every C++ compile and sets the rest.
+            if shutil.which("ccache", path=env["PATH"]) and (cache_dir := await asyncio.to_thread(_ccache_dir)):
+                env |= {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(cache_dir),
+                        "CCACHE_TEMPDIR": str(cache_dir / "tmp")}
+                cache.append(cache_dir)
+        else:
+            ro.append(stage.build)
         return await spawn_contained(
-            without_network(cmd),
+            without_network(jailed(cmd, ro, rw, cache)),
+            cwd=str(stage.tb),
             env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -419,26 +507,16 @@ class VerilatorSimAdapter(ToolAdapter):
             message=text,
         )
 
-    async def _preview_waveform(self, tb_dir: Path, tests: dict | None = None) -> WaveformPreview | None:
-        """The end of the first test that failed; without one, of the simulation."""
+    async def _preview_waveform(self, tb: Path, tests: dict | None = None) -> WaveformPreview | None:
+        """The end of the first test that failed; without one, of the simulation. tb: the copy of
+        the testbench, where the simulation has ended."""
         failure = tests["failures"][0] if tests and tests["failures"] else {}
-        fst = next(tb_dir.rglob("*.fst"), None)
+        fst = await asyncio.to_thread(
+            lambda: next((p for p in tb.rglob("*.fst") if p.is_file() and not p.is_symlink()), None))
         if fst is None:
             return None
-        try:
-            # Off the event loop: parsing a large FST would otherwise stall all HTTP/WS traffic.
-            table = await asyncio.wait_for(
-                asyncio.to_thread(slice_waveform_tail, fst, failed_test=failure.get("test"),
-                                  until_ns=failure.get("ended_at_ns")),
-                timeout=WAVEFORM_PREVIEW_TIMEOUT_S,
-            )
-            return WaveformPreview(path=fst, table=table)
-        except TimeoutError:
-            return WaveformPreview(
-                path=fst, error=f"timed out after {WAVEFORM_PREVIEW_TIMEOUT_S:g}s"
-            )
-        except Exception as exc:  # noqa: BLE001 - a waveform preview problem must not fail the whole run
-            return WaveformPreview(path=fst, error=str(exc))
+        table, error = await trace_table("tail", fst, [failure.get("test") or "", failure.get("ended_at_ns") or ""])
+        return WaveformPreview(path=fst, table=table or "", error=error or "")
 
     def _build_result(
         self,
@@ -451,6 +529,8 @@ class VerilatorSimAdapter(ToolAdapter):
         coverage: dict | None,
         testcase: str | None = None,
         no_coverage: bool = False,
+        left_out: list[str] | None = None,
+        built: bool = True,
     ) -> ToolRunResult:
         errors = diagnostics.counts["error"]
         failure_reason = first_error = None
@@ -458,7 +538,9 @@ class VerilatorSimAdapter(ToolAdapter):
             first = next(d for d in diagnostics.listed if d.severity == "error")
             place = f"{first.file}:{first.line}: " if first.file and first.line else f"{first.file}: " if first.file else ""
             first_error = f"{errors} error(s) in the output, the first: {cut(place + first.message, 300)}"
-        if tests is None:
+        if not built:
+            failure_reason = "the build failed, so no tests ran"
+        elif tests is None:
             failure_reason = "no tests ran (results.xml missing, unreadable or too large)"
         elif tests["total"] == 0:
             failure_reason = "no tests ran (" + (
@@ -492,6 +574,9 @@ class VerilatorSimAdapter(ToolAdapter):
                     parts.append(f"{pct:.1f}% {what} coverage" + (" by it" if only else ""))
         if no_coverage:
             parts.append("no coverage: see the log")
+        if left_out:
+            parts.append(f"{len(left_out)} file(s) of the testbench LEFT OUT, see the diagnostics: "
+                         + cut(", ".join(left_out[:5]), 300) + (", ..." if len(left_out) > 5 else ""))
         detail = f" ({', '.join(parts)})" if parts else ""
         if passed:
             summary = f"Simulation passed{detail}."

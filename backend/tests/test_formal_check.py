@@ -22,7 +22,13 @@ from app.adapters.formal_check import (
 )
 from app.agent import loop, policy
 from app.models import ToolRunResult
-from app.services import bsc_sources, landlock_exec, tool_jail, waveform_slicer
+from app.services import (
+    bsc_sources,
+    landlock_exec,
+    tool_jail,
+    trace_table,
+    waveform_slicer,
+)
 
 
 def _landlock_abi() -> int:
@@ -300,9 +306,10 @@ def fake_sby(monkeypatch, tmp_path):
             seen.setdefault("no_network", []).append(cmd)
             return cmd
 
-        monkeypatch.setattr(formal_check, "spawn_contained", spawn)
-        monkeypatch.setattr(formal_check, "without_network", no_network)
-        monkeypatch.setattr(formal_check, "kill_process_group", killed)
+        for module in (formal_check, trace_table):
+            monkeypatch.setattr(module, "spawn_contained", spawn)
+            monkeypatch.setattr(module, "without_network", no_network)
+            monkeypatch.setattr(module, "kill_process_group", killed)
         seen["sby"] = str(tools / "sby")
         return seen
 
@@ -1167,7 +1174,7 @@ def test_a_closed_simulation_is_killed_before_it_gives_up_the_slot(tmp_path, mon
     proc = FakeProc([b"compiling\n", None], hang=True)
     seen = {}
 
-    async def spawn(self, cmd):
+    async def spawn(self, stage, cmd, build, lib):
         return proc
 
     async def killed(p, grace=0):
@@ -1264,7 +1271,7 @@ def test_a_fail_shows_the_counterexample_from_a_jailed_slicer(tmp_path, fake_sby
     assert set(ro) <= {"/usr", formal_check.sys.prefix, str(Path(waveform_slicer.__file__).resolve()),
                        trace, "/etc/ld.so.cache"} and trace in ro
     assert rw == [os.devnull]
-    assert inner[:3] == ["/usr/bin/prlimit", f"--as={formal_check.TRACE_MEMORY_CAP_BYTES}", "--"]
+    assert inner[:3] == ["/usr/bin/prlimit", f"--as={trace_table.MEMORY_CAP_BYTES}", "--"]
     assert inner[-5:] == ["formal", trace, "counter", "10", "rst"]
     assert cmd in seen["no_network"]
     assert not {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"} & set(seen["slicer_env"])
@@ -1353,17 +1360,15 @@ def test_an_unreadable_trace_is_reported_not_fatal(tmp_path, fake_sby):
 
 def test_a_slow_slicer_is_killed(tmp_path, fake_sby, monkeypatch):
     _counter(tmp_path)
-    monkeypatch.setattr(formal_check, "TRACE_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(trace_table, "TIMEOUT_S", 0.3)
     seen = fake_sby(FakeProc([FAIL_WITH_TRACE], rc=2), {TRACE: CEX_VCD})
     slow = FakeProc([None], hang=True)
-    real = formal_check.spawn_contained
 
     async def spawn(cmd, **kw):
-        if str(Path(waveform_slicer.__file__).resolve()) in cmd:
-            return slow
-        return await real(cmd, **kw)
+        assert str(Path(waveform_slicer.__file__).resolve()) in cmd
+        return slow
 
-    monkeypatch.setattr(formal_check, "spawn_contained", spawn)
+    monkeypatch.setattr(trace_table, "spawn_contained", spawn)
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
     assert "longer than" in res.metadata["counterexample"]["error"] and seen.get("killed")
 
@@ -1502,7 +1507,7 @@ def test_an_smtbmc_proof_fail_shows_the_base_case_trace(tmp_path, fake_sby):
 
 
 def test_sby_and_slicer_together_fit_in_the_time_of_a_run():
-    assert formal_check.RUN_TIMEOUT_S + formal_check.TRACE_TIMEOUT_S < formal_check.FormalCheckAdapter.time_limit_s - 10
+    assert formal_check.RUN_TIMEOUT_S + trace_table.TIMEOUT_S < formal_check.FormalCheckAdapter.time_limit_s - 10
     assert formal_check.SBY_TIMEOUT_S < formal_check.RUN_TIMEOUT_S
 
 

@@ -643,7 +643,7 @@ def test_cocotb_sim_of_bsc_library_modules(tmp_path):
         async def reset(dut):
             for name in ("sized_enq", "sized_deq", "sized_clear", "loopy_enq", "loopy_deq",
                          "loopy_clear", "regs_upd", "mem_a_put", "mem_b_put"):
-                getattr(dut, "EN_" + name).value = 0
+                dut["EN_" + name].value = 0
             dut.RST_N.value = 0
             dut.RST_N_rstB.value = 0
             cocotb.start_soon(Clock(dut.CLK, 10, unit="ns").start())
@@ -697,14 +697,14 @@ def test_cocotb_sim_of_bsc_library_modules(tmp_path):
             for write in (1, 0):  # each port writes its word, then reads the other port's
                 for (clk, port, own, value), (_, _, other, expected) in zip(ports, ports[::-1], strict=True):
                     await FallingEdge(clk)
-                    getattr(dut, f"mem_{port}_put_write").value = write
-                    getattr(dut, f"mem_{port}_put_address").value = own if write else other
-                    getattr(dut, f"mem_{port}_put_datain").value = value
-                    getattr(dut, f"EN_mem_{port}_put").value = 1
+                    dut[f"mem_{port}_put_write"].value = write
+                    dut[f"mem_{port}_put_address"].value = own if write else other
+                    dut[f"mem_{port}_put_datain"].value = value
+                    dut[f"EN_mem_{port}_put"].value = 1
                     await FallingEdge(clk)
-                    getattr(dut, f"EN_mem_{port}_put").value = 0
+                    dut[f"EN_mem_{port}_put"].value = 0
                     if not write:
-                        assert getattr(dut, f"mem_{port}_read").value == expected
+                        assert dut[f"mem_{port}_read"].value == expected
     """)
     res, log = _simulate(tmp_path, coverage=False)
     assert res.status == "passed", (res, log)

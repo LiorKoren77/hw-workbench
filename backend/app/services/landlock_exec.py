@@ -1,12 +1,14 @@
 """Run a command that can reach only the files it is given (Linux Landlock).
 
-    python -I landlock_exec.py [--ro PATH]... [--rw PATH]... -- CMD [ARG]...
+    python -I landlock_exec.py [--ro PATH]... [--rw PATH]... [--cache PATH]... -- CMD [ARG]...
 
 Landlock lets an unprivileged process give up filesystem access for itself and every
 process it starts. This wrapper allows reading (and running) files under each --ro path;
 under each --rw path, reading, writing, and creating or removing directories and regular
 files, but not running files nor making links, FIFOs, sockets or devices (a link made
-there could lead an unconfined reader elsewhere); and nothing else: no other file
+there could lead an unconfined reader elsewhere); under each --cache path, which nothing
+unconfined may read, also moving files between directories and making symbolic links, as
+ccache does; and nothing else: no other file
 anywhere can be read, written, created or deleted, /proc included (so a tool cannot read
 the server's environment through /proc/<pid>/environ). Landlock does not cover the mode, the
 times, the owner and the attributes of a file: a seccomp filter makes the calls that change them
@@ -70,6 +72,7 @@ _READ = EXECUTE | READ_FILE | READ_DIR
 # No EXECUTE, MAKE_SYM, MAKE_FIFO, MAKE_SOCK, MAKE_CHAR, MAKE_BLOCK, IOCTL_DEV, and no
 # REFER (so nothing is linked or renamed in from another directory).
 _WRITE = READ_FILE | READ_DIR | WRITE_FILE | REMOVE_DIR | REMOVE_FILE | MAKE_DIR | MAKE_REG | TRUNCATE
+_RIGHTS = {"--ro": _READ, "--rw": _WRITE, "--cache": _WRITE | REFER | MAKE_SYM}
 
 
 class _RulesetAttr(ctypes.Structure):
@@ -95,8 +98,8 @@ def _fail(msg: str, code: int = LANDLOCK_UNAVAILABLE) -> None:
     sys.exit(code)
 
 
-def restrict(ro: list[str], rw: list[str]) -> int:
-    """Confine this process to ro (read) and rw (read and write). Returns the ABI version."""
+def restrict(paths: list[tuple[str, str]]) -> int:
+    """Confine this process to these paths, each after its flag (_RIGHTS). Returns the ABI version."""
     nums = _SYS.get(os.uname().machine)
     if nums is None:
         _fail(f"unsupported machine {os.uname().machine}")
@@ -116,19 +119,18 @@ def restrict(ro: list[str], rw: list[str]) -> int:
     if ruleset < 0:
         _fail(f"landlock_create_ruleset failed (errno {ctypes.get_errno()})")
     try:
-        for paths, rights in ((ro, _READ), (rw, _WRITE)):
-            for path in paths:
-                fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
-                try:
-                    allowed = rights & handled
-                    if not stat.S_ISDIR(os.fstat(fd).st_mode):
-                        allowed &= _FILE_RIGHTS
-                    rule = _PathBeneath(allowed, fd)
-                    if libc.syscall(ctypes.c_long(add), ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH),
-                                    ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
-                        _fail(f"landlock_add_rule failed for {path} (errno {ctypes.get_errno()})", 1)
-                finally:
-                    os.close(fd)
+        for flag, path in paths:
+            fd = os.open(path, os.O_PATH | os.O_CLOEXEC)
+            try:
+                allowed = _RIGHTS[flag] & handled
+                if not stat.S_ISDIR(os.fstat(fd).st_mode):
+                    allowed &= _FILE_RIGHTS
+                rule = _PathBeneath(allowed, fd)
+                if libc.syscall(ctypes.c_long(add), ctypes.c_int(ruleset), ctypes.c_int(_RULE_PATH_BENEATH),
+                                ctypes.byref(rule), ctypes.c_uint32(0)) != 0:
+                    _fail(f"landlock_add_rule failed for {path} (errno {ctypes.get_errno()})", 1)
+            finally:
+                os.close(fd)
         if libc.prctl(ctypes.c_int(_PR_SET_NO_NEW_PRIVS), ctypes.c_ulong(1), ctypes.c_ulong(0),
                       ctypes.c_ulong(0), ctypes.c_ulong(0)) != 0:
             _fail(f"prctl(NO_NEW_PRIVS) failed (errno {ctypes.get_errno()})", 1)
@@ -161,12 +163,11 @@ def keep_metadata() -> None:
 
 
 def main(argv: list[str]) -> None:
-    ro: list[str] = []
-    rw: list[str] = []
+    paths: list[tuple[str, str]] = []
     i = 0
     while i < len(argv) and argv[i] != "--":
-        if argv[i] in ("--ro", "--rw") and i + 1 < len(argv):
-            (ro if argv[i] == "--ro" else rw).append(argv[i + 1])
+        if argv[i] in _RIGHTS and i + 1 < len(argv):
+            paths.append((argv[i], argv[i + 1]))
             i += 2
         else:
             _fail(f"bad argument {argv[i]!r}", 2)
@@ -174,7 +175,7 @@ def main(argv: list[str]) -> None:
     if not cmd:
         _fail("no command given", 2)
     try:
-        restrict(ro, rw)
+        restrict(paths)
     except OSError as exc:
         _fail(f"cannot open a path to allow: {exc}", 1)
     keep_metadata()

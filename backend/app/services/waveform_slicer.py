@@ -223,13 +223,17 @@ def slice_formal_trace(
 
 
 def _main(argv: list[str]) -> int:
-    """formal <trace.vcd> <top> <mark step or -> [signal ...]: print the table."""
-    if len(argv) < 4 or argv[0] != "formal":
-        print("usage: waveform_slicer.py formal <trace.vcd> <top> <step|-> [signal ...]")
+    """Print the table of slice_formal_trace or slice_waveform_tail."""
+    if len(argv) < 4 or argv[0] not in ("formal", "tail"):
+        print("usage: waveform_slicer.py formal <trace.vcd> <top> <step|-> [signal ...]\n"
+              "       waveform_slicer.py tail <wave.fst> <failed test or ''> <its end in ns or ''>")
         return 2
-    _, path, top, mark, *wanted = argv
+    kind, path, name, mark, *wanted = argv
     try:
-        print(slice_formal_trace(path, top, wanted, None if mark == "-" else int(mark)))
+        if kind == "formal":
+            print(slice_formal_trace(path, name, wanted, None if mark == "-" else int(mark)))
+        else:
+            print(slice_waveform_tail(path, failed_test=name or None, until_ns=mark or None))
     except Exception as exc:  # noqa: BLE001 - reported to the caller on stdout
         print(f"Cannot read the trace: {type(exc).__name__}: {exc}"[:500])
         return 1

@@ -14,7 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.services import hdl_guard, sandbox
+from app.services import hdl_guard, landlock_exec, sandbox
 from app.services.hdl_guard import (
     _const_text,
     _safe_relative,
@@ -68,6 +68,7 @@ def test_problems_in_xml_flags_nodes_and_file_names():
       <readmem loc="d,9,1,9,2"><varref name="path"/></readmem>
       <dumpctl loc="d,10,1,10,2"><const name="32'h0"/></dumpctl>
       <dumpctl loc="d,11,1,11,2"><const name="&quot;/tmp/d.vcd&quot;"/></dumpctl>
+      <writemem loc="d,12,1,12,2"><varref name="path"/></writemem>
     </module></netlist></verilator_xml>"""
     problems, read = problems_in_xml(io.StringIO(xml))
     assert read == ["rtl/top.sv"]
@@ -76,9 +77,10 @@ def test_problems_in_xml_flags_nodes_and_file_names():
     assert "rtl/top.sv:6: $c" in text
     assert "rtl/top.sv:7:" in text and "/etc/passwd" in text
     assert "rtl/top.sv:8:" not in text  # a relative literal is fine
-    assert "rtl/top.sv:9:" in text and "not a constant" in text
+    assert "rtl/top.sv:9:" not in text  # what a simulation can read is limited where it runs
     assert "rtl/top.sv:10:" not in text  # $dumpvars(0)
     assert "rtl/top.sv:11:" in text
+    assert "rtl/top.sv:12:" in text and "not a constant" in text
 
 
 # Each of these got $system past the old text scan (red team 2026-12). Here the text scan
@@ -353,16 +355,16 @@ def test_check_design_refuses_a_design_that_does_not_parse(tmp_path):
 
 def test_problems_in_xml_reads_a_file_node_by_its_first_argument_only():
     xml = """<x><netlist>
-      <readmem loc="d,1"/>
-      <readmem loc="d,2"><varref name="m"/><const name="&quot;rom.hex&quot;"/></readmem>
-      <readmem loc="d,3"><const name="&quot;rom.hex&quot;"/><const name="&quot;/etc/x&quot;"/></readmem>
-      <readmem loc="d,4"><cvtpackstring><const name="&quot;rom.hex&quot;"/></cvtpackstring></readmem>
+      <writemem loc="d,1"/>
+      <writemem loc="d,2"><varref name="m"/><const name="&quot;rom.hex&quot;"/></writemem>
+      <writemem loc="d,3"><const name="&quot;rom.hex&quot;"/><const name="&quot;/etc/x&quot;"/></writemem>
+      <writemem loc="d,4"><cvtpackstring><const name="&quot;rom.hex&quot;"/></cvtpackstring></writemem>
       <writemem loc="d,5"><const name="&quot;/etc/x&quot;"><systemt loc="d,6"/></const></writemem>
       <systemt loc="d,7,1"/><systemt loc="d,7,9"/><systemt/>
     </netlist><files><file id="d" filename="a.sv"/><file id="e" filename="&lt;built-in&gt;"/></files></x>"""
     problems, read = problems_in_xml(io.StringIO(xml))  # the file names come last here
     assert [p.split(" ")[0] + p.split(" ")[1] for p in problems] == [
-        "a.sv:1:$readmem", "a.sv:2:$readmem", "a.sv:4:$readmem", "a.sv:5:$writemem", "a.sv:6:$system",
+        "a.sv:1:$writemem", "a.sv:2:$writemem", "a.sv:4:$writemem", "a.sv:5:$writemem", "a.sv:6:$system",
         "a.sv:7:$system", "?:$system"]
     assert read == ["a.sv"]
 
@@ -725,7 +727,7 @@ def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=(), top="rtl/top.sv"):
         seen["lib_dirs"] = lib_dirs
         return []
 
-    async def spawn(self, cmd):
+    async def spawn(self, stage, cmd, build, lib):
         seen["cmd"] = cmd
         raise FileNotFoundError("make")
 
@@ -742,23 +744,24 @@ def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=(), top="rtl/top.sv"):
 
 def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     lib = Path("/opt/bsc/lib/Verilog")
-    from app.adapters.verilator_sim import BSC_WARNINGS_OFF
+    from app.adapters.verilator_sim import BSC_WARNINGS_OFF, SIM_TMPFILE
 
     seen = _capture_sim_cmd(tmp_path, monkeypatch, lib)
     ws = tmp_path.resolve()
     assert seen["sources"] == [str(ws / "rtl/top.sv"), str(ws / "rtl_gen/mkQ.v")]  # no dot file
     assert seen["lib_dirs"] == [lib]
-    # Before them only the app's own warning settings, which hold no RTL.
-    assert f"VERILOG_SOURCES={BSC_WARNINGS_OFF} {seen['checked']}" in seen["cmd"]
+    # Next to it only the app's own files, which hold no RTL.
+    design, run_dir = seen["checked"].parent, seen["checked"].parents[1]
+    assert f"VERILOG_SOURCES={design}/{BSC_WARNINGS_OFF.name} {seen['checked']} {design}/{SIM_TMPFILE.name}" in seen["cmd"]
     assert "VERILOG_INCLUDE_DIRS=" in seen["cmd"]
-    # Nothing that writes in the workspace can change it, and it is gone after the run.
-    assert not seen["checked"].is_relative_to(ws) and not seen["checked"].parent.exists()
+    # In the directory of this run, where no other tool can write, and which is gone after it.
+    assert run_dir.parent == ws / "build/sim" and not run_dir.exists()
     rules = [ln for ln in BSC_WARNINGS_OFF.read_text().splitlines() if ln and not ln.startswith("//")]
     assert rules[0] == "`verilator_config"
     assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "(/\*/|(?=rtl_gen))(rtl_gen|lib/Verilog)/\*\.v"', ln)
                for ln in rules[1:])
     assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
-    assert "SIM_BUILD=sim_build" in seen["cmd"]  # the directory that was emptied
+    assert f"SIM_BUILD={run_dir}/sim_build" in seen["cmd"] and seen["cmd"][-1] == f"{run_dir}/sim_build/Vtop"
 
 
 def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
@@ -767,27 +770,47 @@ def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
     assert not any(a.startswith("BSC_VERILOG_LIB") for a in seen["cmd"])
 
 
-@pytest.mark.parametrize(("ccache", "cache"), [
-    ("/usr/bin/ccache", {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M"}),
-    (None, {}),
-])
-def test_sim_turns_assertions_on_through_the_environment(monkeypatch, ccache, cache):
-    """In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command
-    line it would replace the Makefile's. ccache is used where it is installed."""
+@pytest.mark.parametrize("ccache", ["/usr/bin/ccache", None])
+def test_the_two_steps_of_a_simulation_reach_only_what_they_need(monkeypatch, tmp_path, ccache):
     from app.adapters import verilator_sim
+    from app.services.testbench import Stage
 
-    seen = {}
+    calls = []
 
     async def spawn(cmd, **kw):
-        seen.update(kw, cmd=cmd)
+        calls.append((cmd, kw))
 
+    stage, lib = Stage(tmp_path / "ws/build/sim/r-1"), Path("/opt/bsc/lib/Verilog")
     monkeypatch.setenv("SOME_API_KEY", "secret")
-    monkeypatch.setattr(verilator_sim, "without_network", lambda c: c)
+    monkeypatch.setenv("CCACHE_DIR", str(tmp_path / "cc"))
+    monkeypatch.setattr(verilator_sim, "without_network", lambda c: ["unshare", *c])
     monkeypatch.setattr(verilator_sim, "spawn_contained", spawn)
+    monkeypatch.setattr(verilator_sim, "verilator_files", lambda: [Path("/usr"), Path("/opt/verilator")])
     monkeypatch.setattr(verilator_sim.shutil, "which", lambda name, path=None: ccache)
-    asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(["make", "-C", "tb"]))
-    assert seen["cmd"] == ["make", "-C", "tb"]
-    assert seen["env"] == {**sandbox.tool_env(), "EXTRA_ARGS": "--assert"} | cache  # and still no secrets
+    for build in (True, False):
+        asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(stage, ["make", "-C", "tb"], build, lib))
+
+    def reach(cmd):
+        assert cmd[0] == "unshare" and cmd[3] == landlock_exec.__file__
+        jail, inner = cmd[4:cmd.index("--")], cmd[cmd.index("--") + 1:]
+        assert inner == ["make", "-C", "tb"]
+        return {flag: {p for f, p in zip(jail[::2], jail[1::2]) if f == flag} for flag in ("--ro", "--rw", "--cache")}
+
+    (build_cmd, build_kw), (run_cmd, run_kw) = calls
+    tools = {"/usr", "/opt/verilator", sys.prefix, sys.base_prefix}
+    own = {str(stage.tb), str(stage.tmp), "/dev/null"}
+    assert reach(build_cmd) == {"--ro": tools | {str(stage.design), str(lib)}, "--rw": own | {str(stage.build)},
+                                "--cache": {str(tmp_path / "cc")} if ccache else set()}
+    # The simulation can change neither its program nor the cache that the next build takes from.
+    assert reach(run_cmd) == {"--ro": tools | {str(stage.design), str(stage.build)}, "--rw": own, "--cache": set()}
+    # In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command line
+    # it would replace the Makefile's.
+    env = {**sandbox.tool_env(), "EXTRA_ARGS": "--assert", "HOME": str(stage.tmp), "TMPDIR": str(stage.tmp),
+           "PWD": str(stage.tb)}
+    cache = {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M", "CCACHE_DIR": str(tmp_path / "cc"),
+             "CCACHE_TEMPDIR": str(tmp_path / "cc/tmp")} if ccache else {}
+    assert build_kw["env"] == env | {"PYTHONSAFEPATH": "1"} | cache  # and still no secrets
+    assert run_kw["env"] == env
 
 
 def test_sim_refuses_a_source_name_make_would_split(tmp_path, monkeypatch):

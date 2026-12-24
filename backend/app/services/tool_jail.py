@@ -1,4 +1,4 @@
-"""Shared pieces for tools that run on files the agent wrote: bsc and SymbiYosys.
+"""Shared pieces for tools that run on files the agent wrote: bsc, SymbiYosys and simulations.
 
 Such a tool never reads the workspace. Its adapter reads the inputs itself (regular
 files, no links, size-capped), checks them, and copies those exact bytes into a new run
@@ -22,6 +22,7 @@ from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from app.services import landlock_exec
+from app.services.sandbox import to_the_end
 
 logger = logging.getLogger(__name__)
 
@@ -38,28 +39,16 @@ def cut(text: str, limit: int) -> str:
 
 
 async def to_thread_to_the_end(func: Callable, *args, on_cancel: Callable[[], None] | None = None):
-    """asyncio.to_thread, but a cancel (or several) is passed on only once func is done. A
+    """asyncio.to_thread, but a cancel is passed on only once func is done (to_the_end). A
     cancel does not stop the thread, and it must not work on the files or in the memory of the
     next run. on_cancel can tell func to stop early."""
-    task = asyncio.create_task(asyncio.to_thread(func, *args))
-    cancelled = None
-    while not task.done():
-        try:
-            await asyncio.wait([task])
-        except asyncio.CancelledError as exc:
-            cancelled = exc
-            if on_cancel is not None:
-                on_cancel()
-    error = task.exception()
-    if cancelled or error:
-        raise cancelled or error
-    return task.result()
+    return await to_the_end(asyncio.to_thread(func, *args), on_cancel)
 
 
-def jailed(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
-    """cmd under landlock_exec: it can read ro, write rw, and reach nothing else."""
+def jailed(cmd: list[str], ro: list[Path], rw: list[Path], cache: list[Path] | None = None) -> list[str]:
+    """cmd under landlock_exec: it can read ro, write rw and cache, and reach nothing else."""
     args = [sys.executable, "-I", landlock_exec.__file__]
-    for flag, paths in (("--ro", ro), ("--rw", rw)):
+    for flag, paths in (("--ro", ro), ("--rw", rw), ("--cache", cache or [])):
         for p in paths:
             args += [flag, str(p)]
     return [*args, "--", *cmd]
@@ -74,9 +63,13 @@ def no_symlink_between(root: Path, rel: str) -> bool:
     return True
 
 
-def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
-    """The bytes of a regular file, not following a link at its last component and never
-    blocking on a FIFO. Raises ValueError for anything else or a file over limit."""
+class TooLarge(ValueError):
+    """A file over the limit of the one that reads it."""
+
+
+def _open_regular(name: str, dir_fd: int | None) -> int:
+    """An fd of a regular file, not following a link at its last component and never blocking on
+    a FIFO. Raises ValueError for anything else."""
     shown = os.path.basename(name)
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, dir_fd=dir_fd)
@@ -85,14 +78,19 @@ def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
     if not stat.S_ISREG(os.fstat(fd).st_mode):  # before fdopen, which refuses a directory itself
         os.close(fd)
         raise ValueError(f"{shown}: not a regular file")
-    with os.fdopen(fd, "rb") as f:
+    return fd
+
+
+def read_regular(name: str, limit: int, dir_fd: int | None = None) -> bytes:
+    """The bytes of a regular file (_open_regular). Raises TooLarge for one over limit."""
+    with os.fdopen(_open_regular(name, dir_fd), "rb") as f:
         data = f.read(limit + 1)
     if len(data) > limit:
-        raise ValueError(f"{shown}: larger than {limit // 1024} KiB")
+        raise TooLarge(f"{os.path.basename(name)}: larger than {limit // 1024} KiB")
     return data
 
 
-def _parent_beneath(root: Path, rel: str) -> tuple[int, str]:
+def open_parent_beneath(root: Path, rel: str) -> tuple[int, str]:
     """(an fd of rel's directory, opened from root without following a link on the way;
     rel's last part). The caller closes the fd."""
     parts = Path(rel).parts
@@ -116,11 +114,29 @@ def _parent_beneath(root: Path, rel: str) -> tuple[int, str]:
 def read_beneath(root: Path, rel: str, limit: int) -> bytes:
     """read_regular for root/rel, opening every directory on the way without following a
     link, so no link (or one swapped in meanwhile) leads the read outside root."""
-    fd, name = _parent_beneath(root, rel)
+    fd, name = open_parent_beneath(root, rel)
     try:
         return read_regular(name, limit, dir_fd=fd)
     finally:
         os.close(fd)
+
+
+def copy_beneath(root: Path, rel: str, target: Path, limit: int) -> int:
+    """Copy root/rel, reached as read_beneath does, to the new file target, a piece at a time.
+    Returns its size. Raises TooLarge for one over limit."""
+    fd, name = open_parent_beneath(root, rel)
+    try:
+        source = _open_regular(name, fd)
+    finally:
+        os.close(fd)
+    size = 0
+    with os.fdopen(source, "rb") as f, target.open("xb") as out:
+        while piece := f.read(1024 * 1024):
+            size += len(piece)
+            if size > limit:
+                raise TooLarge(f"{name}: larger than {limit // 1024} KiB")
+            out.write(piece)
+    return size
 
 
 def is_temporary(name: str) -> bool:
@@ -133,7 +149,7 @@ def write_beneath(root: Path, rel: str, data: bytes) -> None:
     exist and be writable. The file has the old content or all of the new one, also when the
     write fails (disk full) or the server is killed in the middle, which can leave a
     temporary file behind (is_temporary)."""
-    fd, name = _parent_beneath(root, rel)
+    fd, name = open_parent_beneath(root, rel)
     tmp = f".{secrets.token_hex(8)}.tmp"
     try:
         mode = None
@@ -163,7 +179,7 @@ def write_beneath(root: Path, rel: str, data: bytes) -> None:
 def regular_size_beneath(root: Path, rel: str) -> int:
     """The size of root/rel, reached as read_beneath does; ValueError unless it is a
     regular file."""
-    fd, name = _parent_beneath(root, rel)
+    fd, name = open_parent_beneath(root, rel)
     try:
         try:
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)

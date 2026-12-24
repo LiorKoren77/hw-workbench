@@ -46,12 +46,13 @@ from pydantic import Field, model_validator
 from app.adapters.base import USER_ONLY, ToolAdapter, ToolParams
 from app.agent.policy import PolicyError, check_hdl_source
 from app.models import Diagnostic, Ident, ToolCapability, ToolRunResult
-from app.services import bsc_sources, landlock_exec, waveform_slicer
+from app.services import bsc_sources, landlock_exec
 from app.services.hdl_guard import bsc_home
 from app.services.sandbox import (
     SandboxError,
     kill_process_group,
     spawn_contained,
+    to_the_end,
     tool_env,
     without_network,
 )
@@ -65,6 +66,7 @@ from app.services.tool_jail import (
     run_directory,
     to_thread_to_the_end,
 )
+from app.services.trace_table import trace_table
 
 BUILD_DIR = "build/formal"
 WORK = "out/work"  # sby's work directory, relative to the run directory
@@ -79,7 +81,7 @@ MAX_READ_BYTES = 16 * 1024 * 1024
 # Nothing else heavy runs meanwhile: bsc, verilator_sim and this share heavy_tool_slot.
 MEMORY_CAP_BYTES = 768 * 1024 * 1024
 MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
-# sby, and then reading its trace, fit in ToolAdapter.time_limit_s.
+# sby, and then reading its trace (trace_table.TIMEOUT_S), fit in ToolAdapter.time_limit_s.
 RUN_TIMEOUT_S = 250.0
 SBY_TIMEOUT_S = 230  # sby stops its engines first and reports TIMEOUT
 ASSUME_TIMEOUT_S = 60  # the assumption check after an abc PASS, inside RUN_TIMEOUT_S too
@@ -141,14 +143,10 @@ _TRACE_RE = re.compile(r"counterexample trace(?: \[(basecase|induction)\])?: "
 # Any trace, a cover's too. The file with all of them has each one twice, as .vcd and as .yw.
 _ANY_TRACE_RE = re.compile(r"(?:counterexample |cover )?trace(?: \[(\w+)\])?: (?:" + re.escape(WORK) + r"/)?(\S+?)(?:\.\w+)?$")
 
-# Counterexample tables: the slicer runs as its own jailed process (waveform_slicer.__main__).
+# Counterexample tables: read by trace_table, in a process of its own.
 MAX_TRACE_SIGNALS = 16
 _SIGNAL_PATTERN = r"^[A-Za-z_][A-Za-z0-9_$]*(?:\.[A-Za-z_][A-Za-z0-9_$]*)*$"
 MAX_TRACE_BYTES = 64 * 1024 * 1024  # larger traces are not shown
-TRACE_MEMORY_CAP_BYTES = 512 * 1024 * 1024
-TRACE_TIMEOUT_S = 30.0  # after sby; RUN_TIMEOUT_S + this stays under ToolAdapter.time_limit_s
-MAX_TABLE_LINES = 40
-MAX_TABLE_CHARS = 4000
 
 
 class FormalCheckParams(ToolParams):
@@ -938,7 +936,7 @@ class FormalCheckAdapter(ToolAdapter):
             trace, induction = res["induction_trace"], True
         if trace is not None and not run.timed_out:
             mark = None if induction else first_fail_step(res)
-            table, error = await self._slice_trace(run_dir, trace, cfg, mark, prlimit)
+            table, error = await self._slice_trace(run_dir, trace, cfg, mark)
             counterexample = {"trace": trace, "induction": induction}
             yield ""
             if induction:
@@ -1015,66 +1013,25 @@ class FormalCheckAdapter(ToolAdapter):
         finally:
             # Also after a normal exit: without a PID namespace (HW_SANDBOX_ALLOW_NETWORK=1)
             # a child sby left behind could still be writing in the run directory.
-            await asyncio.shield(kill_process_group(proc))
+            await to_the_end(kill_process_group(proc))
             run.timed_out = out.timed_out
             run.rc = proc.returncode if proc.returncode is not None else -1
         if out.dropped:
             yield f"[sby] ({out.dropped} more output line(s) not shown)"
 
     async def _slice_trace(
-        self, run_dir: Path, rel: str, cfg: FormalCheckParams, mark: int | None, prlimit: str,
+        self, run_dir: Path, rel: str, cfg: FormalCheckParams, mark: int | None,
     ) -> tuple[str | None, str | None]:
         """(the counterexample table, or why there is none). sby has exited and its PID
-        namespace is gone, so nothing changes the run directory any more; the trace is read
-        by waveform_slicer in its own process, jailed like sby (read only the trace and the
-        toolchain, no network, an address-space cap, a timeout, capped output)."""
-        work = run_dir / WORK
+        namespace is gone, so nothing changes the run directory any more."""
         try:
             size = await to_thread_to_the_end(regular_size_beneath, run_dir, f"{WORK}/{rel}")
         except (OSError, ValueError) as exc:
             return None, str(exc)
         if size > MAX_TRACE_BYTES:
             return None, f"the trace is larger than {MAX_TRACE_BYTES // 2**20} MiB"
-        trace = work / rel
-        slicer = Path(waveform_slicer.__file__).resolve()
-        cmd = [prlimit, f"--as={TRACE_MEMORY_CAP_BYTES}", "--", sys.executable, "-I", "-B", str(slicer),
-               "formal", str(trace), cfg.top, "-" if mark is None else str(mark), *cfg.trace_signals]
-        ro = [Path("/usr"), Path(sys.prefix), slicer, trace]
-        ro += [p for p in (Path("/etc/ld.so.cache"),) if p.exists()]
-        env = {k: v for k, v in tool_env().items() if k not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV")}
-        try:
-            proc = await spawn_contained(
-                without_network(jailed(cmd, ro, [Path(os.devnull)])),
-                cwd=str(run_dir / "out"), env=env,
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
-            )
-        except (FileNotFoundError, SandboxError) as exc:
-            return None, str(exc)
-        out = CappedOutput(MAX_TABLE_LINES, MAX_TABLE_CHARS)
-        lines: list[str] = []
-        deadline = time.monotonic() + TRACE_TIMEOUT_S
-        try:
-            assert proc.stdout is not None
-            async with contextlib.aclosing(out.stream(proc.stdout, deadline)) as stream:
-                async for line in stream:
-                    lines.append(line)
-            if not out.timed_out:
-                try:
-                    await asyncio.wait_for(proc.wait(), max(0.0, deadline - time.monotonic()))
-                except TimeoutError:
-                    out.timed_out = True
-        finally:
-            await asyncio.shield(kill_process_group(proc))
-        if out.timed_out:
-            return None, f"reading the trace took longer than {TRACE_TIMEOUT_S:g} s"
-        if proc.returncode != 0:
-            why = next((ln for ln in lines if ln.strip()), f"exit code {proc.returncode}")
-            if proc.returncode == landlock_exec.LANDLOCK_UNAVAILABLE:
-                why = "this kernel has no Landlock"
-            return None, why[:500]
-        if out.dropped:
-            lines.append(f"({out.dropped} more line(s) not shown)")
-        return "\n".join(lines), None
+        args = [cfg.top, "-" if mark is None else str(mark), *cfg.trace_signals]
+        return await trace_table("formal", run_dir / WORK / rel, args)
 
     def _failed(self, run_id: str, msg: str) -> ToolRunResult:
         return ToolRunResult(

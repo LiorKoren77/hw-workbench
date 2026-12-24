@@ -33,44 +33,6 @@ def test_real_fst_tail():
     assert "0xc0de" in out and "more signal(s) not shown)" in lines[-1]
 
 
-def test_preview_runs_off_loop(monkeypatch, tmp_path):
-    asyncio.run(_test_preview_runs_off_loop(monkeypatch, tmp_path))
-
-
-async def _test_preview_runs_off_loop(monkeypatch, tmp_path):
-    import time
-
-    (tmp_path / "a.fst").write_bytes(b"x")
-    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **_: (time.sleep(0.3), "T")[1])
-    ticks = 0
-
-    async def ticker():
-        nonlocal ticks
-        while True:
-            await asyncio.sleep(0.01)
-            ticks += 1
-
-    t = asyncio.create_task(ticker())
-    prev = await VerilatorSimAdapter()._preview_waveform(tmp_path)
-    t.cancel()
-    assert prev.table == "T"
-    assert ticks >= 10
-
-
-def test_preview_timeout_is_error(monkeypatch, tmp_path):
-    asyncio.run(_test_preview_timeout_is_error(monkeypatch, tmp_path))
-
-
-async def _test_preview_timeout_is_error(monkeypatch, tmp_path):
-    import time
-
-    (tmp_path / "a.fst").write_bytes(b"x")
-    monkeypatch.setattr(verilator_sim, "WAVEFORM_PREVIEW_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **_: (time.sleep(0.3), "T")[1])
-    prev = await VerilatorSimAdapter()._preview_waveform(tmp_path)
-    assert "timed out" in prev.error
-
-
 def _svc():
     return RunService(registry=None)  # type: ignore[arg-type]
 
@@ -162,12 +124,24 @@ def test_a_value_wider_than_its_signal_is_cut_too(width):
 
 def test_the_first_failure_is_the_one_shown(monkeypatch, tmp_path):
     asked = []
-    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **kw: asked.append(kw) or "T")
+
+    async def table(kind, trace, args):
+        asked.append((kind, trace.name, *args))
+        return ("T", None) if len(asked) == 1 else (None, "too slow")
+
+    monkeypatch.setattr(verilator_sim, "trace_table", table)
     (tmp_path / "a.fst").write_bytes(b"x")
-    failures = [{"test": "b", "message": "", "ended_at_ns": "35.0"}, {"test": "c", "message": "", "ended_at_ns": "90.0"}]
-    for tests in ({"failures": failures}, {"failures": []}, None):
-        asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path, tests))
-    assert asked == [{"failed_test": "b", "until_ns": "35.0"}] + 2 * [{"failed_test": None, "until_ns": None}]
+    failures = [{"test": "b", "message": "", "ended_at_ns": "35.0"}, {"test": "c", "message": "", "ended_at_ns": None}]
+    got = [asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path, tests))
+           for tests in ({"failures": failures}, {"failures": failures[1:]}, {"failures": []}, None)]
+    assert asked == [("tail", "a.fst", "b", "35.0"), ("tail", "a.fst", "c", "")] + 2 * [("tail", "a.fst", "", "")]
+    assert (got[0].table, got[0].error, got[1].table, got[1].error) == ("T", "", "", "too slow")
+
+
+def test_a_link_with_the_name_of_a_waveform_is_not_read(tmp_path):
+    (tmp_path / "a.fst").symlink_to("/etc/passwd")
+    (tmp_path / "b.fst").mkdir()
+    assert asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path)) is None
 
 
 def test_prune_keeps_in_progress(monkeypatch):

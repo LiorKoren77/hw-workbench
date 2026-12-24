@@ -40,6 +40,7 @@ from app.services.landlock_exec import LANDLOCK_UNAVAILABLE
 from app.services.sandbox import (
     kill_process_group,
     spawn_contained,
+    to_the_end,
     tool_env,
     without_network,
 )
@@ -92,8 +93,9 @@ _FORBIDDEN = {
     "schdr": "`systemc_header", "scimp": "`systemc_imp_header", "scimphdr": "`systemc_imp_header",
     "scint": "`systemc_interface", "scctor": "`systemc_ctor", "scdtor": "`systemc_dtor",
 }
-# Nodes whose first argument is a file name: it must be a constant, relative path inside
-# the workspace.
+# Nodes whose first argument is a file name: a relative path inside the workspace. Only $readmem
+# may have one that is no constant. The value of a parameter here is not always that of the build,
+# which knows the top module: what a simulation can read is limited by where it runs (testbench.py).
 _FILE_NODES = {"readmem": "$readmem", "writemem": "$writemem"}
 _HEX_CONST = re.compile(r"\d+'h([0-9a-fA-F]+)")
 
@@ -200,6 +202,8 @@ class _DesignWalk:
             # argument is a file name; a non-constant one was refused by the source check.
             if _looks_like_text(text) and not _safe_relative(text):
                 self._add(loc, f"$dumpfile outside the workspace ({text!r})")
+        elif text is None and tag == "readmem":
+            return
         elif text is None or not _safe_relative(text):
             shown = repr(text) if text is not None else "not a constant"
             self._add(loc, f"{_FILE_NODES[tag]} file name must be a relative path inside the workspace ({shown})")
@@ -278,12 +282,16 @@ async def check_design(
 def verilator_jail(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
     """cmd, which can read only Verilator, ro and rw: its errors quote the files it reads. Give
     directories, not files: it lists the directory of a file before it opens it."""
+    return jailed(cmd, [*verilator_files(), *ro], [*rw, Path(os.devnull)])
+
+
+def verilator_files() -> list[Path]:
+    """What Verilator, a compiler and a shell read: what is in /usr, and the directory of a
+    Verilator that is installed elsewhere (<prefix>/bin/verilator)."""
     exe = shutil.which("verilator", path=tool_env()["PATH"])
     if exe is None:
         raise FileNotFoundError("verilator")
-    # Next to what is in /usr: the directory of an installation elsewhere (<prefix>/bin/verilator).
-    tools = [p for p in (Path("/usr"), Path("/etc/ld.so.cache"), Path(exe).resolve().parents[1]) if p.exists()]
-    return jailed(cmd, [*tools, *ro], [*rw, Path(os.devnull)])
+    return [p for p in (Path("/usr"), Path("/etc/ld.so.cache"), Path(exe).resolve().parents[1]) if p.exists()]
 
 
 async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path, max_bytes: int,
@@ -301,7 +309,7 @@ async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path,
         return [f"Verilator did not finish parsing the design within {PARSE_TIMEOUT_S:.0f}s."]
     finally:
         if proc.returncode is None:  # too slow, or this run was cancelled
-            await asyncio.shield(kill_process_group(proc))
+            await to_the_end(kill_process_group(proc))
     if proc.returncode == LANDLOCK_UNAVAILABLE:
         return [f"The design was not checked, so it was not run: {err.decode(errors='replace').strip()[-300:]}"]
     written = [stdout] if stdout else mdir.glob("*.xml")

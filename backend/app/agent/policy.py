@@ -9,8 +9,9 @@ tool log can steer them. These rules hold whatever the model asks for:
   on this machine when verilator_sim starts, and Verilator runs ``$system`` calls in RTL,
   so writes that could run commands, open host files or reach the network are refused.
 
-The scan is a guard rail, not a sandbox: the hard network block is
-``app.services.sandbox.without_network`` around every simulation.
+The scan is a guard rail, not a sandbox. Every simulation runs without a network
+(``app.services.sandbox.without_network``) and reaches only its own files
+(``app.services.testbench``), and there the Python files are checked again.
 """
 
 import ast
@@ -58,7 +59,7 @@ def check_readable(rel_path: str) -> None:
 # tests/test_policy.py walks the installed modules to keep that list complete.
 #
 # This remains a denylist over a very dynamic language. The real boundary is the
-# sandbox the simulation runs in (no network; ideally also no host filesystem).
+# sandbox the simulation runs in (no network, and no file but its own copy of the testbench).
 
 # Top-level modules a cocotb testbench may import.
 _ALLOWED_IMPORTS = frozenset({
@@ -255,12 +256,14 @@ def check_python_source(rel_path: str, source: str) -> None:
         # The bytes that go into the file: Python then follows an encoding line ("# coding: ...") as
         # it does when it imports the file. For a text it ignores that line, and sees other code.
         tree = ast.parse(source.encode("utf-8"), filename=rel_path)
+        problems = [f"line {line}: {why}" for line, why in _python_violations(tree)]
+    except (RecursionError, MemoryError) as exc:  # Python's parser raises either one
+        raise PolicyError(f"{rel_path}: nested too deeply to be checked.") from exc
     except SyntaxError as exc:
         raise PolicyError(f"{rel_path}: Python syntax error at line {exc.lineno}: {exc.msg}") from exc
     if "\r" in source.replace("\r\n", "\n"):
         # Python ends a line there, and the tools that count lines for the agent do not.
         raise PolicyError(f"{rel_path}: a carriage return that is not part of a line end (\\r\\n): remove it.")
-    problems = [f"line {line}: {why}" for line, why in _python_violations(tree)]
     if problems:
         raise PolicyError(
             f"{rel_path}: refused for safety ({'; '.join(problems[:5])}). Testbenches may import "
@@ -306,9 +309,13 @@ _HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"\$(?:" + _FILE_TASKS + r")\b"), "file I/O / environment system tasks", False),
     (re.compile(r"`include\b(?!\s*" + SAFE_PATH + ")"),
      "`include other than a relative \"path\" inside the workspace", True),
-    (re.compile(r"\$(?:(?:readmem|writemem)[bh]\b(?!\s*\(\s*" + SAFE_PATH + r")"
+    (re.compile(r"\$(?:writemem[bh]\b(?!\s*\(\s*" + SAFE_PATH + r")"
                 r"|dumpfile\b(?!\s*\(\s*" + SAFE_PATH + r"\s*\)))"),
-     "$readmem/$writemem/$dumpfile need a relative \"path\" literal inside the workspace", True),
+     "$writemem/$dumpfile need a relative \"path\" literal inside the workspace", True),
+    # Its name may be a parameter: a simulation and Yosys run where only their own files can be read
+    # (services/testbench.py, formal_check).
+    (re.compile(r"\$readmem[bh]\b\s*\(\s*(?=[\"`])(?!" + SAFE_PATH + r")"),
+     "$readmem needs a relative \"path\" inside the workspace, as a literal or in a parameter", True),
 ]
 # Lexing must agree with Verilator about where comments, strings and identifiers start and
 # end: if it does not, code can hide from the rules inside what the scan takes for a comment
