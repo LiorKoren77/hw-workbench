@@ -5,6 +5,8 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app.agent.agent_controller import router as agent_router
 from app.api.controller import router as runs_router
@@ -17,6 +19,33 @@ from app.registry import registry
 async def lifespan(_app: FastAPI):
     registry.discover_and_sync()
     yield
+
+
+class NoFraming:
+    """No other site may show an answer of this server in a frame: it could put the page, invisible,
+    under the visitor's mouse and lead their clicks to Run or Send. Those requests come from the
+    page itself, so require_trusted_caller lets them pass. Not only for the page: /docs can send
+    requests too. (Plain ASGI: the chat's stream goes through as it is.)"""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["Content-Security-Policy"] = "frame-ancestors 'none'"
+                headers["X-Frame-Options"] = "DENY"
+            await send(message)
+
+        await self.app(scope, receive, send_with_headers if scope["type"] == "http" else send)
+
+
+# The build gives every file under /assets a name that changes with its content. The other files
+# keep theirs, so the browser asks for them again at each visit: without this it may show the page
+# of before a deploy for days, against the new API.
+_KEEP = {"Cache-Control": "max-age=31536000, immutable"}
+_ASK_AGAIN = {"Cache-Control": "no-cache"}
 
 
 def mount_frontend(target_app: FastAPI, dist_dir: str | Path | None) -> bool:
@@ -34,9 +63,12 @@ def mount_frontend(target_app: FastAPI, dist_dir: str | Path | None) -> bool:
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path:
             candidate = (root / full_path).resolve()
+            is_asset = candidate.is_relative_to(root / "assets")
             if candidate.is_relative_to(root) and candidate.is_file():
-                return FileResponse(candidate)
-        return FileResponse(index_file)
+                return FileResponse(candidate, headers=_KEEP if is_asset else _ASK_AGAIN)
+            if is_asset:  # of an older build: the page in its place would be run as a script
+                raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(index_file, headers=_ASK_AGAIN)
 
     return True
 
@@ -53,6 +85,7 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(NoFraming)
 
 
 @app.get("/api/health")

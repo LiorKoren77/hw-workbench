@@ -41,6 +41,29 @@ def test_mount_frontend_serves_assets_spa_fallback_and_preserves_api(tmp_path):
         assert client.get("/ws/nonexistent").status_code == 404
 
 
+def test_a_new_build_is_seen_at_the_next_visit(tmp_path):
+    (tmp_path / "assets").mkdir()
+    for name in ("index.html", "favicon.svg", "assets/app-1a2b.js"):
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    test_app = FastAPI()
+    mount_frontend(test_app, tmp_path)
+
+    with TestClient(test_app) as client:
+        for path in ("/", "/index.html", "/some/client/route", "/favicon.svg"):
+            assert client.get(path).headers["cache-control"] == "no-cache", path
+        assert "immutable" in client.get("/assets/app-1a2b.js").headers["cache-control"]
+        # A script of the build before: the page must not come in its place, with status 200.
+        assert client.get("/assets/app-0000.js").status_code == 404
+
+
+def test_no_answer_can_be_shown_in_a_frame_of_another_site():
+    with TestClient(main_app) as client:
+        for path in ("/api/health", "/docs", "/api/nonexistent"):
+            headers = client.get(path).headers
+            assert headers["content-security-policy"] == "frame-ancestors 'none'", path
+            assert headers["x-frame-options"] == "DENY", path
+
+
 def test_mount_frontend_skips_missing_dir(tmp_path):
     test_app = FastAPI()
     assert mount_frontend(test_app, None) is False

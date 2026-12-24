@@ -8,7 +8,7 @@ COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 
 COPY frontend/ ./
-RUN npm test && npm run build
+RUN npm run lint && npm test && npm run build
 
 # --- Stage B: Build Verilator (>= 5.036 required by cocotb 2.1) ---
 FROM debian:bookworm-slim AS verilator-builder

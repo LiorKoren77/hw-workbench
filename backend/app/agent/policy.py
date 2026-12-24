@@ -547,9 +547,30 @@ _CONTENT_CHECKS = {
 }
 
 
+# Characters that change the order in which the text around them is shown ("Trojan Source"): with
+# them, a comment can look like code to the one who reads it, or an active assertion be only a
+# comment. The page shows them as marks (frontend/src/components/views/visibleText.ts, same list).
+_REORDERING = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def _check_reads_as_it_is(rel_path: str, code: str) -> None:
+    if found := _REORDERING.search(rel_path):
+        where = "its name"
+    elif found := _REORDERING.search(code):
+        where = f"line {code.count(chr(10), 0, found.start()) + 1}"
+    else:
+        return
+    raise PolicyError(
+        f"{rel_path!a}: refused for safety ({where} has the character U+{ord(found[0]):04X}, which changes the "
+        "order in which the text around it is shown, so that it reads as something else than it is). Remove "
+        "U+061C, U+200E, U+200F, U+202A to U+202E and U+2066 to U+2069."
+    )
+
+
 def check_write(rel_path: str, content: str) -> None:
     """Raise PolicyError if the agent may not write content to rel_path."""
     check_readable(rel_path)
     check = _CONTENT_CHECKS.get(PurePosixPath(rel_path).suffix.lower())
+    _check_reads_as_it_is(rel_path, content if check else "")
     if check:
         check(rel_path, content)
