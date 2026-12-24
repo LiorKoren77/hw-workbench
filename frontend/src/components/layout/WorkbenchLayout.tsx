@@ -2,7 +2,12 @@
 import { useRef, useState } from "react";
 import type { KeyboardEvent, PointerEvent, ReactNode } from "react";
 
+/** On a narrow screen only one side fits: the chat, or the files with the tools. */
+export type NarrowView = "chat" | "tools";
+
 interface Props {
+  narrowView: NarrowView;
+  onNarrowView: (view: NarrowView) => void;
   topLeft: ReactNode;
   bottomLeft: ReactNode;
   right: ReactNode;
@@ -12,7 +17,7 @@ const MIN_SHARE = 0.1;
 const MAX_SHARE = 0.9;
 const clamp = (v: number) => Math.min(MAX_SHARE, Math.max(MIN_SHARE, v));
 
-export function WorkbenchLayout({ topLeft, bottomLeft, right }: Props) {
+export function WorkbenchLayout({ narrowView, onNarrowView, topLeft, bottomLeft, right }: Props) {
   // Share of the left column's height taken by the top pane (0..1).
   const [topShare, setTopShare] = useState(0.5);
   const [dragging, setDragging] = useState(false);
@@ -39,7 +44,19 @@ export function WorkbenchLayout({ topLeft, bottomLeft, right }: Props) {
   };
 
   return (
-    <div className="workbench-grid">
+    <div className="workbench-grid" data-narrow-view={narrowView}>
+      <nav className="pane-switch" aria-label="Show">
+        {([["chat", "Agent"], ["tools", "Files and tools"]] as const).map(([view, label]) => (
+          <button
+            key={view}
+            className={view === narrowView ? "tab active" : "tab"}
+            aria-pressed={view === narrowView}
+            onClick={() => onNarrowView(view)}
+          >
+            {label}
+          </button>
+        ))}
+      </nav>
       <div
         className="left-column"
         ref={columnRef}

@@ -3,7 +3,8 @@ import { useCallback, useState } from "react";
 import { TopBar } from "./components/layout/TopBar";
 import { HelpSplash } from "./components/layout/HelpSplash";
 import { helpAlreadySeen, markHelpSeen } from "./components/layout/helpSeen";
-import { WorkbenchLayout } from "./components/layout/WorkbenchLayout";
+import { PaneBoundary } from "./components/layout/PaneBoundary";
+import { WorkbenchLayout, type NarrowView } from "./components/layout/WorkbenchLayout";
 import { ReadOnlyViewsPane } from "./components/views/ReadOnlyViewsPane";
 import { ToolsPane } from "./components/tools/ToolsPane";
 import { AgentChatPane } from "./components/chat/AgentChatPane";
@@ -11,6 +12,8 @@ import { AgentChatPane } from "./components/chat/AgentChatPane";
 export interface ExternalRunTrigger {
   runId: string;
   toolId: string;
+  /** The user clicked its badge; otherwise the agent has just started it. */
+  asked: boolean;
 }
 
 export default function App() {
@@ -18,6 +21,9 @@ export default function App() {
   const [externalRun, setExternalRun] = useState<ExternalRunTrigger | null>(
     null,
   );
+
+  // What a narrow screen shows; a wide one shows everything.
+  const [narrowView, setNarrowView] = useState<NarrowView>("chat");
 
   const [helpOpen, setHelpOpen] = useState(() => !helpAlreadySeen());
   // nonce makes picking the same example twice still refill the chat box
@@ -33,6 +39,7 @@ export default function App() {
   const pickPrompt = useCallback(
     (text: string) => {
       setDraft({ text, nonce: Date.now() });
+      setNarrowView("chat");
       closeHelp();
     },
     [closeHelp],
@@ -43,21 +50,39 @@ export default function App() {
   }, []);
 
   const handleRunStarted = useCallback((runId: string, toolId: string) => {
-    setExternalRun({ runId, toolId });
+    setExternalRun({ runId, toolId, asked: false });
+  }, []);
+
+  const handleShowRun = useCallback((runId: string, toolId: string) => {
+    setExternalRun({ runId, toolId, asked: true });
+    setNarrowView("tools");
   }, []);
 
   return (
     <div className="app-shell">
       <TopBar onHelp={() => setHelpOpen(true)} />
       <WorkbenchLayout
-        topLeft={<ReadOnlyViewsPane refreshToken={workspaceVersion} />}
-        bottomLeft={<ToolsPane externalRun={externalRun} />}
+        narrowView={narrowView}
+        onNarrowView={setNarrowView}
+        topLeft={
+          <PaneBoundary name="The explorer">
+            <ReadOnlyViewsPane refreshToken={workspaceVersion} />
+          </PaneBoundary>
+        }
+        bottomLeft={
+          <PaneBoundary name="The tools pane">
+            <ToolsPane externalRun={externalRun} />
+          </PaneBoundary>
+        }
         right={
-          <AgentChatPane
-            onRunStarted={handleRunStarted}
-            onWorkspaceChanged={handleWorkspaceChanged}
-            draft={draft}
-          />
+          <PaneBoundary name="The chat">
+            <AgentChatPane
+              onRunStarted={handleRunStarted}
+              onShowRun={handleShowRun}
+              onWorkspaceChanged={handleWorkspaceChanged}
+              draft={draft}
+            />
+          </PaneBoundary>
         }
       />
       {helpOpen && <HelpSplash onClose={closeHelp} onPickPrompt={pickPrompt} />}

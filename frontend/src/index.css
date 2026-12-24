@@ -3,7 +3,7 @@ body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; 
 
 /* Fixed-height tracks everywhere: the window height is the only thing that sets pane sizes.
    minmax(0, ...) stops content (folder tree, streaming logs) from resizing any pane. */
-.app-shell { display: flex; flex-direction: column; height: 100vh; }
+.app-shell { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
 .top-bar {
   display: flex; justify-content: space-between; align-items: center; flex: none;
   height: 36px; padding: 0 12px; background: #1c2128; border-bottom: 1px solid #2d333b;
@@ -16,8 +16,8 @@ body { font-family: system-ui, sans-serif; background: #121417; color: #e6edf3; 
 .top-bar-actions { display: flex; gap: 8px; }
 button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: pointer; }
 .top-bar-link:hover, .top-bar-link:focus-visible { border-color: #58a6ff; color: #58a6ff; outline: none; }
-.workbench-grid { display: grid; grid-template-columns: 2fr 1fr; grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
-.left-column { display: grid; min-height: 0; border-right: 1px solid #2d333b; }
+.workbench-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1; min-height: 0; }
+.left-column { display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; border-right: 1px solid #2d333b; }
 .left-top { overflow: hidden; min-height: 0; }
 .splitter { background: #2d333b; cursor: row-resize; touch-action: none; outline: none; }
 .splitter:hover, .splitter:focus-visible, .splitter.dragging { background: #58a6ff; }
@@ -25,10 +25,10 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 
 .pane-section, .chat-pane { display: flex; flex-direction: column; height: 100%; }
 .tab-bar, .pane-header {
-  display: flex; justify-content: space-between; align-items: center;
+  display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
   padding: 6px 10px; background: #1c2128; border-bottom: 1px solid #2d333b;
 }
-.tabs { display: flex; gap: 6px; }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; }
 .tab { background: transparent; color: #8b949e; border: none; padding: 4px 10px; cursor: pointer; }
 .tab.active { color: #e6edf3; border-bottom: 2px solid #58a6ff; }
 .run-btn { background: #238636; color: #fff; border: none; padding: 4px 12px; border-radius: 4px; cursor: pointer; }
@@ -36,6 +36,11 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 
 .log-console { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
 .log-output { flex: 1; min-height: 0; padding: 10px; font-family: monospace; font-size: 13px; overflow-y: auto; }
+.run-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 10px; border-bottom: 1px solid #2d333b; }
+.run-bar .tab { font-size: 12px; }
+.run-note { padding: 8px 10px; font-size: 13px; border-top: 1px solid #2d333b; background: #2b2411; color: #d29922; }
+.pane-error { padding: 12px; font-size: 14px; color: #f85149; }
+.pane-error .run-btn { margin-top: 10px; }
 .run-summary { padding: 8px 10px; font-size: 13px; border-top: 1px solid #2d333b; }
 .status-passed { background: #12261e; color: #3fb950; }
 .status-failed { background: #2c1619; color: #f85149; }
@@ -44,7 +49,7 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 .muted { color: #8b949e; font-size: 13px; }
 .msg { margin-bottom: 10px; font-size: 14px; line-height: 1.4; }
 .chat-input-row { display: flex; gap: 6px; padding: 10px; border-top: 1px solid #2d333b; }
-.chat-input-row input { flex: 1; background: #0d1117; color: #e6edf3; border: 1px solid #30363d; padding: 6px 10px; border-radius: 4px; }
+.chat-input-row input { flex: 1; min-width: 0; background: #0d1117; color: #e6edf3; border: 1px solid #30363d; padding: 6px 10px; border-radius: 4px; }
 .chat-input-row button { background: #1f6feb; color: #fff; border: none; padding: 6px 14px; border-radius: 4px; cursor: pointer; }
 
 .explorer-split { display: grid; grid-template-columns: 220px 1fr; gap: 10px; height: 100%; }
@@ -103,3 +108,17 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 }
 .help-prompt:hover, .help-prompt:focus-visible { border-color: #58a6ff; outline: none; }
 .help-footer { color: #8b949e; font-size: 12px; margin: 16px 0 0; }
+
+/* Narrow screens (phones, small tablets): one side at a time. The other one keeps its place and
+   its scroll position, and only is not visible. */
+.pane-switch { display: none; }
+@media (max-width: 959px) {
+  .pane-switch { display: flex; gap: 6px; padding: 4px 10px; background: #1c2128; border-bottom: 1px solid #2d333b; }
+  .workbench-grid { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
+  .left-column, .right-column { grid-area: 2 / 1; border-right: none; }
+  .workbench-grid[data-narrow-view="chat"] .left-column,
+  .workbench-grid[data-narrow-view="tools"] .right-column { visibility: hidden; }
+  .explorer-split { grid-template-columns: minmax(110px, 35%) minmax(0, 1fr); }
+  /* Below 16px, a phone zooms in when the field gets the focus. */
+  .chat-input-row input, .param-field input { font-size: 16px; }
+}

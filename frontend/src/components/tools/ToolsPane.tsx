@@ -4,6 +4,7 @@ import { useTools } from "../../hooks/useTools";
 import { useToolRun } from "../../hooks/useToolRun";
 import type { ToolInfo } from "../../types/workbench";
 import { LogConsole } from "./LogConsole";
+import { RunBar } from "./RunBar";
 import { ToolParamsBar } from "./ToolParamsBar";
 
 function buildTypedParams(
@@ -36,7 +37,7 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
   const [rawParamsByTool, setRawParamsByTool] = useState<
     Record<string, Record<string, string>>
   >({});
-  const { getSession, runTool, attachRun } = useToolRun();
+  const { getSession, runTool, attachRun, showRun } = useToolRun();
 
   // Whenever the agent starts a run (or user clicks a #runId badge in chat),
   // focus that tool's tab. Done during render when the prop changes, so React
@@ -48,16 +49,17 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
     setSelectedToolId(externalRun.toolId);
   }
 
-  // Streaming the run's logs over WebSocket is a real side effect, so it stays here.
+  // Following the run is a real side effect, so it stays here.
   useEffect(() => {
     if (!externalRun) return;
-    attachRun(externalRun.toolId, externalRun.runId);
+    attachRun(externalRun.toolId, externalRun.runId, externalRun.asked);
   }, [externalRun, attachRun]);
 
   const activeToolId = selectedToolId || tools[0]?.tool_id || "";
 
   const activeTool = tools.find((t) => t.tool_id === activeToolId);
   const activeSession = getSession(activeToolId);
+  const isRunning = Boolean(activeSession.user?.isRunning);
   const activeRawParams = rawParamsByTool[activeToolId] ?? {};
 
   const handleParamChange = (key: string, value: string) => {
@@ -84,7 +86,8 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
                 className={t.tool_id === activeToolId ? "tab active" : "tab"}
                 onClick={() => setSelectedToolId(t.tool_id)}
               >
-                {t.display_name} {session.isRunning ? "●" : ""}
+                {t.display_name}
+                {(session.user?.isRunning || session.agent?.isRunning) && <span> ●</span>}
               </button>
             );
           })}
@@ -98,10 +101,10 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
           </button>
           <button
             className="run-btn"
-            disabled={!activeToolId || activeSession.isRunning}
+            disabled={!activeToolId || isRunning}
             onClick={handleRun}
           >
-            {activeSession.isRunning ? "Running..." : "▶ Run"}
+            {isRunning ? "Running..." : "▶ Run"}
           </button>
         </div>
       </div>
@@ -117,12 +120,10 @@ export function ToolsPane({ externalRun }: ToolsPaneProps = {}) {
       {error ? (
         <div className="error-text">{error}</div>
       ) : (
-        <LogConsole
-          key={activeToolId}
-          logs={activeSession.logs}
-          result={activeSession.result}
-          isRunning={activeSession.isRunning}
-        />
+        <>
+          <RunBar session={activeSession} onShow={(owner) => showRun(activeToolId, owner)} />
+          <LogConsole key={`${activeToolId} ${activeSession.shown}`} run={activeSession[activeSession.shown]} />
+        </>
       )}
     </section>
   );

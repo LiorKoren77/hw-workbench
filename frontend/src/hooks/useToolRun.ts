@@ -1,108 +1,87 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { startToolRun, subscribeToRun } from "../services/apiClient";
-import type { ToolRunResult } from "../types/workbench";
+import { startToolRun } from "../services/apiClient";
+import { followRun, type RunView } from "./followRun";
 
+export type RunOwner = "user" | "agent";
+
+/** The last run of a tool that the user started, and the last one of the agent. They are kept
+ * apart, so that one is never taken for the other. */
 export interface ToolSession {
-  logs: string[];
-  result: ToolRunResult | null;
-  isRunning: boolean;
+  user?: RunView;
+  agent?: RunView;
+  shown: RunOwner;
 }
 
-const EMPTY_SESSION: ToolSession = {
-  logs: [],
-  result: null,
-  isRunning: false,
-};
+const EMPTY_SESSION: ToolSession = { shown: "user" };
+const NEW_RUN: RunView = { runId: null, logs: [], result: null, isRunning: true, note: null };
 
 export function useToolRun() {
   const [sessions, setSessions] = useState<Record<string, ToolSession>>({});
-  const socketsRef = useRef<Record<string, WebSocket>>({});
+  // What fills each place. Aborted when another run takes the place: its late answers are ignored.
+  const feedsRef = useRef<Record<string, { runId: string | null; controller: AbortController }>>({});
 
   useEffect(() => {
-    const sockets = socketsRef.current;
-    return () => {
-      Object.values(sockets).forEach((ws) => ws.close());
-    };
+    const feeds = feedsRef.current;
+    return () => Object.values(feeds).forEach((feed) => feed.controller.abort());
   }, []);
 
-  const updateSession = useCallback(
-    (toolId: string, updater: (prev: ToolSession) => ToolSession) => {
-      setSessions((prev) => ({
-        ...prev,
-        [toolId]: updater(prev[toolId] ?? EMPTY_SESSION),
-      }));
+  const updateSession = useCallback((toolId: string, change: (prev: ToolSession) => ToolSession) => {
+    setSessions((prev) => ({ ...prev, [toolId]: change(prev[toolId] ?? EMPTY_SESSION) }));
+  }, []);
+
+  /** Give the place to a new run. The returned update does nothing once the run has lost it. */
+  const takePlace = useCallback(
+    (toolId: string, owner: RunOwner, runId: string | null) => {
+      const place = `${owner} ${toolId}`;
+      feedsRef.current[place]?.controller.abort();
+      const controller = new AbortController();
+      feedsRef.current[place] = { runId, controller };
+      const { signal } = controller;
+      const update = (change: (prev: RunView) => RunView) => {
+        if (signal.aborted) return;
+        updateSession(toolId, (s) => ({ ...s, [owner]: change(s[owner] ?? NEW_RUN) }));
+      };
+      update(() => ({ ...NEW_RUN, runId }));
+      return { signal, update };
     },
-    []
+    [updateSession],
   );
 
+  const showRun = useCallback(
+    (toolId: string, owner: RunOwner) => updateSession(toolId, (s) => ({ ...s, shown: owner })),
+    [updateSession],
+  );
+
+  /** Follow a run of the agent. Unless the user asked for it, it is not shown in place of a run
+   * of the user that has not ended. */
   const attachRun = useCallback(
-    (toolId: string, runId: string) => {
-      socketsRef.current[toolId]?.close();
-
-      updateSession(toolId, () => ({
-        logs: [],
-        result: null,
-        isRunning: true,
-      }));
-
-      const ws = subscribeToRun(
-        runId,
-        (event) => {
-          if (socketsRef.current[toolId] !== ws) return;
-
-          if (event.type === "log") {
-            updateSession(toolId, (s) => ({
-              ...s,
-              logs: [...s.logs, event.line],
-            }));
-          } else if (event.type === "result") {
-            updateSession(toolId, (s) => ({
-              ...s,
-              result: event.data,
-              isRunning: false,
-            }));
-          }
-        },
-        () => {
-          // Only mark stopped if this WebSocket is still the active one for toolId
-          if (socketsRef.current[toolId] === ws) {
-            updateSession(toolId, (s) => ({ ...s, isRunning: false }));
-          }
-        }
-      );
-
-      socketsRef.current[toolId] = ws;
+    (toolId: string, runId: string, asked: boolean) => {
+      const feed = feedsRef.current[`agent ${toolId}`];
+      if (feed?.runId !== runId || feed.controller.signal.aborted) {
+        const { signal, update } = takePlace(toolId, "agent", runId);
+        void followRun(runId, update, signal);
+      }
+      updateSession(toolId, (s) => (asked || !s.user?.isRunning ? { ...s, shown: "agent" } : s));
     },
-    [updateSession]
+    [takePlace, updateSession],
   );
 
   const runTool = useCallback(
     async (toolId: string, params: Record<string, unknown> = {}) => {
-      socketsRef.current[toolId]?.close();
-      delete socketsRef.current[toolId];
-
-      updateSession(toolId, () => ({
-        logs: [],
-        result: null,
-        isRunning: true,
-      }));
-
+      const { signal, update } = takePlace(toolId, "user", null);
+      showRun(toolId, "user");
       try {
         const { run_id } = await startToolRun(toolId, params);
-        attachRun(toolId, run_id);
+        update((run) => ({ ...run, runId: run_id }));
+        if (!signal.aborted) await followRun(run_id, update, signal);
       } catch (err) {
-        updateSession(toolId, () => ({
-          logs: [`[error] ${(err as Error).message}`],
-          result: null,
-          isRunning: false,
-        }));
+        update((run) => ({ ...run, logs: [`[error] ${(err as Error).message}`], isRunning: false }));
       }
     },
-    [attachRun, updateSession]
+    [takePlace, showRun],
   );
 
-  const getSession = (toolId: string): ToolSession =>
-    sessions[toolId] ?? EMPTY_SESSION;
+  const getSession = (toolId: string): ToolSession => sessions[toolId] ?? EMPTY_SESSION;
 
-  return { getSession, runTool, attachRun };
+  return { getSession, runTool, attachRun, showRun };
 }

@@ -29,13 +29,15 @@ type ChatItem = {
 export interface AgentChatPaneProps {
   /** Optional hook: attach your existing /ws/runs/{runId} viewer when the agent starts an EDA run */
   onRunStarted?: (runId: string, toolId: string) => void;
+  /** Optional hook: the user clicked the badge of a run, to see its output */
+  onShowRun?: (runId: string, toolId: string) => void;
   /** Optional hook: re-fetch workspace file tree & open editor file after inline .sv/.py edits */
   onWorkspaceChanged?: () => void;
   /** Text to place in the input box (e.g. an example picked in the Help splash). */
   draft?: { text: string; nonce: number } | null;
 }
 
-export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: AgentChatPaneProps = {}) {
+export function AgentChatPane({ onRunStarted, onShowRun, onWorkspaceChanged, draft }: AgentChatPaneProps = {}) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [messages, setMessages] = useState<ChatItem[]>([
@@ -250,8 +252,8 @@ export function AgentChatPane({ onRunStarted, onWorkspaceChanged, draft }: Agent
                     </span>
                     {s.runId && (
                       <span
-                        style={{ marginLeft: 6, opacity: 0.75, cursor: onRunStarted ? "pointer" : "default" }}
-                        onClick={() => s.runId && onRunStarted?.(s.runId, s.tool)}
+                        style={{ marginLeft: 6, opacity: 0.75, cursor: onShowRun ? "pointer" : "default" }}
+                        onClick={() => s.runId && onShowRun?.(s.runId, s.tool)}
                         title="Click to view run output"
                       >
                         (#{s.runId})

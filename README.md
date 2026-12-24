@@ -14,6 +14,7 @@ A local web workbench for SoC design and verification: browse a Git-backed `work
 ./scripts/run_backend.sh            # needs OSS CAD Suite (Verilator) at ~/tools/oss-cad-suite
 cd frontend && npm install && npm run dev
 ./scripts/check_all.sh              # ruff + frontend typecheck/lint/tests
+(cd frontend && npm run build && npm run test:browser)   # the page in Chromium; first: npx playwright-core install --only-shell chromium
 ```
 
 The agent defaults to `AGENT_PROVIDER=anthropic`; sign in with `ant auth login` or set `ANTHROPIC_API_KEY`.
