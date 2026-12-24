@@ -54,10 +54,16 @@ class LLMSession(ABC):
     """One conversation with a model: call step() until it stops asking for tools."""
 
     @abstractmethod
-    async def step(self) -> StepResponse: ...
+    async def step(self) -> StepResponse:
+        """The model's next reply. One without text and tool calls is not kept in the
+        conversation: a model does not go on from it, and Claude refuses to get it back."""
 
     @abstractmethod
     def add_tool_results(self, results: ToolResults) -> None: ...
+
+    @abstractmethod
+    def add_user_text(self, text: str) -> None:
+        """To ask again after a reply without text and tool calls."""
 
 
 def parse_json_args(raw: str | None) -> dict[str, Any] | None:

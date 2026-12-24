@@ -2,33 +2,20 @@
 
 Each test describes the behaviour we want, so it fails today. It is skipped until its
 problem is fixed: remove the skip mark together with the fix. No network and no EDA tool:
-the providers get fake clients, the runs fake adapters.
+the runs get fake adapters.
 """
 
 import asyncio
 import json
 import re
-from enum import Enum
-from types import SimpleNamespace as NS
 
 import pytest
-from fastapi.testclient import TestClient
 
 from app.adapters import verilator_sim
 from app.adapters.base import EmptyParams
 from app.adapters.verilator_sim import VerilatorSimAdapter
-from app.agent import agent_controller, loop, tools
-from app.agent.providers import (
-    ProviderError,
-    StepResponse,
-    ToolCall,
-)
-from app.agent.providers.anthropic_session import AnthropicSession
-from app.agent.providers.gemini_session import GeminiSession
-from app.agent.providers.openai_session import OpenAISession
-from app.agent.usage_cap import DailyCap
+from app.agent import tools
 from app.agent.workspace_tools import WORKSPACE_TOOLS
-from app.main import app as main_app
 from app.models import ToolCapability, ToolRunResult
 from app.services.run_service import RunService
 from app.services.workspace_service import WorkspaceService
@@ -85,167 +72,6 @@ class _FakeAdapter:
 def _eda_call(adapter, tmp_path):
     service = RunService(_Registry(adapter), workspace_dir=tmp_path)
     return asyncio.run(tools._run_eda_tool(adapter.tool_id, {}, service, None))
-
-
-def _turn_events(monkeypatch, tmp_path, session, workspace=None):
-    """All events of one agent turn with a fake model session."""
-    monkeypatch.setattr(loop, "create_llm_session", lambda **_: session)
-
-    async def run():
-        turn = loop.run_agent_turn(
-            [{"role": "user", "content": "hi"}],
-            registry=_Registry(),
-            run_service=None,
-            workspace_service=workspace or WorkspaceService(tmp_path),
-            app_dir=tmp_path,
-        )
-        return [e async for e in turn]
-
-    return asyncio.run(run())
-
-
-@pytest.fixture
-def chat(monkeypatch):
-    """POST /api/agent/chat with a fake agent turn; .seen holds what each turn was given."""
-    monkeypatch.delenv("AGENT_DAILY_LIMIT", raising=False)
-    monkeypatch.setattr(agent_controller, "daily_cap", DailyCap())
-    seen = []
-
-    async def fake_turn(messages, **_kwargs):
-        seen.append(messages)
-        yield {"type": "message", "text": "ok"}
-
-    monkeypatch.setattr(agent_controller, "run_agent_turn", fake_turn)
-
-    def post(messages):
-        return TestClient(main_app).post("/api/agent/chat", json={"messages": messages})
-
-    post.seen = seen
-    return post
-
-
-def _user(text):
-    return {"role": "user", "content": text}
-
-
-def _assistant(text):
-    return {"role": "assistant", "content": text}
-
-
-# ---------------- A3-6: an empty reply looks like a finished answer ----------------
-
-class _EmptyAfterTool:
-    """Calls a tool, then replies with nothing (documented for Claude after tool results)."""
-
-    def __init__(self):
-        self.steps = 0
-
-    async def step(self):
-        self.steps += 1
-        if self.steps == 1:
-            return StepResponse(text="", tool_calls=[ToolCall("c1", "list_files", {})])
-        return StepResponse(text="", tool_calls=[])
-
-    def add_tool_results(self, results):
-        pass
-
-
-@pytest.mark.skip(reason="A3-6: not fixed yet")
-def test_a3_6_empty_reply_is_not_a_blank_answer(monkeypatch, tmp_path):
-    try:
-        events = _turn_events(monkeypatch, tmp_path, _EmptyAfterTool())
-    except ProviderError:
-        return  # shown to the user as an error
-    last = events[-1]
-    shown = last.get("text") or last.get("error") or ""
-    assert shown.strip(), f"the turn ended with {last}: the user sees an empty answer"
-
-
-# ---------------- A3-7: a cut or blocked answer looks complete ----------------
-
-class _FinishReason(str, Enum):  # like google.genai.types.FinishReason
-    MAX_TOKENS = "MAX_TOKENS"
-    SAFETY = "SAFETY"
-
-
-def _gemini_reply(text, finish):
-    session = object.__new__(GeminiSession)  # without the google-genai SDK
-    reply = NS(
-        candidates=[NS(content=NS(parts=[NS(text=text)]), finish_reason=finish)],
-        function_calls=None, text=text, prompt_feedback=None,
-    )
-
-    async def generate_content(**_):
-        return reply
-
-    session._client = NS(aio=NS(models=NS(generate_content=generate_content)))
-    session._model, session._config, session._contents = "gemini-test", None, []
-    return session
-
-
-def _claude(monkeypatch, *replies):
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    session = AnthropicSession("claude-test", "system", [_user("hi")], [])
-    left = list(replies)
-
-    async def create(**_):
-        return left.pop(0)
-
-    session._client = NS(messages=NS(create=create))
-    return session
-
-
-@pytest.mark.skip(reason="A3-7: not fixed yet")
-def test_a3_7_cut_answers_say_so(monkeypatch):
-    part = "The FIFO never overflows, except"
-    full_window = NS(
-        content=[NS(type="text", text=part)], stop_reason="model_context_window_exceeded", stop_details=None
-    )
-    sessions = {
-        "Gemini, token limit": _gemini_reply(part, _FinishReason.MAX_TOKENS),
-        "Gemini, safety stop": _gemini_reply(part, _FinishReason.SAFETY),
-        "Claude, context window full": _claude(monkeypatch, full_window),
-    }
-    unmarked = []
-    for case, session in sessions.items():
-        try:
-            step = asyncio.run(session.step())
-        except ProviderError:
-            continue  # also visible to the user
-        if step.text.strip() == part:
-            unmarked.append(case)
-    assert unmarked == []
-
-
-# ---------------- A3-9: OpenAI reasoning models refuse the temperature ----------------
-
-@pytest.mark.skip(reason="A3-9: not fixed yet")
-def test_a3_9_openai_reasoning_model_can_answer(monkeypatch):
-    import httpx2
-    import openai
-
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    refused = httpx2.Response(400, request=httpx2.Request("POST", "http://test/v1/chat/completions"))
-    session = OpenAISession("gpt-5-mini", "system", [_user("hi")], [])
-    message = NS(content="hello", tool_calls=None, refusal=None,
-                 model_dump=lambda **_: {"role": "assistant", "content": "hello"})
-
-    async def create(**kwargs):
-        if kwargs.get("temperature", 1) != 1:
-            raise openai.BadRequestError(
-                "Unsupported value: 'temperature' does not support 0.1 with this model. "
-                "Only the default (1) value is supported.",
-                response=refused,
-                body={"param": "temperature", "code": "unsupported_value"},
-            )
-        return NS(choices=[NS(message=message, finish_reason="stop")])
-
-    session._client = NS(chat=NS(completions=NS(create=create)))
-    try:
-        text = asyncio.run(session.step()).text
-    except openai.BadRequestError as exc:
-        pytest.fail(f"the chat ends with: {exc}")
-    assert text == "hello"
 
 
 # ---------------- A3-10: waiting for another run is reported as a hanging test ----------------

@@ -14,6 +14,11 @@ from app.agent.providers.base import (
 )
 from app.agent.specs import ToolSpec
 
+TEMPERATURE = 0.1
+# Models that take only the default temperature: the reasoning models. A model's name does not say
+# it (on Azure it is the deployment's), so the first request finds out.
+_DEFAULT_TEMPERATURE_ONLY: set[str] = set()
+
 
 class OpenAISession(LLMSession):
     def __init__(self, model: str, system_prompt: str, messages: list[dict], tools: list[ToolSpec]):
@@ -34,18 +39,11 @@ class OpenAISession(LLMSession):
         ]
 
     async def step(self) -> StepResponse:
-        resp = await self._client.chat.completions.create(
-            model=self._model,
-            messages=self._messages,
-            tools=self._tools or None,
-            temperature=0.1,
-        )
+        resp = await self._complete()
         if not resp.choices or resp.choices[0].message is None:
             raise ProviderError("The OpenAI API returned no choices; nothing to show for this step.")
         choice = resp.choices[0]
         msg = choice.message
-        self._messages.append(msg.model_dump(exclude_none=True))
-
         ended_early = {"length": "length", "content_filter": "stopped"}.get(choice.finish_reason)
         calls = [
             ToolCall(
@@ -57,11 +55,29 @@ class OpenAISession(LLMSession):
             for tc in (msg.tool_calls or [])
         ]
         text = msg.content or getattr(msg, "refusal", None) or ""
+        if text.strip() or calls:
+            self._messages.append(msg.model_dump(exclude_none=True))
         return StepResponse(_with_stop_notice(choice.finish_reason, text), calls, ended_early)
+
+    async def _complete(self) -> Any:
+        from openai import BadRequestError
+
+        request = {"model": self._model, "messages": self._messages, "tools": self._tools or None}
+        if self._model not in _DEFAULT_TEMPERATURE_ONLY:
+            try:
+                return await self._client.chat.completions.create(**request, temperature=TEMPERATURE)
+            except BadRequestError as exc:
+                if exc.param != "temperature" and "'temperature'" not in str(exc):
+                    raise
+                _DEFAULT_TEMPERATURE_ONLY.add(self._model)
+        return await self._client.chat.completions.create(**request)
 
     def add_tool_results(self, results: ToolResults) -> None:
         for tc, res in results:
             self._messages.append({"role": "tool", "tool_call_id": tc.call_id, "content": json.dumps(res)})
+
+    def add_user_text(self, text: str) -> None:
+        self._messages.append({"role": "user", "content": text})
 
 
 def _with_stop_notice(finish_reason: str | None, text: str) -> str:

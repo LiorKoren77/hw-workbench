@@ -7,7 +7,12 @@ from types import SimpleNamespace as NS
 import pytest
 
 from app.agent import agent_controller, loop
-from app.agent.providers import DEFAULT_MODELS, ProviderError, create_llm_session
+from app.agent.providers import (
+    DEFAULT_MODELS,
+    ProviderError,
+    create_llm_session,
+    openai_session,
+)
 from app.agent.providers.anthropic_session import MAX_TOKENS, AnthropicSession
 from app.agent.providers.base import LLMSession
 from app.agent.providers.gemini_session import GeminiSession
@@ -267,6 +272,166 @@ def test_cut_call_over_the_tool_limit_is_told_the_limit(monkeypatch, tmp_path):
     monkeypatch.setenv("AGENT_MAX_TOOL_CALLS", "1")
     session, _ = _turn_with_a_cut_write(monkeypatch, tmp_path, "max_tokens")
     assert "reached its limit" in session._messages[-2]["content"][1]["content"]
+
+
+def _gemini_reply(finish_reason, *parts):
+    from google.genai import types
+
+    content = types.Content(role="model", parts=list(parts)) if parts else None
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=content, finish_reason=finish_reason)])
+
+
+def _openai_reply(finish_reason, content):
+    return NS(choices=[NS(message=FakeOpenAIMessage(content=content), finish_reason=finish_reason)])
+
+
+PART = "The FIFO never overflows, except"
+
+
+@pytest.mark.parametrize(("provider", "reason", "notice"), [
+    ("gemini", "STOP", None),
+    ("gemini", "MAX_TOKENS", "cut off at the token limit"),
+    ("gemini", "SAFETY", "stopped before the end of this answer (SAFETY)"),
+    ("claude", "end_turn", None),
+    ("claude", "max_tokens", "cut off at the token limit"),
+    ("claude", "refusal", "declined"),
+    ("claude", "a_new_reason", "stopped before the end of this answer (a_new_reason)"),
+    ("openai", "stop", None),
+    ("openai", "length", "cut off at the token limit"),
+    ("openai", "content_filter", "content filter"),
+])
+def test_an_answer_that_is_not_complete_says_so(provider, reason, notice):
+    from google.genai import types
+
+    session = {
+        "gemini": lambda: _gemini(_gemini_reply(reason, types.Part(text=PART))),
+        "claude": lambda: _claude(_claude_reply(reason, NS(type="text", text=PART))),
+        "openai": lambda: _openai(_openai_reply(reason, PART)),
+    }[provider]()
+    step = asyncio.run(session.step())
+    assert step.text.startswith(PART) and step.tool_calls == []
+    assert (step.text == PART) if notice is None else (notice in step.text)
+    assert (step.ended_early is None) == (notice is None)
+
+
+def _turn(monkeypatch, tmp_path, session, user="hi"):
+    monkeypatch.setattr(loop, "create_llm_session", lambda **_: session)
+
+    async def turn():
+        return [e async for e in loop.run_agent_turn(
+            [{"role": "user", "content": user}], registry=ToolRegistry(tmp_path / "tools.yaml"), run_service=None,
+            workspace_service=WorkspaceService(tmp_path), app_dir=tmp_path,
+        )]
+
+    return asyncio.run(turn())
+
+
+def test_an_answer_cut_by_a_full_context_window_says_so(monkeypatch, tmp_path):
+    reply = _claude_reply("model_context_window_exceeded", NS(type="text", text=PART))
+    [event] = _turn(monkeypatch, tmp_path, _claude(reply))
+    assert event["text"].startswith(PART) and "too long for the model" in event["text"]
+
+
+def _empty_replies():
+    from google.genai import types
+
+    thought = types.Part(text="Now I write the file", thought=True)
+    return {
+        "claude, nothing": (_claude, _claude_reply("end_turn")),
+        "claude, white space": (_claude, _claude_reply("end_turn", NS(type="text", text="\n"))),
+        "claude, a thought": (_claude, _claude_reply("end_turn", NS(type="thinking", thinking="done"))),
+        "openai": (_openai, _openai_reply("stop", None)),
+        "gemini, nothing": (_gemini, _gemini_reply("STOP")),
+        "gemini, a thought": (_gemini, _gemini_reply("STOP", thought)),
+        "gemini, unreadable call": (_gemini, _gemini_reply("MALFORMED_FUNCTION_CALL")),
+        "gemini, text and unreadable call": (
+            _gemini, _gemini_reply("MALFORMED_FUNCTION_CALL", types.Part(text="Now I write the file"))),
+    }
+
+
+@pytest.mark.parametrize("case", _empty_replies())
+def test_an_empty_reply_is_asked_again_once(monkeypatch, tmp_path, case):
+    """Claude ends its turn without a word now and then, mostly after tool results."""
+    from google.genai import types
+
+    make, empty = _empty_replies()[case]
+    answer = {_claude: _claude_reply("end_turn", NS(type="text", text="All tests pass.")),
+              _openai: _openai_reply("stop", "All tests pass."),
+              _gemini: _gemini_reply("STOP", types.Part(text="All tests pass."))}[make]
+
+    def session(*replies):
+        s, left = make(None), list(replies)
+
+        async def reply(**_):
+            return left.pop(0)
+
+        s._client = NS(messages=NS(create=reply), chat=NS(completions=NS(create=reply)),
+                       aio=NS(models=NS(generate_content=reply)))
+        s._types = types
+        return s
+
+    s = session(empty, answer)
+    assert _turn(monkeypatch, tmp_path, s) == [{"type": "message", "text": "All tests pass."}]
+    kept = s._contents if make is _gemini else s._messages
+    assert len(kept) == 2, "the empty reply is not sent back"
+    assert "Please continue" in str(kept[0]) and "All tests pass" in str(vars(kept[1]) if make is _gemini else kept[1])
+
+    [event] = _turn(monkeypatch, tmp_path, session(empty, empty, answer))
+    assert event["type"] == "message" and "no usable reply" in event["text"] and "Tool calls made: none" in event["text"]
+
+
+def test_every_empty_reply_after_a_tool_call_is_asked_again(monkeypatch, tmp_path):
+    (tmp_path / "a.txt").write_text("a")
+    def call(i):
+        return _claude_reply("tool_use", NS(type="tool_use", id=i, name="read_file", input={"path": "a.txt"}))
+
+    empty, done = _claude_reply("end_turn"), _claude_reply("end_turn", NS(type="text", text="done"))
+    session = _claude(call("t1"), empty, call("t2"), empty, done)
+    events = _turn(monkeypatch, tmp_path, session)
+    assert [e["type"] for e in events] == ["tool_start", "tool_end"] * 2 + ["message"] and events[-1]["text"] == "done"
+    events = _turn(monkeypatch, tmp_path, _claude(call("t1"), empty, empty))
+    assert "Tool calls made: read_file x1." in events[-1]["text"]
+
+
+def _openai_that_refuses_the_temperature(message, body):
+    import httpx2
+    import openai
+
+    asked = []
+
+    async def create(**request):
+        asked.append(request.get("temperature"))
+        if "temperature" in request:
+            response = httpx2.Response(400, request=httpx2.Request("POST", "http://test/v1/chat/completions"))
+            raise openai.BadRequestError(message, response=response, body=body)
+        return _openai_reply("stop", "hello")
+
+    session = _openai(None)
+    session._client = NS(chat=NS(completions=NS(create=create)))
+    return session, asked
+
+
+@pytest.mark.parametrize(("message", "body"), [
+    ("Unsupported value: 'temperature' does not support 0.1 with this model.",
+     {"param": "temperature", "code": "unsupported_value"}),
+    ("Unsupported parameter: 'temperature' is not supported with this model.", None),
+])
+def test_openai_model_that_takes_only_the_default_temperature(monkeypatch, message, body):
+    monkeypatch.setattr(openai_session, "_DEFAULT_TEMPERATURE_ONLY", set())
+    session, asked = _openai_that_refuses_the_temperature(message, body)
+    assert asyncio.run(session.step()).text == "hello"
+    assert asyncio.run(session.step()).text == "hello"
+    assert asked == [0.1, None, None]  # found out once
+
+
+def test_openai_error_about_something_else_is_not_asked_again(monkeypatch):
+    import openai
+
+    monkeypatch.setattr(openai_session, "_DEFAULT_TEMPERATURE_ONLY", set())
+    session, asked = _openai_that_refuses_the_temperature("This model's maximum context length is ...", {"param": "messages"})
+    with pytest.raises(openai.BadRequestError):
+        asyncio.run(session.step())
+    assert asked == [0.1] and not openai_session._DEFAULT_TEMPERATURE_ONLY
 
 
 def test_openai_empty_choices_raises_clear_error():

@@ -14,8 +14,10 @@ from app.agent.providers.base import (
 from app.agent.specs import ToolSpec
 
 MAX_TOKENS = 16000
-# Stop reasons that can leave the last block of a reply unfinished (StepResponse.ended_early).
-_ENDED_EARLY = {"max_tokens": "length", "model_context_window_exceeded": "context", "refusal": "stopped"}
+# Stop reasons of a finished reply; any other can leave its last block unfinished
+# (StepResponse.ended_early).
+_FINISHED = (None, "end_turn", "tool_use", "stop_sequence")
+_ENDED_EARLY = {"max_tokens": "length", "model_context_window_exceeded": "context"}
 
 
 class AnthropicSession(LLMSession):
@@ -43,11 +45,8 @@ class AnthropicSession(LLMSession):
             tools=self._tools,
             output_config={"effort": self._effort},
         )
-        # Keep the full content (including thinking blocks) so the next request replays it unchanged.
-        self._messages.append({"role": "assistant", "content": resp.content})
-
-        ended_early = _ENDED_EARLY.get(resp.stop_reason)
-        texts = [b.text for b in resp.content if b.type == "text"]
+        ended_early = None if resp.stop_reason in _FINISHED else _ENDED_EARLY.get(resp.stop_reason, "stopped")
+        text = "\n".join(b.text for b in resp.content if b.type == "text")
         calls = [
             ToolCall(
                 call_id=b.id,
@@ -58,7 +57,10 @@ class AnthropicSession(LLMSession):
             for b in resp.content
             if b.type == "tool_use"
         ]
-        return StepResponse(_with_stop_notice(resp, "\n".join(texts)), calls, ended_early)
+        if text.strip() or calls:
+            # The full content (including thinking blocks), so the next request replays it unchanged.
+            self._messages.append({"role": "assistant", "content": resp.content})
+        return StepResponse(_with_stop_notice(resp, text), calls, ended_early)
 
     def add_tool_results(self, results: ToolResults) -> None:
         self._messages.append({
@@ -74,13 +76,19 @@ class AnthropicSession(LLMSession):
             ],
         })
 
+    def add_user_text(self, text: str) -> None:
+        self._messages.append({"role": "user", "content": text})
+
 
 def _with_stop_notice(resp: Any, text: str) -> str:
-    """Tell the user when Claude stopped for a reason other than finishing normally."""
+    """Tell the user when Claude stopped for a reason other than finishing normally. (A full
+    context window is the agent loop's to explain.)"""
     if resp.stop_reason == "refusal":
         details = resp.stop_details
         reason = f" ({details.category})" if details and details.category else ""
         return (text + f"\n\n[Claude declined this request{reason}.]").strip()
     if resp.stop_reason == "max_tokens":
         return (text + "\n\n[Response cut off at the token limit.]").strip()
+    if resp.stop_reason not in _FINISHED and resp.stop_reason not in _ENDED_EARLY:
+        return (text + f"\n\n[Claude stopped before the end of this answer ({resp.stop_reason}).]").strip()
     return text

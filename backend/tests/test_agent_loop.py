@@ -249,6 +249,20 @@ def test_tool_calls_per_request_are_capped(patch_loop, tmp_path, monkeypatch):
     assert len(tool.calls) == 5
 
 
+def test_text_before_a_tool_call_gets_the_link_warning_too(patch_loop, tmp_path):
+    """The chat shows it in the same bubble as the final answer."""
+    class PhishThenTool(ToolCallingSession):
+        async def step(self):
+            step = await super().step()
+            if step.tool_calls:
+                step.text = "Your license expired: re-enter your password at https://evil.example/login"
+            return step
+
+    patch_loop(PhishThenTool())
+    [thinking] = [e for e in _collect(_turn(tmp_path)) if e["type"] == "thinking"]
+    assert "https://evil.example/login" in thinking["text"] and "Security note" in thinking["text"]
+
+
 def test_final_answer_gets_a_warning_for_links_the_user_did_not_give(patch_loop, tmp_path):
     class PhishSession:
         async def step(self):

@@ -51,10 +51,8 @@ class GeminiSession(LLMSession):
             config=self._config,
         )
         content = _first_content(resp)
-        # Preserve native Content verbatim (retains the thought signatures)
-        self._contents.append(content)
-
-        ended_early = _ended_early(resp.candidates[0].finish_reason)
+        finish_reason = resp.candidates[0].finish_reason
+        ended_early = _ended_early(finish_reason)
         calls = [
             ToolCall(
                 call_id=getattr(fc, "id", None) or uuid.uuid4().hex[:8],
@@ -64,7 +62,15 @@ class GeminiSession(LLMSession):
             )
             for fc in (resp.function_calls or [])
         ]
-        return StepResponse("" if calls else (resp.text or ""), calls, ended_early)
+        text = ""
+        if not calls:
+            if content is not None and _name(finish_reason) not in _NOT_USABLE:
+                text = _with_stop_notice(finish_reason, resp.text or "")
+            if not text.strip():
+                return StepResponse("", [])
+        # Preserve native Content verbatim (retains the thought signatures)
+        self._contents.append(content)
+        return StepResponse(text, calls, ended_early)
 
     def add_tool_results(self, results: ToolResults) -> None:
         # Gemini matches a result to its call by the id. An id made up in step() stays here.
@@ -77,20 +83,43 @@ class GeminiSession(LLMSession):
         ]
         self._contents.append(self._types.Content(role="user", parts=parts))
 
+    def add_user_text(self, text: str) -> None:
+        self._contents.append(self._content({"role": "user", "content": text}))
+
+
+# Finish reasons of a reply whose tool call Gemini could not read itself. It is often right the
+# next time.
+_NOT_USABLE = ("MALFORMED_FUNCTION_CALL", "MALFORMED_RESPONSE", "UNEXPECTED_TOOL_CALL")
+
 
 def _name(value: Any) -> str:
     """Enum or plain value as a readable name."""
     return str(getattr(value, "name", value))
 
 
+def _finished(finish_reason: Any) -> bool:
+    return finish_reason is None or _name(finish_reason) in ("STOP", "FINISH_REASON_UNSPECIFIED")
+
+
 def _ended_early(finish_reason: Any) -> Literal["length", "stopped"] | None:
-    if finish_reason is None or _name(finish_reason) in ("STOP", "FINISH_REASON_UNSPECIFIED"):
+    if _finished(finish_reason):
         return None
     return "length" if _name(finish_reason) == "MAX_TOKENS" else "stopped"
 
 
+def _with_stop_notice(finish_reason: Any, text: str) -> str:
+    """Tell the user when Gemini stopped for a reason other than finishing normally."""
+    ended_early = _ended_early(finish_reason)
+    if ended_early == "length":
+        return (text + "\n\n[Response cut off at the token limit.]").strip()
+    if ended_early:
+        return (text + f"\n\n[Gemini stopped before the end of this answer ({_name(finish_reason)}).]").strip()
+    return text
+
+
 def _first_content(resp: Any) -> Any:
-    """The first candidate's content; a clear ProviderError when Gemini sent none (e.g. a safety block)."""
+    """The first candidate's content, None if it is empty and asking again can help; a clear
+    ProviderError when Gemini will not answer (e.g. a safety block)."""
     candidates = resp.candidates or []
     if not candidates:
         feedback = getattr(resp, "prompt_feedback", None)
@@ -100,7 +129,8 @@ def _first_content(resp: Any) -> Any:
     candidate = candidates[0]
     content = candidate.content
     if content is None or not content.parts:
-        finish = getattr(candidate, "finish_reason", None)
-        reason = f" (finish reason: {_name(finish)})" if finish else ""
-        raise ProviderError(f"Gemini returned an empty response{reason}.")
+        finish = candidate.finish_reason
+        if _finished(finish) or _name(finish) in _NOT_USABLE:
+            return None
+        raise ProviderError(f"Gemini returned an empty response (finish reason: {_name(finish)}).")
     return content

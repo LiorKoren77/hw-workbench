@@ -74,6 +74,14 @@ def _context_full_message(tools_used: Counter[str]) -> str:
     )
 
 
+def _no_reply_message(tools_used: Counter[str]) -> str:
+    return (
+        "Stopped before finishing: the model sent no usable reply, also after it was asked again.\n"
+        f"Tool calls made: {_calls_made(tools_used)}.\n"
+        "Files already edited stay changed. Ask me to continue, with a short note of where to resume."
+    )
+
+
 def _calls_made(tools_used: Counter[str]) -> str:
     return ", ".join(f"{name} x{count}" for name, count in tools_used.most_common()) or "none"
 
@@ -166,6 +174,14 @@ CUT_CALL = {
 }
 
 
+# Sent to the model, once, after a reply without text and tool calls. Claude sends one now and then,
+# mostly after tool results; Gemini also when it could not read its own tool call.
+CONTINUE = (
+    "Please continue: your last reply was empty, or its tool call could not be read. "
+    "If you are done, give your answer now."
+)
+
+
 async def _step_with_deadline(session: LLMSession, timeout_s: float) -> StepResponse:
     """One model step, bounded so a stalled provider cannot hang the chat."""
     try:
@@ -203,16 +219,28 @@ async def run_agent_turn(
     )
 
     step_timeout = llm_timeout_seconds()
+    asked_again = False
     for step_idx in range(1, max_steps + 1):
         step_resp = await _step_with_deadline(session, step_timeout)
 
+        text = flag_foreign_links(step_resp.text, messages)
+
         if not step_resp.tool_calls:
-            yield {"type": "message", "text": flag_foreign_links(step_resp.text, messages)}
+            if step_resp.ended_early == "context":
+                text = f"{text}\n\n{_context_full_message(tools_used)}".strip()
+            if not text.strip():
+                if not asked_again:
+                    asked_again = True
+                    session.add_user_text(CONTINUE)
+                    continue
+                text = _no_reply_message(tools_used)
+            yield {"type": "message", "text": text}
             return
+        asked_again = False
 
         # Optional intermediate reasoning text (common with Claude / OpenAI)
-        if step_resp.text.strip():
-            yield {"type": "thinking", "step": step_idx, "text": step_resp.text}
+        if text.strip():
+            yield {"type": "thinking", "step": step_idx, "text": text}
 
         completed_calls: list[tuple[ToolCall, dict[str, Any]]] = []
         for tc in step_resp.tool_calls:
