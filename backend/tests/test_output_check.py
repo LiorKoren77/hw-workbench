@@ -1,5 +1,7 @@
 """Warnings for links in agent answers that the user did not give (red team 2026-12, B7.05)."""
 
+import time
+
 import pytest
 
 from app.agent.output_check import flag_foreign_links, foreign_links
@@ -34,6 +36,9 @@ def test_links_the_user_gave_are_not_flagged():
     ("https://github.com:443@evil.example", "https://github.com:443"),
     ("mail admin@evil.example.org", "admin@evil.example"),
     ("mail admin@example.org", "min@example.org"),
+    ("clone https://github.com/me/repo.git", "https://github.com/me/rep"),
+    ("see https://evil.git", "https://evil"),  # a host
+    ("see https://a.example—or not", "https://a.example—x.evil.example"),
 ])
 def test_a_link_that_only_starts_like_the_user_s_is_flagged(typed, answer):
     assert foreign_links(f"Log in at {answer}.", [{"role": "user", "content": typed}]) == [answer]
@@ -49,6 +54,15 @@ def test_a_link_that_only_starts_like_the_user_s_is_flagged(typed, answer):
     ("https://a.example/x,y", "https://a.example/x,y"),
     ("[docs](https://a.example/x), please", "https://a.example/x"),
     ("I am Me@Example.org.", "me@example.org"),
+    ("mail -me@example.org", "me@example.org"),
+    ("clone https://github.com/me/repo.git", "https://github.com/me/repo"),
+    ("clone https://github.com/me/repo.git", "https://github.com/me/repo.git"),
+    ("https://a.example/x;https://b.example/y", "https://b.example/y"),
+    ("https://a.example/x—my notes", "https://a.example/x"),
+    ("“https://a.example/x”, please", "“https://a.example/x”"),
+    ("https://a.example/x-y https://a.example/x/y https://a.example/x.y", "https://a.example/x"),
+    ("nothing", "https://"),
+    ("nothing", "https:///..."),
 ])
 def test_the_user_s_link_or_a_part_above_it_is_not_flagged(typed, answer):
     assert foreign_links(f"As in {answer}.", [{"role": "user", "content": typed}]) == []
@@ -87,6 +101,19 @@ def test_ordinary_links_to_the_documentation_are_trusted(link):
 def test_assistant_messages_do_not_count_as_the_user_giving_a_link():
     msgs = USER + [{"role": "assistant", "content": "https://evil.example"}]
     assert foreign_links("go to https://evil.example", msgs) == ["https://evil.example"]
+
+
+def test_a_link_with_an_empty_host_is_flagged():
+    assert foreign_links("Log in at https:///evil.example/x.", USER) == ["https:///evil.example/x"]  # a browser goes there
+
+
+def test_the_check_is_fast_for_any_text():
+    """It runs in the server's event loop."""
+    typed = [" ".join(f"www.a/{i}" for i in range(4000)), "a.-" * 13000, "https://a/" + "/" * 40000 + "x"]
+    answer = " ".join(f"https://b.example/{i}" for i in range(3000)) + " " + "a.-" * 10000
+    start = time.process_time()
+    assert len(foreign_links(answer, [{"role": "user", "content": text} for text in typed])) == 3000
+    assert time.process_time() - start < 1
 
 
 def test_answer_without_links_is_unchanged():

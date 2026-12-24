@@ -9,9 +9,15 @@ not changed: the chat shows text only (links are not clickable), and the user de
 """
 
 import re
+from bisect import bisect_left
 
 _URL = re.compile(r"\b(?:https?://|www\.)[^\s<>()\"'`]+", re.IGNORECASE)
-_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_QUOTES_AND_DASHES = "“”‘’«»–—…"
+_AFTER_A_LINK = ".,;:!?)]}*_" + _QUOTES_AND_DASHES
+# These can be part of a link, or end it, in what the user types without a space.
+_BETWEEN_LINKS = re.compile(f"[,;{_QUOTES_AND_DASHES}]")
+_LEADS_NOWHERE = re.compile(r"(?:https?:)?[/?#]*|www")  # "https://" and the like
 # Documentation the tools themselves point to (Verilator lint messages link verilator.org).
 TRUSTED_HOSTS = ("verilator.org", "cocotb.org", "python.org")
 # A link to them: a plain host name, an optional port and a path of ordinary characters. With
@@ -26,28 +32,41 @@ def _trusted(link: str) -> bool:
 
 
 def _normalize(link: str) -> str:
-    return link.rstrip(".,;:!?)]}*_").lower()
+    return link.rstrip(_AFTER_A_LINK).lower()
 
 
 def _links(text: str) -> list[str]:
-    return list(map(_normalize, _URL.findall(text)))
+    return [link for link in map(_normalize, _URL.findall(text)) if not _LEADS_NOWHERE.fullmatch(link)]
 
 
 def _emails(text: str) -> list[str]:
-    return list(map(_normalize, _EMAIL.findall(text)))
+    return [_normalize(email).lstrip(".%+-") for email in _EMAIL.findall(text)]
 
 
-def _given(link: str, given: set[str]) -> bool:
+def _links_given(user_text: str) -> list[str]:
+    """The user's links, for _given."""
+    links = {link.rstrip("/") for text in (user_text, _BETWEEN_LINKS.sub(" ", user_text)) for link in _links(text)}
+    # The page of a repository that they clone. Not of a host: .git could be the end of its name.
+    links |= {link.removesuffix(".git") for link in links if "/" in link.partition("://")[2]}
+    return sorted(links)
+
+
+def _given(link: str, given: list[str]) -> bool:
     """True if the user gave this link, or one below it. Not if theirs only starts with the same
     characters: https://evil.example is another host than https://evil.example.org."""
     link = link.rstrip("/")
-    return any(g.rstrip("/") == link or (g.startswith(link) and g[len(link)] in "/?#") for g in given)
+
+    def first_from(start: str) -> str:
+        i = bisect_left(given, start)
+        return given[i] if i < len(given) else ""
+
+    return first_from(link) == link or any(first_from(link + end).startswith(link + end) for end in "/?#")
 
 
 def foreign_links(answer: str, messages: list[dict[str, str]]) -> list[str]:
     """Links and email addresses in answer that no user message contains."""
     user_text = "\n".join(m.get("content", "") for m in messages if m.get("role") == "user")
-    links = {*_links(user_text), *_links(user_text.replace(",", " "))}  # a comma can be part of a link, or end it
+    links = _links_given(user_text)
     emails = set(_emails(user_text))
     found = [link for link in _links(answer) if not _given(link, links) and not _trusted(link)]
     found += [email for email in _emails(answer) if email not in emails]

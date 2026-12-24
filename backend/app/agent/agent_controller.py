@@ -49,7 +49,8 @@ _REFUSED = "[The user sent a message here that was refused because it was too lo
 # How long closing a disconnected chat may wait for its running tool to stop.
 _CLOSE_TIMEOUT_S = 10.0
 # How long one event may take to go out. A client that stays connected and reads nothing would
-# otherwise keep its turn, with the tool that it runs, for as long as it likes.
+# otherwise keep its turn for as long as it likes. It shows only once the buffers of the connection
+# are full: until then the turn is ended by the limits of its tools and its model calls.
 _SEND_TIMEOUT_S = 30.0
 
 
