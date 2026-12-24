@@ -217,6 +217,16 @@ def test_strings_that_bsc_cannot_write():
     assert strings_bsc_cannot_write(source) == [(5, "→"), (5, "≤"), (6, "→")]
 
 
+def test_only_files_that_bsc_compiled_are_named(tmp_path):
+    """The directory has other .bs files too."""
+    for name in ("Alpha", "Lib", "Top"):
+        (tmp_path / f"{name}.bs").write_text(f'package {name} where\nx = "→"\n')
+    lines = ["checking package dependencies", "compiling ./Lib.bs", "compiling Top.bs",
+             "Internal Bluespec Compiler Error:"]
+    found = bsc_compile._explained([], lines, tmp_path, tmp_path, "bh")
+    assert [(d.file, d.line) for d in found] == [("bh/Lib.bs", 2), ("bh/Top.bs", 2)]
+
+
 @needs_tools
 def test_non_ascii_message_is_explained(tmp_path):
     _write(tmp_path, "bh/T.bs", """

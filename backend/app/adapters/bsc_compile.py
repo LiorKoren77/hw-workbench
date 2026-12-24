@@ -161,9 +161,11 @@ def _about_library_names(diagnostics: list[Diagnostic], src: Path, home: Path, s
         for name, severity in found.items()]
 
 
-def _about_characters(src: Path, shown_dir: str) -> list[Diagnostic]:
-    """Of a compile that ended with bsc's internal error: the strings that can be the reason."""
-    found = ((p.name, line, char) for p in sorted(src.glob("*.bs"))
+def _about_characters(src: Path, lines: list[str], shown_dir: str) -> list[Diagnostic]:
+    """Of a compile that ended with bsc's internal error: the strings that can be the reason.
+    Only in the files it names as compiled: others of the directory are there too."""
+    compiled = {line.rpartition("/")[2] for line in (ln.removeprefix("compiling ") for ln in lines if ln.startswith("compiling "))}
+    found = ((p.name, line, char) for p in sorted(src.glob("*.bs")) if p.name in compiled
              for line, char in bsc_sources.strings_bsc_cannot_write(p.read_text(encoding="utf-8")))
     return [Diagnostic(severity="error", file=_join(shown_dir, name), line=line, message=(
         f"bsc cannot write the character {char!r} (U+{ord(char):04X}) of this text to Verilog: use plain "
@@ -176,7 +178,7 @@ def _explained(diagnostics: list[Diagnostic], lines: list[str], src: Path, home:
     """The diagnostics of a compile that failed, with what bsc does not say itself. src has the .bs files."""
     about = _about_library_names(diagnostics, src, home, shown_dir)
     if any("Internal Bluespec Compiler Error" in ln for ln in lines):
-        about += _about_characters(src, shown_dir)
+        about += _about_characters(src, lines, shown_dir)
     return sorted(about + diagnostics, key=lambda d: d.severity != "error")
 
 

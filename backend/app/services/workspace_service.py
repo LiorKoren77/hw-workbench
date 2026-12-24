@@ -159,12 +159,14 @@ class WorkspaceService:
         target = self._resolve_writable_path(rel_path)
         if not target.is_file():
             raise FileNotFoundError(f"File not found: {rel_path}")
-        old_text, new_text = (text.replace("\r\n", "\n") for text in (old_text, new_text))
         if not old_text:
             raise ValueError("old_text must not be empty.")
 
         raw = self._read_raw(rel_path, errors="strict")
         content = raw.replace("\r\n", "\n")
+        new_text = new_text.replace("\r\n", "\n")
+        if old_text not in content:  # it is there as read_file shows it, or with the file's own line ends
+            old_text = old_text.replace("\r\n", "\n")
         start = content.find(old_text)
         if start < 0:
             raise ValueError(

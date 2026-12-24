@@ -98,6 +98,8 @@ def test_an_edit_keeps_the_line_endings(ws):
 
 
 def test_an_edit_of_a_file_with_mixed_line_endings_changes_only_its_place(ws):
+    # A line that ends with \r\r\n, as read_file shows it.
+    assert _edited(ws, b"// a\r\r\n// b\r\n", "// a\r\n", "// a\n") == b"// a\r\n// b\r\n"
     mixed = b"// 1\r\n// 2\n// 3\r\n// 4\r\n// 5"
     assert _edited(ws, mixed, "// 2\n", "// x\n// y\n") == b"// 1\r\n// x\n// y\n// 3\r\n// 4\r\n// 5"
     assert _edited(ws, mixed, "3\n// 4", "3\n// x\n// y") == b"// 1\r\n// 2\n// 3\r\n// x\r\n// y\r\n// 5"
