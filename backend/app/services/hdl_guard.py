@@ -167,15 +167,16 @@ def problems_in_xml(xml: TextIO, stop: threading.Event | None = None) -> tuple[l
 
 
 async def check_design(
-    workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None
+    workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None,
+    include_dirs: list[Path] | None = None,
 ) -> list[str]:
-    """Parse sources the way the testbench build does (same directory, same language
-    flags, same ``-y`` library directories, assertions on) and return what makes the
+    """Parse sources the way the testbench build does (same directory, same language flags,
+    same include and ``-y`` library directories, assertions on) and return what makes the
     design unsafe to run; [] means it may run. A module found in a library directory is
     read like any other file: outside the workspace, it must be a trusted library file.
     No sources is a problem too: there is nothing to check, so nothing to run."""
     if not sources:
-        return ["No RTL source files (*.sv or *.v in rtl/, *.v in rtl_gen/)"]
+        return ["No RTL source files (*.sv or *.v under rtl/, *.v in rtl_gen/)"]
     size = sum(p.stat().st_size for p in sources if p.is_file())
     if size > MAX_DESIGN_BYTES:
         return [(f"The RTL is too large to check: {size / 2**20:.1f} MiB in {len(sources)} files, more than "
@@ -189,7 +190,7 @@ async def check_design(
             # coverage only compiles less than what is checked here.
             "--assert", "--coverage",
             "-Wno-fatal", "-Wno-lint", "-Wno-style",
-            "--Mdir", mdir, *libs, *[str(p) for p in sources],
+            "--Mdir", mdir, *[f"+incdir+{d}" for d in include_dirs or []], *libs, *[str(p) for p in sources],
         ]
         proc = await spawn_contained(
             without_network(cmd),

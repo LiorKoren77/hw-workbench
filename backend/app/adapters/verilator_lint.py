@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from app.adapters.verilator_sim import BSC_WARNINGS_OFF, VERILATOR_DIAG_RE
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib
+from app.services.rtl_files import include_dirs, project_of, verilog_files
 from app.services.sandbox import (
     SandboxError,
     resolve_in_workspace,
@@ -73,7 +75,9 @@ class VerilatorLintAdapter(ToolAdapter):
         # --timing, as the simulation has it: bsc writes `#0;` before every $display, and
         # without the flag Verilator stops at the first delay. Its output and library get no
         # warnings: nobody can fix them there.
-        cmd = ["verilator", "--lint-only", "-Wall", "--sv", "--timing", *libs, str(BSC_WARNINGS_OFF), *rel_sources]
+        named = [os.path.dirname(f.strip()) for f in cfg.files if f.strip()] or [cfg.rtl_dir]
+        incdirs = [f"+incdir+{_rel(root, d)}" for d in include_dirs(root, project_of(root, named))]
+        cmd = ["verilator", "--lint-only", "-Wall", "--sv", "--timing", *incdirs, *libs, str(BSC_WARNINGS_OFF), *rel_sources]
         yield f"[verilator-lint] Running: {' '.join(cmd)}"
 
         try:
@@ -155,8 +159,8 @@ class VerilatorLintAdapter(ToolAdapter):
         if not rtl_dir.is_dir():
             return [], []
         # Links resolved, as for `files`: the name decides which warnings are bsc's.
-        found = (p.relative_to(root) for p in rtl_dir.rglob("*") if p.suffix in {".sv", ".v"})
-        return sorted({resolve_in_workspace(root, str(p)) for p in found}), []
+        found = (p.relative_to(root) for p in verilog_files(rtl_dir))
+        return list(dict.fromkeys(resolve_in_workspace(root, str(p)) for p in found)), []
 
 
 def _rel(root: Path, path: str | Path) -> str:

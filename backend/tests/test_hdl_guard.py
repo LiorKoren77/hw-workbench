@@ -20,6 +20,7 @@ from app.services.hdl_guard import (
     check_design,
     problems_in_xml,
 )
+from app.services.rtl_files import include_dirs
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -342,34 +343,153 @@ def test_guard_is_wired_into_the_simulator():
     assert hdl_guard.PARSE_TIMEOUT_S <= 120
 
 
-# --- What the simulator compiles: rtl/*.sv, rtl/*.v and bsc's rtl_gen/*.v ---
+# --- What lint, the guard and the simulation read: rtl/ with its directories, and bsc's rtl_gen/*.v ---
+
+
+def _files(tmp_path, *names):
+    for rel in names:
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+
+
+MIXED = ("rtl/b.sv", "rtl/a.v", "rtl/inc.vh", "rtl/sub/deep.sv", "rtl/sub.sv", "rtl/sub-1/x.sv", "rtl/sub/.old/x.sv",
+         "rtl_gen/mkGCD.v", "rtl_gen/notes.txt", "rtl_gen/x.sv", "rtl_gen/sub/y.v", "tb/test.v", "rtl/.hidden.v", "rtl_gen/.x.v")
 
 
 def test_sim_sources_take_sv_and_v_and_bsc_output(tmp_path):
     from app.adapters.verilator_sim import sim_sources
 
-    for rel in ("rtl/b.sv", "rtl/a.v", "rtl/inc.vh", "rtl/sub/deep.sv", "rtl_gen/mkGCD.v",
-                "rtl_gen/notes.txt", "rtl_gen/x.sv", "tb/test.v", "rtl/.hidden.v", "rtl_gen/.x.v"):
-        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tmp_path / rel).write_text("")
+    _files(tmp_path, *MIXED)
     got = [p.relative_to(tmp_path).as_posix() for p in sim_sources(tmp_path / "tb")]
-    assert got == ["rtl/b.sv", "rtl/a.v", "rtl_gen/mkGCD.v"]
+    assert got == ["rtl/b.sv", "rtl/sub-1/x.sv", "rtl/sub.sv", "rtl/sub/deep.sv", "rtl/a.v", "rtl_gen/mkGCD.v"]
 
 
-def test_sim_sources_match_the_testbench_makefile():
-    """The adapter gives make its own list, but a run by hand uses the Makefile's wildcard:
-    keep the two in step, and keep the library lines the adapter relies on."""
-    from app.adapters.verilator_sim import SIM_SOURCE_GLOBS
+def test_lint_and_the_simulation_read_the_same_files(tmp_path, monkeypatch):
+    from app.adapters.verilator_sim import sim_sources
+
+    _files(tmp_path, *MIXED)
+    seen = _capture_sim_cmd(tmp_path, monkeypatch, None)
+    rel = [Path(p).relative_to(tmp_path.resolve()).as_posix() for p in seen["sources"]]
+    cmd = _lint_cmd(tmp_path, monkeypatch, {})
+    linted = [a for a in cmd if a.startswith("rtl/")]
+    assert linted and rel == [*linted, "rtl_gen/mkGCD.v", "rtl_gen/mkQ.v"]
+    assert [p.relative_to(tmp_path).as_posix() for p in sim_sources(tmp_path / "tb")] == rel
+
+    # And `include looks in the same places, in the same order, in the check and the build too.
+    ws = tmp_path.resolve()
+    assert [a for a in cmd if "incdir" in a] == ["+incdir+rtl", "+incdir+."]
+    assert seen["include_dirs"] == [ws / "rtl", ws] and f"VERILOG_INCLUDE_DIRS={ws}/rtl {ws}" in seen["cmd"]
+
+
+def test_include_dirs_stay_in_the_workspace(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    _files(ws, "p/rtl/a.sv")
+    assert include_dirs(ws, ws / "p") == [ws / "p/rtl", ws / "p"]
+    assert [a for a in _lint_cmd(ws, monkeypatch, {"rtl_dir": "p/rtl"}) if "incdir" in a] == ["+incdir+p/rtl", "+incdir+p"]
+    assert include_dirs(ws, tmp_path) == []  # of a testbench that is the workspace itself
+    (tmp_path / "outside").mkdir()
+    (ws / "rtl").symlink_to(tmp_path / "outside")
+    assert include_dirs(ws, ws) == [ws]
+
+
+@pytest.mark.parametrize(("params", "project"), [
+    ({"rtl_dir": "p/rtl"}, "p"), ({"rtl_dir": "p/rtl/ip"}, "p"), ({"files": ["p/rtl/a.sv"]}, "p"),
+    ({"files": ["p/rtl/a.sv", "p/rtl/ip/rtl/b.sv"]}, "p"), ({"files": ["p/rtl/a.sv", "rtl/top.sv"]}, "."),
+    ({"files": ["rtl/top.sv"], "rtl_dir": "p/rtl"}, "."), ({"files": ["q/x.sv"]}, "."), ({}, "."),
+])
+def test_lint_finds_the_headers_of_the_files_it_reads(tmp_path, monkeypatch, params, project):
+    _files(tmp_path, "rtl/top.sv", "p/rtl/a.sv", "p/rtl/ip/rtl/b.sv", "q/x.sv")
+    rtl = "rtl" if project == "." else f"{project}/rtl"
+    assert [a for a in _lint_cmd(tmp_path, monkeypatch, params) if "incdir" in a] == [f"+incdir+{rtl}", f"+incdir+{project}"]
+
+
+def test_an_rtl_directory_that_is_a_link(tmp_path, monkeypatch):
+    """Inside the workspace it is as any other, for lint, the simulation and a run by hand;
+    nothing outside it is read."""
+    ws = tmp_path / "ws"
+    _files(ws, "hw/top.sv", "hw/ip/b.sv", "tb/x")
+    (ws / "rtl").symlink_to("hw")
+    cmd = _lint_cmd(ws, monkeypatch, {})
+    assert [a for a in cmd if a.endswith(".sv")] == ["hw/ip/b.sv", "hw/top.sv"] and "+incdir+hw" in cmd
+    seen = _capture_sim_cmd(ws, monkeypatch, None, top="hw/top.sv")
+    assert seen["sources"][:2] == [str(ws / "hw/ip/b.sv"), str(ws / "hw/top.sv")]
+    assert _by_hand(ws)[0] == [Path(p) for p in seen["sources"]]
+
+    def refusal():
+        seen = _capture_sim_cmd(ws, monkeypatch, None, top="hw/top.sv")
+        return "sources" not in seen and "outside the workspace, or links to there" in seen["out"][-1].summary and (
+            "secret" not in seen["out"][-1].summary)
+
+    # Lint finds the headers of a project whose rtl/ is a link, under the name it was given.
+    _files(ws, "p/hw/a.sv")
+    (ws / "p/rtl").symlink_to("hw")
+    for params in ({"rtl_dir": "p/rtl"}, {"files": ["p/rtl/a.sv"]}):
+        assert [a for a in _lint_cmd(ws, monkeypatch, params) if "incdir" in a] == ["+incdir+p/hw", "+incdir+p"]
+    (ws / "far/away").mkdir(parents=True)
+    (ws / "away").symlink_to("far/away")  # "away/../../hw" is hw, but not by its text
+    assert "+incdir+hw" in _lint_cmd(ws, monkeypatch, {"files": ["away/../../hw/top.sv"]})
+
+    _files(tmp_path, "outside/ip/secret.sv")
+    (ws / "hw/one.sv").symlink_to(tmp_path / "outside/ip/secret.sv")
+    assert refusal()
+    (ws / "hw/one.sv").unlink()
+    assert not refusal()
+    # A directory elsewhere is not even listed.
+    (ws / "rtl").unlink()
+    (ws / "rtl").symlink_to(tmp_path / "outside")
+    monkeypatch.setattr("app.adapters.verilator_sim.sim_sources", lambda _tb: pytest.fail("listed"))
+    assert refusal()
+
+
+def _by_hand(ws):
+    """(files, include directories) of the workspace's Makefile in ws/tb."""
+    text = (REPO / "workspace" / "tb" / "Makefile").read_text()
+    (ws / "tb/Makefile").write_text("\n".join(ln for ln in text.splitlines() if not ln.startswith("include "))
+                                    + "\nshow:\n\t$(info $(VERILOG_SOURCES))$(info $(VERILOG_INCLUDE_DIRS))@:\n")
+    out = subprocess.run(["make", "-s", "-C", str(ws / "tb"), "show"], capture_output=True, text=True, check=True)
+    return [[Path(p).resolve() for p in line.split()] for line in out.stdout.splitlines()]
+
+
+def test_a_run_by_hand_reads_the_same_files(tmp_path):
+    """The adapter gives make its own list, but a run by hand uses the Makefile's: keep the two
+    in step, and keep the library lines the adapter relies on."""
+    from app.adapters.verilator_sim import sim_sources
 
     text = (REPO / "workspace" / "tb" / "Makefile").read_text()
     live = [ln.strip() for ln in text.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    sources = [ln for ln in live if re.match(r"VERILOG_SOURCES\b", ln)]
-    assert sources == [
-        "VERILOG_SOURCES += $(wildcard "
-        + " ".join(f"$(CURDIR)/../{d}/{g}" for d, g in SIM_SOURCE_GLOBS) + ")"
-    ]
     assert "EXTRA_ARGS += -y $(BSC_VERILOG_LIB)" in live
     assert any(ln.startswith("EXTRA_ARGS += --assert ") for ln in live)
+
+    ws = tmp_path / "it's(1)"  # no name for a shell
+    _files(ws, *MIXED)
+    files, dirs = _by_hand(ws)
+    assert files == [p.resolve() for p in sim_sources(ws / "tb")]
+    assert dirs == include_dirs(ws.resolve(), ws.resolve())
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize("include", ["cfg.svh", "rtl/cfg.svh"])
+def test_a_header_in_rtl_is_found_by_lint_and_by_the_check(tmp_path, include):
+    from app.adapters.verilator_lint import VerilatorLintAdapter
+    from app.adapters.verilator_sim import sim_sources
+
+    _files(tmp_path, "tb/Makefile")
+    (tmp_path / "rtl/ip").mkdir(parents=True)
+    (tmp_path / "rtl/cfg.svh").write_text("`define WIDTH 4\n")
+    # Each tool's own directory comes later: this one would make the two disagree.
+    (tmp_path / "tb/cfg.svh").write_text("`define WIDTH 5 nonsense\n")
+    body = "module {}(input logic [`WIDTH-1:0] i, output logic [3:0] o);\n  {}\nendmodule\n"
+    (tmp_path / "rtl/top.sv").write_text(f'`include "{include}"\n' + body.format("top", "leaf u_leaf (.i, .o);"))
+    (tmp_path / "rtl/ip/leaf.sv").write_text(f'`include "{include}"\n' + body.format("leaf", "assign o = i;"))
+
+    async def go():
+        lint = [x async for x in VerilatorLintAdapter().run("r1", str(tmp_path), {})][-1]
+        return lint, await check_design(tmp_path, tmp_path / "tb", sim_sources(tmp_path / "tb"), None,
+                                        include_dirs(tmp_path, tmp_path))
+
+    lint, problems = asyncio.run(go())
+    assert (lint.status, problems) == ("passed", []), lint
 
 
 def test_unsafe_for_make():
@@ -397,18 +517,19 @@ def test_check_design_searches_lib_dirs_and_refuses_an_untrusted_one(tmp_path):
     assert any("outside the workspace" in p and "Lib0.v" in p for p in problems), problems
 
 
-def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=()):
+def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=(), top="rtl/top.sv"):
     from app.adapters import verilator_sim
 
-    (tmp_path / "tb").mkdir()
+    (tmp_path / "tb").mkdir(exist_ok=True)
     (tmp_path / "tb" / "Makefile").write_text("")
-    for rel in ("rtl/top.sv", "rtl_gen/mkQ.v", "rtl_gen/.planted.v", *extra):
+    for rel in (top, "rtl_gen/mkQ.v", "rtl_gen/.planted.v", *extra):
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / rel).write_text("")
     seen = {}
 
-    async def guard(ws, tb, sources, lib_dirs=None):
+    async def guard(ws, tb, sources, lib_dirs=None, include_dirs=None):
         seen["sources"] = [str(p) for p in sources]
+        seen["include_dirs"] = include_dirs
         seen["lib_dirs"] = lib_dirs
         return []
 
@@ -506,7 +627,7 @@ def test_lint_searches_rtl_gen_and_bsc_library(tmp_path, monkeypatch):
 
     (tmp_path / "rtl").mkdir()
     (tmp_path / "rtl" / "top.sv").write_text("module top; endmodule\n")
-    flags = ["verilator", "--lint-only", "-Wall", "--sv", "--timing"]
+    flags = ["verilator", "--lint-only", "-Wall", "--sv", "--timing", "+incdir+rtl", "+incdir+."]
     lib = ["-y", "/opt/bsc/lib/Verilog", str(BSC_WARNINGS_OFF)]  # the warning settings before the files
     assert _lint_cmd(tmp_path, monkeypatch, {}) == [*flags, *lib, "rtl/top.sv"]
     (tmp_path / "rtl_gen").mkdir()

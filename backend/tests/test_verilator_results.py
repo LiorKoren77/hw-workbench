@@ -495,12 +495,19 @@ def test_only_the_user_can_force_a_run_on_out_of_date_verilog(tmp_path):
                     reason="cocotb not installed")
 def test_the_named_test_runs_and_the_failing_one_is_shown(tmp_path):
     """With the real tools: which tests run, and which part of the waveform the result has."""
-    (tmp_path / "rtl").mkdir()
+    # The design is all of rtl/, with its headers: the one next to the testbench does not build.
+    (tmp_path / "rtl/ip").mkdir(parents=True)
+    (tmp_path / "rtl/cfg.svh").write_text("`define STEP 16'h1\n")
+    (tmp_path / "rtl/ip/plus.sv").write_text(
+        '`include "rtl/cfg.svh"\nmodule plus (input logic [15:0] i, output logic [15:0] o);\n'
+        "  assign o = i + `STEP;\nendmodule\n")
     (tmp_path / "rtl/cnt.sv").write_text(
-        "module cnt (input logic clk, output logic [15:0] q);\n"
-        "  initial q = 16'h0;\n  always_ff @(posedge clk) q <= q + 16'h1;\nendmodule\n")
+        '`include "cfg.svh"\nmodule cnt (input logic clk, output logic [15:0] q);\n  logic [15:0] next;\n'
+        "  plus u_plus (.i(q), .o(next));\n"
+        "  initial q = `STEP - 16'h1;\n  always_ff @(posedge clk) q <= next;\nendmodule\n")
     tb = tmp_path / "tb"
     tb.mkdir()
+    (tb / "cfg.svh").write_text("`define STEP nonsense\n")
     makefile = (Path(__file__).parents[2] / "workspace/tb/Makefile").read_text()
     # A name left in the Makefile must not make a run of all tests a partial one.
     (tb / "Makefile").write_text("TESTCASE = test_ok\n" + makefile.replace("= soc_top", "= cnt").replace("= test_soc", "= test_cnt"))

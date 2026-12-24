@@ -14,6 +14,7 @@ from app.adapters.base import USER_ONLY, DiagnosticList, ToolAdapter, ToolParams
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib, check_design
+from app.services.rtl_files import include_dirs, verilog_files
 from app.services.sandbox import (
     SandboxError,
     kill_process_group,
@@ -71,12 +72,6 @@ class WaveformPreview:
 
 WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
 
-# The RTL every simulation compiles: hand-written SystemVerilog and Verilog, and bsc's
-# output. The adapter checks these files and then gives make this exact list
-# (VERILOG_SOURCES=... on make's command line overrides the Makefile's own wildcard), so
-# the build compiles what the guard parsed, in the same order. Dot files are skipped, as
-# make's $(wildcard) skips them when the Makefile is run by hand.
-SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
 # Where the testbench builds, under its directory. Passed on make's command line, so it also
 # replaces a SIM_BUILD set in the Makefile. Removed before every run: make and Verilator
 # compare file times, so they would reuse a build made from other files or with other flags.
@@ -90,12 +85,12 @@ _MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
 
 def sim_sources(tb_dir: Path) -> list[Path]:
-    """The RTL files the testbench build compiles, in order."""
-    return [
-        p for d, pattern in SIM_SOURCE_GLOBS
-        for p in sorted((tb_dir.parent / d).glob(pattern))
-        if not p.name.startswith(".")
-    ]
+    """The RTL every simulation compiles, in order: the hand-written files under rtl/, as
+    verilator_lint reads them, and bsc's output. The adapter checks these files and then gives
+    make this exact list (VERILOG_SOURCES=... on make's command line replaces the Makefile's
+    own), so the build compiles what the guard parsed."""
+    generated = sorted(p for p in (tb_dir.parent / "rtl_gen").glob("*.v") if not p.name.startswith("."))
+    return verilog_files(tb_dir.parent / "rtl") + generated
 
 
 def unsafe_for_make(paths: list[Path]) -> list[str]:
@@ -154,9 +149,19 @@ class VerilatorSimAdapter(ToolAdapter):
 
         # Check the files the build compiles, as Verilator parses them (with bsc's library
         # on the search path), before anything is compiled or run.
-        sources = sim_sources(tb_dir)
         lib = bsc_verilog_lib()
-        unsafe = unsafe_for_make([*sources, BSC_WARNINGS_OFF, *([lib] if lib is not None else [])])
+        root = Path(workspace_dir).resolve()
+        # Before Verilator reads them: its messages print lines of the files. The directories
+        # first: one elsewhere is not even listed.
+        outside = [d for d in (tb_dir.parent / "rtl", tb_dir.parent / "rtl_gen") if not d.resolve().is_relative_to(root)]
+        sources = sim_sources(tb_dir) if not outside else []
+        if outside := outside or [p for p in sources if not p.resolve().is_relative_to(root)]:
+            msg = "These are outside the workspace, or links to there: " + ", ".join(str(p) for p in outside[:8])
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+        includes = include_dirs(root, tb_dir.parent)
+        unsafe = unsafe_for_make([*sources, *includes, BSC_WARNINGS_OFF, *([lib] if lib is not None else [])])
         if unsafe:
             msg = ("Rename these files (letters, digits and _ . + - only), so make gets "
                    "them as checked: " + ", ".join(unsafe[:8]))
@@ -164,7 +169,6 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
         # Before the build: a result about Verilog that is not from the .bs files as they are.
-        root = Path(workspace_dir).resolve()
         fresh = await to_thread_to_the_end(
             bsc_sources.check, root,
             [p.relative_to(root).as_posix() for p in sources if p.is_relative_to(root)])
@@ -177,7 +181,7 @@ class VerilatorSimAdapter(ToolAdapter):
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
         try:
             problems = await check_design(
-                Path(workspace_dir), tb_dir, sources, [lib] if lib is not None else None
+                root, tb_dir, sources, [lib] if lib is not None else None, includes
             )
         except SandboxError as exc:
             problems = [str(exc)]
@@ -201,6 +205,7 @@ class VerilatorSimAdapter(ToolAdapter):
             # Exactly the files the guard checked, after the warning settings; overrides the
             # Makefile's VERILOG_SOURCES.
             "VERILOG_SOURCES=" + " ".join(str(p) for p in [BSC_WARNINGS_OFF, *sources]),
+            "VERILOG_INCLUDE_DIRS=" + " ".join(map(str, includes)),
             f"SIM_BUILD={SIM_BUILD}",
         ]
         if lib is not None:
