@@ -24,11 +24,11 @@ class GeminiSession(LLMSession):
         self._client = genai.Client(http_options=types.HttpOptions(timeout=int(llm_timeout_seconds() * 1000)))
         self._model = model
         # Only our function declarations: no built-in Google Search, URL context or code execution.
+        # No temperature: Google advises against setting it from Gemini 3 on.
         self._config = types.GenerateContentConfig(
             system_instruction=system_prompt,
             tools=self._tool_config(tools),
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-            temperature=0.1,
         )
         self._contents = [self._content(m) for m in messages]
 
@@ -51,7 +51,7 @@ class GeminiSession(LLMSession):
             config=self._config,
         )
         content = _first_content(resp)
-        # Preserve native Content verbatim (retains Gemini 2.5/3 thought signatures)
+        # Preserve native Content verbatim (retains the thought signatures)
         self._contents.append(content)
 
         calls = [
@@ -65,7 +65,14 @@ class GeminiSession(LLMSession):
         return StepResponse(text="" if calls else (resp.text or ""), tool_calls=calls)
 
     def add_tool_results(self, results: ToolResults) -> None:
-        parts = [self._types.Part.from_function_response(name=tc.name, response=res) for tc, res in results]
+        # Gemini matches a result to its call by the id. An id made up in step() stays here.
+        given = {part.function_call.id for part in self._contents[-1].parts if part.function_call}
+        parts = [
+            self._types.Part.from_function_response(
+                name=tc.name, response=res, id=tc.call_id if tc.call_id in given else None
+            )
+            for tc, res in results
+        ]
         self._contents.append(self._types.Content(role="user", parts=parts))
 
 

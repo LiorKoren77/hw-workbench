@@ -24,7 +24,7 @@ __all__ = [
 ]
 
 DEFAULT_MODELS = {
-    "gemini": "gemini-2.5-flash",
+    "gemini": "gemini-3.5-flash-lite",
     "anthropic": "claude-haiku-5-5",
     "openai": "gpt-4.1",
 }
@@ -60,15 +60,23 @@ def create_llm_session(
         raise ValueError(f"Unsupported provider: {resolved_provider}")
     resolved_model = model or os.getenv("AGENT_MODEL") or DEFAULT_MODELS[resolved_provider]
 
-    # Imported lazily: each module pulls in only its own SDK.
-    if resolved_provider == "gemini":
-        from app.agent.providers.gemini_session import GeminiSession
+    # Imported lazily: each session pulls in only its own SDK.
+    try:
+        if resolved_provider == "gemini":
+            from app.agent.providers.gemini_session import GeminiSession
 
-        return GeminiSession(resolved_model, system_prompt, messages, tools)
-    if resolved_provider == "anthropic":
-        from app.agent.providers.anthropic_session import AnthropicSession
+            return GeminiSession(resolved_model, system_prompt, messages, tools)
+        if resolved_provider == "anthropic":
+            from app.agent.providers.anthropic_session import AnthropicSession
 
-        return AnthropicSession(resolved_model, system_prompt, messages, tools)
-    from app.agent.providers.openai_session import OpenAISession
+            return AnthropicSession(resolved_model, system_prompt, messages, tools)
+        from app.agent.providers.openai_session import OpenAISession
 
-    return OpenAISession(resolved_model, system_prompt, messages, tools)
+        return OpenAISession(resolved_model, system_prompt, messages, tools)
+    except ImportError as exc:
+        # Mostly an environment older than pyproject.toml, but not only: a SOCKS proxy, for
+        # one, needs a package of its own, and exc then says which.
+        raise ProviderError(
+            f"The {resolved_provider} provider cannot start: {str(exc).rstrip('.')}. "
+            "If its own package is missing, run `uv sync` in backend/."
+        ) from exc
