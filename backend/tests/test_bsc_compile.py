@@ -592,6 +592,103 @@ def test_violated_rtl_assertion_fails_the_simulation(tmp_path):
     assert "no_nine" in first.message and "a is 9" in first.message
 
 
+CNT = """
+    `include "cfg.svh"
+    module cnt(input logic clk, output logic [7:0] q);
+        initial q = 0;
+        always_ff @(posedge clk) q <= q + `STEP;
+    endmodule
+"""
+
+
+def _cnt_workspace(ws: Path, rtl: str = CNT) -> None:
+    """A counter, and a test that passes only if it counts by one."""
+    _write(ws, "rtl/cnt.sv", rtl)
+    _write(ws, "tb/cfg.svh", "`define STEP 8'd1\n")
+    makefile = (REPO / "workspace/tb/Makefile").read_text()
+    makefile = makefile.replace("TOPLEVEL = soc_top", "TOPLEVEL = cnt").replace("MODULE = test_soc", "MODULE = test_c")
+    _write(ws, "tb/Makefile", makefile)
+    _write(ws, "tb/test_c.py", """
+        import cocotb
+        from cocotb.clock import Clock
+        from cocotb.triggers import ClockCycles
+
+        @cocotb.test()
+        async def counts_by_one(dut):
+            cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+            await ClockCycles(dut.clk, 2)
+            before = int(dut.q.value)
+            await ClockCycles(dut.clk, 1)
+            assert int(dut.q.value) == before + 1
+    """)
+
+
+def _simulate(ws: Path, **params) -> tuple[ToolRunResult, str]:
+    from app.adapters.verilator_sim import VerilatorSimAdapter
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r4", str(ws), params)]
+
+    out = asyncio.run(go())
+    return out[-1], "\n".join(x for x in out if isinstance(x, str))[-3000:]
+
+
+@needs_cocotb
+def test_cocotb_sim_is_built_from_the_files_as_they_are_now(tmp_path):
+    """Changes that file times do not show: an included header, and a source replaced by
+    one with an older time. Then no source at all, with the last build still there. The
+    Makefile sets its own build directory, which must not matter."""
+    _cnt_workspace(tmp_path)
+    makefile = tmp_path / "tb/Makefile"
+    makefile.write_text("SIM_BUILD = other\n" + makefile.read_text())
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "passed", (res, log)
+
+    (tmp_path / "tb/cfg.svh").write_text("`define STEP 8'd2\n")
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "failed" and "1/1 tests failed" in res.summary, (res, log)
+
+    (tmp_path / "tb/cfg.svh").write_text("`define STEP 8'd1\n")
+    older = _write(tmp_path, "rtl/cnt.sv", CNT.replace("q + `STEP", "q - `STEP"))
+    os.utime(older, (1, 1))
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "failed" and "1/1 tests failed" in res.summary, (res, log)
+
+    older.unlink()
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "failed" and "No RTL source files" in res.summary, (res, log)
+
+
+@needs_cocotb
+def test_cocotb_sim_uses_the_flags_and_the_top_of_this_run(tmp_path):
+    """Another TOPLEVEL in the Makefile, and coverage switched on. The C++ file with main()
+    is not part of the design, but coverage changes how it is compiled."""
+    _cnt_workspace(tmp_path)
+    _write(tmp_path, "rtl/stuck.sv", CNT.replace("module cnt", "module stuck").replace("q + `STEP", "q"))
+    makefile = tmp_path / "tb/Makefile"
+    text = makefile.read_text()
+    makefile.write_text(text.replace("TOPLEVEL = cnt", "TOPLEVEL = stuck"))
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "failed" and "1/1 tests failed" in res.summary, (res, log)
+
+    makefile.write_text(text)
+    res, log = _simulate(tmp_path, coverage=True)
+    assert res.status == "passed", (res, log)
+    assert res.metadata["coverage"] and res.metadata["coverage"]["lines_found"] > 0, (res, log)
+
+
+@needs_cocotb
+def test_cocotb_sim_with_a_verilator_warning_fails_every_time(tmp_path):
+    _cnt_workspace(tmp_path, CNT.replace("logic [7:0] q)", "logic [7:0] q, input logic [15:0] wide, output logic [7:0] low)")
+                   .replace("endmodule", "    assign low = wide;\nendmodule"))
+    first, log = _simulate(tmp_path, coverage=False)
+    assert first.status == "failed" and "no tests ran" in first.summary, (first, log)
+    assert [d.severity for d in first.diagnostics] == ["warning"], (first, log)
+    again, log = _simulate(tmp_path, coverage=False)
+    assert (again.status, again.summary) == (first.status, first.summary), (again, log)
+    assert again.diagnostics == first.diagnostics
+
+
 @needs_bsc
 def test_bsc_compiles_a_top_level_design_without_reading_the_workspace(tmp_path):
     _gcd(tmp_path, "GCD.bs")

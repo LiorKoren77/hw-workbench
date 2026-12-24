@@ -179,8 +179,9 @@ def test_check_design_refuses_a_design_that_does_not_parse(tmp_path):
     assert problems and "does not parse" in problems[0]
 
 
-def test_check_design_with_no_sources_is_empty(tmp_path):
-    assert asyncio.run(check_design(tmp_path, tmp_path, [])) == []
+def test_check_design_with_no_sources_is_a_problem(tmp_path):
+    problems = asyncio.run(check_design(tmp_path, tmp_path, []))
+    assert len(problems) == 1 and "No RTL source files" in problems[0]
 
 
 def test_guard_is_wired_into_the_simulator():
@@ -287,6 +288,7 @@ def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     assert seen["lib_dirs"] == [lib]
     assert "VERILOG_SOURCES=" + " ".join(seen["sources"]) in seen["cmd"]
     assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
+    assert "SIM_BUILD=sim_build" in seen["cmd"]  # the directory that was emptied
 
 
 def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
@@ -295,9 +297,13 @@ def test_sim_without_bsc_passes_no_library(tmp_path, monkeypatch):
     assert not any(a.startswith("BSC_VERILOG_LIB") for a in seen["cmd"])
 
 
-def test_sim_turns_assertions_on_through_the_environment(monkeypatch):
+@pytest.mark.parametrize(("ccache", "cache"), [
+    ("/usr/bin/ccache", {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M"}),
+    (None, {}),
+])
+def test_sim_turns_assertions_on_through_the_environment(monkeypatch, ccache, cache):
     """In the environment, so a Makefile's own `EXTRA_ARGS +=` adds to it; on make's command
-    line it would replace the Makefile's."""
+    line it would replace the Makefile's. ccache is used where it is installed."""
     from app.adapters import verilator_sim
 
     seen = {}
@@ -308,9 +314,10 @@ def test_sim_turns_assertions_on_through_the_environment(monkeypatch):
     monkeypatch.setenv("SOME_API_KEY", "secret")
     monkeypatch.setattr(verilator_sim, "without_network", lambda c: c)
     monkeypatch.setattr(verilator_sim, "spawn_contained", spawn)
+    monkeypatch.setattr(verilator_sim.shutil, "which", lambda name, path=None: ccache)
     asyncio.run(verilator_sim.VerilatorSimAdapter()._spawn_process(["make", "-C", "tb"]))
     assert seen["cmd"] == ["make", "-C", "tb"]
-    assert seen["env"] == {**sandbox.tool_env(), "EXTRA_ARGS": "--assert"}  # and still no secrets
+    assert seen["env"] == {**sandbox.tool_env(), "EXTRA_ARGS": "--assert"} | cache  # and still no secrets
 
 
 def test_sim_refuses_a_source_name_make_would_split(tmp_path, monkeypatch):

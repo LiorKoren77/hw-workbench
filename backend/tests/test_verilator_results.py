@@ -1,5 +1,12 @@
+import asyncio
+import os
+import threading
+import time
 from pathlib import Path
 
+import pytest
+
+from app.adapters import verilator_sim
 from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
 from app.models import Diagnostic
 from app.services.verilator_reports import parse_cocotb_results
@@ -98,6 +105,7 @@ def test_clear_stale_outputs(tmp_path):
         tb / "sim_build" / "coverage.dat",
         tb / "sim_build" / "dump.fst",
         tb / "sim_build" / "dump.fst.hier",
+        tb / "sim_build" / "Vtop.mk",
         tb / "dump.vcd",
     ]
     keep = [
@@ -112,6 +120,114 @@ def test_clear_stale_outputs(tmp_path):
     VerilatorSimAdapter()._clear_stale_outputs(tb)
     assert not any(f.exists() for f in stale)
     assert all(f.exists() for f in keep)
+    assert not (tb / "sim_build").exists()
+
+
+def test_the_old_build_is_removed_without_following_links(tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "sub").mkdir(parents=True)
+    (outside / "keep.cpp").write_text("x")
+    (outside / "sub/keep.o").write_text("x")
+    kept = sorted(outside.rglob("*"))
+    tb = tmp_path / "ws/tb"
+    build = tb / "sim_build"
+    clear = VerilatorSimAdapter()._clear_stale_outputs
+
+    build.mkdir(parents=True)
+    (build / "sub").symlink_to(outside / "sub")
+    (build / "verilated.o").symlink_to(outside / "keep.cpp")
+    (build / "locked").mkdir(mode=0)  # what a testbench made unreadable goes too
+    clear(tb)
+    assert not os.path.lexists(build)
+    build.symlink_to(outside)
+    clear(tb)
+    assert not os.path.lexists(build)
+    build.symlink_to("nowhere")
+    clear(tb)
+    assert not os.path.lexists(build)
+    build.write_text("a file")
+    clear(tb)
+    assert not os.path.lexists(build)
+    assert sorted(outside.rglob("*")) == kept
+
+
+async def _no_problems(*args):
+    return []
+
+
+def _run_with_fake_make(ws: Path, monkeypatch, make):
+    """Run the adapter with make(tb_dir) in place of the real process."""
+    (ws / "rtl").mkdir(exist_ok=True)
+    (ws / "rtl/top.sv").write_text("")
+    (ws / "tb").mkdir(exist_ok=True)
+    (ws / "tb/Makefile").write_text("")
+
+    async def spawn(self, cmd):
+        make(ws / "tb")
+        return await asyncio.create_subprocess_exec("true", stdout=asyncio.subprocess.PIPE)
+
+    monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
+    monkeypatch.setattr(VerilatorSimAdapter, "_spawn_process", spawn)
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r", str(ws), {"coverage": False})]
+
+    return asyncio.run(go())[-1]
+
+
+@pytest.mark.parametrize(("build_dir", "status"), [("sim_build", "passed"), ("other", "failed")])
+def test_a_pass_needs_a_build_in_the_emptied_directory(tmp_path, monkeypatch, build_dir, status):
+    """A Makefile can still build elsewhere (`override SIM_BUILD`), where an older build may be."""
+    def make(tb):
+        assert not (tb / "sim_build").exists()
+        (tb / build_dir).mkdir(exist_ok=True)
+        (tb / build_dir / "Vtop.mk").write_text("")
+        _xml(tb, '<testcase name="a"/>')
+
+    (tmp_path / "tb/sim_build").mkdir(parents=True)
+    (tmp_path / "tb/sim_build/Vtop.mk").write_text("")
+    res = _run_with_fake_make(tmp_path, monkeypatch, make)
+    assert res.status == status
+    assert ("SIM_BUILD" in res.summary) == (status == "failed")
+
+
+def test_a_build_that_cannot_be_removed_fails_the_run(tmp_path, monkeypatch):
+    def refuse(self, tb_dir):
+        raise PermissionError(13, "Permission denied", str(tb_dir / "sim_build"))
+
+    monkeypatch.setattr(VerilatorSimAdapter, "_clear_stale_outputs", refuse)
+    started = []
+    res = _run_with_fake_make(tmp_path, monkeypatch, started.append)
+    assert res.status == "failed" and "Permission denied" in res.summary and "sim_build" in res.summary
+    assert started == []
+
+
+def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, monkeypatch):
+    """The thread goes on after a cancel: it must not delete files of the next run."""
+    begun, done = threading.Event(), threading.Event()
+
+    def slow(self, tb_dir):
+        begun.set()
+        time.sleep(0.2)
+        done.set()
+
+    monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
+    monkeypatch.setattr(VerilatorSimAdapter, "_clear_stale_outputs", slow)
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "tb/Makefile").write_text("")
+
+    async def collect():
+        return [x async for x in VerilatorSimAdapter().run("r", str(tmp_path), {})]
+
+    async def go():
+        run = asyncio.create_task(collect())
+        await asyncio.to_thread(begun.wait, 5)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        return done.is_set()
+
+    assert asyncio.run(go())
 
 
 def test_failed_assertion_is_a_diagnostic():

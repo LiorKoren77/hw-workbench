@@ -1,6 +1,8 @@
 import asyncio
 import contextlib
+import os
 import re
+import shutil
 from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -19,7 +21,7 @@ from app.services.sandbox import (
     tool_env,
     without_network,
 )
-from app.services.tool_jail import heavy_tool_slot
+from app.services.tool_jail import heavy_tool_slot, remove_tree
 from app.services.verilator_reports import (
     collect_verilator_coverage,
     parse_cocotb_results,
@@ -63,6 +65,10 @@ WAVEFORM_PREVIEW_TIMEOUT_S = 20.0
 # the build compiles what the guard parsed, in the same order. Dot files are skipped, as
 # make's $(wildcard) skips them when the Makefile is run by hand.
 SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
+# Where the testbench builds, under its directory. Passed on make's command line, so it also
+# replaces a SIM_BUILD set in the Makefile. Removed before every run: make and Verilator
+# compare file times, so they would reuse a build made from other files or with other flags.
+SIM_BUILD = "sim_build"
 # A path make passes on without splitting or expanding it: no space, $, quote, #, ...
 _MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
@@ -154,6 +160,7 @@ class VerilatorSimAdapter(ToolAdapter):
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
             # Exactly the files the guard checked; overrides the Makefile's VERILOG_SOURCES.
             "VERILOG_SOURCES=" + " ".join(str(p) for p in sources),
+            f"SIM_BUILD={SIM_BUILD}",
         ]
         if lib is not None:
             # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
@@ -162,7 +169,17 @@ class VerilatorSimAdapter(ToolAdapter):
             cmd.append(f"COCOTB_TESTCASE={cfg.testcase}")  # TESTCASE is deprecated in cocotb 2.x
         yield f"[verilator] Running: {' '.join(cmd)}"
 
-        self._clear_stale_outputs(tb_dir)
+        clearing = asyncio.create_task(asyncio.to_thread(self._clear_stale_outputs, tb_dir))
+        try:
+            await asyncio.shield(clearing)
+        except OSError as exc:
+            msg = f"Could not remove the previous run's files, so nothing was run: {exc}"
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+        finally:
+            # A cancel does not stop the thread: it must not delete the next run's files.
+            await asyncio.wait([clearing])
         try:
             proc = await self._spawn_process(cmd)
         except SandboxError as exc:
@@ -208,6 +225,13 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         tests = parse_cocotb_results(tb_dir / "results.xml")
+        if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
+            # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
+            msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
+                   "of older files. Remove SIM_BUILD from the Makefile and include cocotb's Makefile.sim.")
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
         coverage, coverage_logs = (
             await collect_verilator_coverage(tb_dir)
             if (cfg.coverage and rc == 0)
@@ -221,6 +245,14 @@ class VerilatorSimAdapter(ToolAdapter):
         )
 
     def _clear_stale_outputs(self, tb_dir: Path) -> None:
+        # The whole build, also what a killed run left half written. A link is removed, not
+        # followed: what it points to may be outside the workspace.
+        build = tb_dir / SIM_BUILD
+        if build.is_symlink() or build.is_file():
+            build.unlink()
+        remove_tree(build)
+        if os.path.lexists(build):
+            raise OSError(f"cannot remove {build}")
         # Remove outputs from a previous run so a failed run cannot report stale results.
         (tb_dir / "results.xml").unlink(missing_ok=True)
         (tb_dir / "coverage.info").unlink(missing_ok=True)
@@ -243,9 +275,16 @@ class VerilatorSimAdapter(ToolAdapter):
         # --assert: without it Verilator ignores the RTL's assertions. In the environment, so
         # it reaches any testbench's Makefile and `EXTRA_ARGS +=` there adds to it; on make's
         # command line it would replace the Makefile's own flags.
+        env = {**tool_env(), "EXTRA_ARGS": "--assert"}
+        # Every build starts empty (see SIM_BUILD), so without a cache each run compiles
+        # Verilator's runtime again (about a minute). ccache keeps objects by the content they
+        # are made from (compiler, flags, preprocessed source), never by file times.
+        # Verilator's makefile puts OBJCACHE in front of every C++ compile and sets the rest.
+        if shutil.which("ccache", path=env["PATH"]):
+            env |= {"OBJCACHE": "ccache", "CCACHE_MAXSIZE": "500M"}
         return await spawn_contained(
             without_network(cmd),
-            env={**tool_env(), "EXTRA_ARGS": "--assert"},
+            env=env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
