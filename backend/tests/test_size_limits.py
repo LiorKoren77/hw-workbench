@@ -4,6 +4,7 @@ that the model is the server's choice."""
 import asyncio
 import json
 import tracemalloc
+from pathlib import Path
 from types import SimpleNamespace as NS
 
 import pytest
@@ -14,6 +15,7 @@ from app.agent import agent_controller, tools
 from app.agent.usage_cap import DailyCap
 from app.agent.workspace_tools import (
     MAX_LINE_CHARS,
+    MAX_READ_CHARS,
     WORKSPACE_TOOLS,
     ReadFileArgs,
     _read_file,
@@ -122,7 +124,7 @@ def test_read_file_cuts_a_long_line_and_says_so(tmp_path):
 def test_read_file_counts_characters_as_they_are_sent(tmp_path, char):
     (tmp_path / "a.txt").write_text(f"{char * 60}\n" * 1000, encoding="utf-8")
     result = _read_file(ReadFileArgs(path="a.txt"), WorkspaceService(tmp_path))
-    assert len(json.dumps(result)) < tools.MAX_RESULT_CHARS
+    assert len(json.dumps(result["content"])) <= 2 * MAX_READ_CHARS
     assert result["truncated"] is True and result["range"][1] < 1000
     assert f"start_line={result['range'][1] + 1}" in result["note"]
 
@@ -155,7 +157,39 @@ def test_long_failure_messages_become_a_short_result():
     sent = tools.fit_result(tools._format_run_output(run))
     assert len(json.dumps(sent)) <= tools.MAX_RESULT_CHARS
     assert sent["summary"] == "300 failed" and sent["metadata"]["tests"]["failed"] == 300
-    assert "of 300" in sent["shortened"] and "message: cut to" in sent["shortened"]
+    assert "metadata.tests.failures: the first 10 of 300; metadata.tests.failures[].message: cut to 300" in sent["shortened"]
+
+
+def test_what_was_cut_is_told_for_each_part():
+    sent = tools.fit_result({"ok": False, "errors": ["x" * 5000] * 500, "lists": [["y"] * 900, ["y"] * 700],
+                             "log_tail": "a" * 20_000 + "end"})
+    said = sent["shortened"]
+    assert f"errors: the first {len(sent['errors'])} of 500; errors[]: cut to" in said
+    assert "lists[]: the first" in said and "of 900" in said and "log_tail: cut to" in said
+    assert sent["log_tail"].endswith("end")
+    many = tools.fit_result({"ok": True} | {f"k{i}": "x" * 5000 for i in range(30)})
+    assert many["shortened"].endswith("; and 10 more")
+
+
+def _nested(depth):
+    return {"a": _nested(depth - 1), "b": _nested(depth - 1), "c": _nested(depth - 1)} if depth else "\U0001f600" * 100
+
+
+@pytest.mark.parametrize("big", [
+    pytest.param({"k" * 40_000: 1}, id="a long name"),
+    pytest.param(_nested(6), id="many levels"),
+    pytest.param([[["\U0001f600" * 100] * 3] * 3] * 3, id="characters of 12 each"),
+])
+def test_a_result_that_cannot_be_shortened_keeps_the_outcome(big):
+    sent = tools.fit_result({"ok": False, "run_id": "r1", "status": "failed", "summary": "3 failed", "metadata": big})
+    assert len(json.dumps(sent)) <= tools.MAX_RESULT_CHARS
+    assert (sent["ok"], sent["run_id"], sent["status"], sent["summary"]) == (False, "r1", "failed", "3 failed")
+    assert "only these fields" in sent["shortened"]
+
+
+def test_metadata_of_any_type_reaches_the_model():
+    run = RunState(run_id="r1", tool_id="t", result=_result(metadata={"file": Path("rtl/a.sv"), "seen": {1}}))
+    assert json.loads(json.dumps(tools._format_run_output(run)))["metadata"] == {"file": "rtl/a.sv", "seen": [1]}
 
 
 def test_a_large_file_list_is_shortened(tmp_path):

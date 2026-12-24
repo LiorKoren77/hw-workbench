@@ -75,26 +75,33 @@ def fit_result(result: dict[str, Any]) -> dict[str, Any]:
     if len(json.dumps(result)) <= MAX_RESULT_CHARS:
         return result
     for items, chars in ((500, 12000), (200, 8000), (100, 4000), (50, 2000), (20, 1000), (10, 300), (3, 100)):
-        cut: dict[str, str] = {}
+        cut: dict[str, int] = {}
         shorter = {k: _shorten(v, k, items, chars, cut) for k, v in result.items()}
-        shorter["shortened"] = "This result was too long. " + "; ".join(f"{k}: {v}" for k, v in list(cut.items())[:20])
+        notes = [f"{path}: " + (f"the first {items} of {n}" if n else f"cut to {chars} characters")
+                 for path, n in cut.items()]
+        if len(notes) > 20:
+            notes[20:] = [f"and {len(notes) - 20} more"]
+        shorter["shortened"] = "This result was too long. " + "; ".join(notes)
         if len(json.dumps(shorter)) <= MAX_RESULT_CHARS:
-            break
-    return shorter
+            return shorter
+    # Too many levels or names for that: what the model needs to know in any case.
+    kept = {k: str(result[k])[:400] for k in ("run_id", "status", "summary", "error", "path") if k in result}
+    return {"ok": result.get("ok") is True, **kept,
+            "shortened": "This result was too long; only these fields are left of it."}
 
 
-def _shorten(value: Any, name: str, items: int, chars: int, cut: dict[str, str]) -> Any:
+def _shorten(value: Any, path: str, items: int, chars: int, cut: dict[str, int]) -> Any:
+    """value with every list, dict and text in it cut. cut gets the path of each cut one, with
+    the length of the (longest) list or dict there, or 0 for a text."""
     if isinstance(value, str) and len(value) > chars:
-        cut[name] = f"cut to {chars} characters"
-        return "[...] " + value[-chars:] if name == "log_tail" else value[:chars] + " [...]"
+        cut.setdefault(path, 0)
+        return "[...] " + value[-chars:] if path == "log_tail" else value[:chars] + " [...]"
+    if isinstance(value, dict | list | tuple) and len(value) > items:
+        cut[path] = max(cut.get(path, 0), len(value))
     if isinstance(value, dict):
-        if len(value) > items:
-            cut[name] = f"the first {items} of {len(value)}"
-        return {k: _shorten(v, str(k), items, chars, cut) for k, v in list(value.items())[:items]}
+        return {k: _shorten(v, f"{path}.{k}", items, chars, cut) for k, v in list(value.items())[:items]}
     if isinstance(value, list | tuple):
-        if len(value) > items:
-            cut[name] = f"the first {items} of {len(value)}"
-        return [_shorten(v, name, items, chars, cut) for v in value[:items]]
+        return [_shorten(v, f"{path}[]", items, chars, cut) for v in value[:items]]
     return value
 
 
@@ -186,7 +193,7 @@ def _format_run_output(run: RunState) -> dict[str, Any]:
         "summary": result.summary,
         "diagnostics": diagnostics,
         "artifacts": result.artifacts,
-        "metadata": result.metadata,
+        "metadata": result.model_dump(mode="json")["metadata"],  # it can hold any type
     }
     if (result.status != "passed" or not diagnostics) and run.logs:
         payload["log_tail"] = log_tail

@@ -16,7 +16,7 @@ from app.models import (
     ToolRunResult,
 )
 from app.services.sandbox import SandboxError, resolve_in_workspace
-from app.services.tool_jail import read_regular
+from app.services.tool_jail import read_beneath
 
 IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 SIZE_RE = re.compile(r"^(\d+)\s*(B|KB|MB|GB)?$", re.IGNORECASE)
@@ -70,14 +70,14 @@ class SocGeneratorAdapter(ToolAdapter):
             return
 
         yield f"[soc-gen] Loading IR from {spec_path.relative_to(root)}..."
-        spec, load_err = self._load_spec(spec_path)
+        spec, load_err = self._load_spec(root, spec_path)
         if load_err or spec is None:
             yield f"[soc-gen] ERROR: {load_err}"
             yield self._failed_result(run_id, load_err or "Failed to load spec")
             return
 
         yield f"[soc-gen] Loading protocols from {protocols_path.relative_to(root)}..."
-        protocols, proto_err = self._load_protocols(protocols_path)
+        protocols, proto_err = self._load_protocols(root, protocols_path)
         if proto_err or protocols is None:
             yield f"[soc-gen] ERROR: {proto_err}"
             yield self._failed_result(run_id, proto_err or "Failed to load protocols")
@@ -125,22 +125,22 @@ class SocGeneratorAdapter(ToolAdapter):
             artifacts={"rtl": str(out_path)},
         )
 
-    def _load_spec(self, spec_path: Path) -> tuple[SoCSpec | None, str | None]:
+    def _load_spec(self, root: Path, spec_path: Path) -> tuple[SoCSpec | None, str | None]:
         if not spec_path.is_file():
             return None, f"Spec file not found: {spec_path}"
         try:
-            raw = json.loads(read_regular(str(spec_path), MAX_SPEC_BYTES))
+            raw = json.loads(read_beneath(root, spec_path.relative_to(root).as_posix(), MAX_SPEC_BYTES))
             return SoCSpec.model_validate(raw), None
         except ValueError as exc:  # also not JSON, not the schema, or too large
             return None, f"Invalid SoC spec: {exc}"
 
     def _load_protocols(
-        self, protocols_path: Path
+        self, root: Path, protocols_path: Path
     ) -> tuple[dict[str, ProtocolSpec] | None, str | None]:
         if not protocols_path.is_file():
             return None, f"Protocols file not found: {protocols_path}"
         try:
-            raw = json.loads(read_regular(str(protocols_path), MAX_SPEC_BYTES))
+            raw = json.loads(read_beneath(root, protocols_path.relative_to(root).as_posix(), MAX_SPEC_BYTES))
             if not isinstance(raw, dict):
                 return None, "protocols.json must be a JSON object keyed by protocol name."
             bad = [k for k in raw if not IDENT_RE.fullmatch(k)]
