@@ -4,10 +4,15 @@ from pathlib import Path
 
 from app.services.sandbox import spawn_contained
 
+# A test chooses the length of its failure message, and the whole file is parsed in memory.
+MAX_RESULTS_BYTES = 8 * 1024 * 1024
+MAX_FAILURES = 100  # listed; "failed" counts them all
+MAX_FAILURE_CHARS = 2000
+
 
 def parse_cocotb_results(results_xml: Path) -> dict | None:
     """Parses cocotb's JUnit results.xml into structured test counts and failures."""
-    if not results_xml.is_file():
+    if not results_xml.is_file() or results_xml.stat().st_size > MAX_RESULTS_BYTES:
         return None
 
     try:
@@ -17,6 +22,7 @@ def parse_cocotb_results(results_xml: Path) -> dict | None:
     testcases = list(root.iter("testcase"))
 
     failures: list[dict[str, str]] = []
+    failed = 0
     skipped = 0
     for tc in testcases:
         if tc.find("skipped") is not None:
@@ -27,16 +33,15 @@ def parse_cocotb_results(results_xml: Path) -> dict | None:
         if fail is None:
             fail = tc.find("error")
         if fail is not None:
-            failures.append(
-                {
-                    "test": tc.attrib.get("name", "unknown"),
-                    "message": (fail.attrib.get("message") or fail.text or "").strip(),
-                }
-            )
+            failed += 1
+            message = (fail.attrib.get("message") or fail.text or "").strip()
+            if len(message) > MAX_FAILURE_CHARS:
+                message = message[:MAX_FAILURE_CHARS] + " [cut]"
+            if failed <= MAX_FAILURES:
+                failures.append({"test": tc.attrib.get("name", "unknown"), "message": message})
 
     # "total" excludes skipped tests so it means "tests that actually ran".
     total = len(testcases) - skipped
-    failed = len(failures)
     return {
         "total": total,
         "passed": total - failed,
@@ -64,7 +69,7 @@ async def collect_verilator_coverage(tb_dir: Path) -> tuple[dict | None, list[st
     if proc.returncode != 0 or not info_path.is_file():
         return None, ["[coverage] Failed to run verilator_coverage."]
 
-    stats = _parse_lcov_info(info_path)
+    stats = await asyncio.to_thread(_parse_lcov_info, info_path)
     logs = [
         "",
         (

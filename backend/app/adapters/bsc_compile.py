@@ -161,6 +161,7 @@ class BscCompileAdapter(ToolAdapter):
     display_name = "Bluespec compiler"
     capability = ToolCapability.GENERATOR
     params_model = BscCompileParams
+    heavy = True
     description = (
         "Compile a Bluespec Haskell (.bs) design to Verilog with bsc. The Verilog goes to "
         "rtl_gen/<module>.v; bsc's errors come back as diagnostics with file and line."

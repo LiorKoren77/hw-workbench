@@ -88,13 +88,11 @@ async def _run_eda_tool(
 ) -> dict[str, Any]:
     """Start an EDA adapter run and wait for it to finish."""
     run = run_service.start_run(name, args)
-    # Subscribe before yielding to the event loop so the end-of-run marker cannot be missed.
-    queue: asyncio.Queue = asyncio.Queue()
-    run.subscribers.add(queue)
     try:
         if on_run_started:
             await on_run_started(run.run_id, name)
-        await _wait_for_run_end(queue)
+        async with asyncio.timeout(EDA_TIMEOUT_SEC):
+            await run.ended.wait()
     except TimeoutError:
         await _stop_run(run_service, run)
         return {
@@ -110,8 +108,6 @@ async def _run_eda_tool(
         # The agent itself was cancelled (e.g. the client went away): do not leave the run behind.
         run_service.cancel_run(run.run_id)
         raise
-    finally:
-        run.subscribers.discard(queue)
     return _format_run_output(run)
 
 
@@ -120,12 +116,6 @@ async def _stop_run(run_service: RunService, run: RunState) -> None:
     task = run_service.cancel_run(run.run_id)
     if task is not None:
         await asyncio.wait({task}, timeout=STOP_WAIT_SEC)
-
-
-async def _wait_for_run_end(queue: asyncio.Queue) -> None:
-    async with asyncio.timeout(EDA_TIMEOUT_SEC):
-        while await queue.get() is not None:
-            pass
 
 
 def _format_run_output(run: RunState) -> dict[str, Any]:

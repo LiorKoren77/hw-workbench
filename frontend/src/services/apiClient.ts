@@ -17,7 +17,10 @@ export async function startToolRun(
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tool_id: toolId, params }),
   });
-  if (!res.ok) throw new Error(`Failed to start run: ${res.status}`);
+  if (!res.ok) {
+    const detail = await res.json().then((body) => body?.detail, () => null);
+    throw new Error(typeof detail === "string" ? detail : `Failed to start run: ${res.status}`);
+  }
   return res.json();
 }
 

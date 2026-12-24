@@ -1,9 +1,40 @@
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import AsyncIterator
 
 from pydantic import BaseModel
 
-from app.models import ToolCapability, ToolRunResult
+from app.models import Diagnostic, ToolCapability, ToolRunResult
+
+MAX_DIAGNOSTICS = 100  # listed of each severity; the rest are counted
+MAX_MESSAGE_CHARS = 2000
+
+
+class DiagnosticList:
+    """The diagnostics of one run, in order: the first MAX_DIAGNOSTICS of each severity, with
+    long messages cut, and the number of all of them. A design can print any number."""
+
+    def __init__(self) -> None:
+        self.listed: list[Diagnostic] = []
+        self.counts: Counter[str] = Counter()
+
+    def add(self, d: Diagnostic) -> None:
+        self.counts[d.severity] += 1
+        if self.counts[d.severity] <= MAX_DIAGNOSTICS:
+            if len(d.message) > MAX_MESSAGE_CHARS:
+                d = d.model_copy(update={"message": d.message[:MAX_MESSAGE_CHARS] + " [cut]"})
+            self.listed.append(d)
+
+    @property
+    def total(self) -> int:
+        return self.counts.total()
+
+    def note(self) -> str:
+        """For the summary, when not all are listed."""
+        if self.total == len(self.listed):
+            return ""
+        counts = " and ".join(f"{n} {severity}(s)" for severity, n in self.counts.items())
+        return f" There were {counts}; the first {MAX_DIAGNOSTICS} of each are listed."
 
 
 class EmptyParams(BaseModel):
@@ -14,6 +45,7 @@ class ToolAdapter(ABC):
     display_name: str
     capability: ToolCapability
     params_model: type[BaseModel] = EmptyParams
+    heavy: bool = False  # runs under tool_jail.heavy_tool_slot, so one at a time
 
     @classmethod
     def params_schema(cls) -> dict:

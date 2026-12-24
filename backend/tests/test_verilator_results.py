@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.adapters import verilator_sim
+from app.adapters.base import DiagnosticList
 from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
 from app.models import Diagnostic
 from app.services.verilator_reports import parse_cocotb_results
@@ -45,8 +46,11 @@ def test_parse_failure_error_skipped(tmp_path):
     }
 
 
-def _build(tests, rc=0, diags=None):
-    return VerilatorSimAdapter()._build_result("r", rc, diags or [], {}, "", tests, None)
+def _build(tests, rc=0, diags=()):
+    found = DiagnosticList()
+    for d in diags:
+        found.add(d)
+    return VerilatorSimAdapter()._build_result("r", rc, found, {}, "", tests, None)
 
 
 def _tests(tmp_path, body):

@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.adapters.base import ToolAdapter
+from app.adapters.base import DiagnosticList, ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.hdl_guard import bsc_verilog_lib
 from app.services.sandbox import (
@@ -86,7 +86,7 @@ class VerilatorLintAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        diagnostics: list[Diagnostic] = []
+        diagnostics = DiagnosticList()
         assert proc.stdout is not None
 
         async for raw_line in proc.stdout:
@@ -96,7 +96,7 @@ class VerilatorLintAdapter(ToolAdapter):
             match = VERILATOR_DIAG_RE.match(line)
             if match:
                 level, file_path, line_no, text = match.groups()
-                diagnostics.append(
+                diagnostics.add(
                     Diagnostic(
                         severity="error" if level == "Error" else "warning",
                         file=_rel(root, file_path),
@@ -106,11 +106,11 @@ class VerilatorLintAdapter(ToolAdapter):
                 )
 
         rc = await proc.wait()
-        passed = rc == 0 and not diagnostics
+        passed = rc == 0 and not diagnostics.total
         summary = (
             f"Lint passed cleanly ({len(rel_sources)} file(s))."
             if passed
-            else f"Lint finished with {len(diagnostics)} diagnostic(s) (exit code {rc})."
+            else f"Lint finished with {diagnostics.total} diagnostic(s) (exit code {rc}).{diagnostics.note()}"
         )
 
         yield ToolRunResult(
@@ -119,7 +119,7 @@ class VerilatorLintAdapter(ToolAdapter):
             capability=self.capability,
             status="passed" if passed else "failed",
             summary=summary,
-            diagnostics=diagnostics,
+            diagnostics=diagnostics.listed,
             metadata={"return_code": rc, "files": rel_sources},
         )
 

@@ -653,6 +653,7 @@ class FormalCheckAdapter(ToolAdapter):
     display_name = "SymbiYosys formal check"
     capability = ToolCapability.FORMAL
     params_model = FormalCheckParams
+    heavy = True
     description = (
         "Formal check with SymbiYosys: BMC, a proof, or cover, of the assertions in a top "
         "module. PASS with the number of assertions checked, or FAIL with the failing "

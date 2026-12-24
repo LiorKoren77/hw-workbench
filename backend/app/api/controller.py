@@ -5,6 +5,7 @@ from pydantic import BaseModel, ValidationError
 
 from app.agent.agent_controller import require_trusted_caller
 from app.dependencies import is_allowed_origin, run_service
+from app.services.run_service import TooManyRuns
 
 router = APIRouter()
 
@@ -22,6 +23,8 @@ async def start_run(req: StartRunRequest):
         run = run_service.start_run(req.tool_id, req.params)
     except KeyError as e:
         raise HTTPException(status_code=404, detail=str(e))
+    except TooManyRuns as e:
+        raise HTTPException(status_code=429, detail=str(e))
     except ValidationError as e:
         raise HTTPException(status_code=422, detail=e.errors(include_url=False, include_context=False, include_input=False))
     return {"run_id": run.run_id, "tool_id": run.tool_id}
@@ -50,25 +53,25 @@ async def stream_run(websocket: WebSocket, run_id: str):
         return
 
     await websocket.accept()
-    # No awaits between subscribing and snapshotting: the run publishes synchronously, so the
-    # queue receives exactly the events after this snapshot and nothing is lost or duplicated.
-    queue: asyncio.Queue = asyncio.Queue()
-    run.subscribers.add(queue)
-    snapshot = list(run.logs)
-    finished = run.result
+    news = asyncio.Event()
+    run.viewers.add(news)
+    seen, result_sent = 0, False
     try:
-        for line in snapshot:
-            await websocket.send_json({"type": "log", "line": line})
-        if finished is not None:
-            # Run already ended (a result is always set before the end); nothing more will be queued.
-            await websocket.send_json({"type": "result", "data": finished.model_dump()})
-            return
         while True:
-            event = await queue.get()
-            if event is None:
+            # Cleared and read before anything is awaited, so no line, result or end is missed.
+            news.clear()
+            ended = run.ended.is_set()
+            line, seen = run.next_line(seen)
+            if line is not None:
+                await websocket.send_json({"type": "log", "line": line})
+            elif run.result is not None and not result_sent:
+                result_sent = True
+                await websocket.send_json({"type": "result", "data": run.result.model_dump()})
+            elif ended:
                 break
-            await websocket.send_json(event)
+            else:
+                await news.wait()
     except WebSocketDisconnect:
         pass
     finally:
-        run.subscribers.discard(queue)
+        run.viewers.discard(news)

@@ -10,7 +10,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, Field
 
-from app.adapters.base import ToolAdapter
+from app.adapters.base import DiagnosticList, ToolAdapter
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.hdl_guard import bsc_verilog_lib, check_design
 from app.services.sandbox import (
@@ -110,6 +110,7 @@ class VerilatorSimAdapter(ToolAdapter):
     display_name = "Verilator + cocotb"
     capability = ToolCapability.SIMULATOR
     params_model = VerilatorSimParams
+    heavy = True
 
     async def run(
         self, run_id: str, workspace_dir: str, params: dict
@@ -207,14 +208,14 @@ class VerilatorSimAdapter(ToolAdapter):
             yield self._failed_result(run_id, msg)
             return
 
-        diagnostics: list[Diagnostic] = []
+        diagnostics = DiagnosticList()
         assert proc.stdout is not None
         try:
             async for raw_line in proc.stdout:
                 line = raw_line.decode("utf-8", errors="replace").rstrip()
                 yield line
                 if diag := self._parse_diagnostic(line, by_name):
-                    diagnostics.append(diag)
+                    diagnostics.add(diag)
             rc = await proc.wait()
         finally:
             # On cancellation or an early close: the build and the simulation are gone
@@ -222,7 +223,7 @@ class VerilatorSimAdapter(ToolAdapter):
             if proc.returncode is None:
                 await asyncio.shield(kill_process_group(proc))
 
-        tests = parse_cocotb_results(tb_dir / "results.xml")
+        tests = await asyncio.to_thread(parse_cocotb_results, tb_dir / "results.xml")
         if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
             # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
             msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
@@ -347,16 +348,16 @@ class VerilatorSimAdapter(ToolAdapter):
         self,
         run_id: str,
         rc: int,
-        diagnostics: list[Diagnostic],
+        diagnostics: DiagnosticList,
         artifacts: dict[str, str],
         waveform_table: str,
         tests: dict | None,
         coverage: dict | None,
     ) -> ToolRunResult:
-        has_errors = any(d.severity == "error" for d in diagnostics)
+        has_errors = diagnostics.counts["error"] > 0
         failure_reason = None
         if tests is None:
-            failure_reason = "no tests ran (results.xml missing or unreadable)"
+            failure_reason = "no tests ran (results.xml missing, unreadable or too large)"
         elif tests["total"] == 0:
             failure_reason = "no tests ran (results.xml reports 0 tests)"
         elif tests["failed"] > 0:
@@ -384,8 +385,8 @@ class VerilatorSimAdapter(ToolAdapter):
             tool_id=self.tool_id,
             capability=self.capability,
             status="passed" if passed else "failed",
-            summary=summary,
-            diagnostics=diagnostics,
+            summary=summary + diagnostics.note(),
+            diagnostics=diagnostics.listed,
             artifacts=artifacts,
             metadata={
                 "return_code": rc,
