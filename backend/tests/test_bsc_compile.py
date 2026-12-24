@@ -550,6 +550,129 @@ def test_bsc_output_simulates_with_cocotb(tmp_path):
     assert "BSC_VERILOG_LIB=" in log and "VERILOG_SOURCES=" in log
 
 
+@needs_bsc
+@needs_cocotb
+def test_cocotb_sim_of_bsc_library_modules(tmp_path):
+    """Everyday library modules that Verilator warns about: a sized and a one-place FIFO, a
+    RegFile, a memory with two clocks. No warning in bsc's own code stops the build, also not
+    one in a module this testbench does not use, and the design works."""
+    _write(tmp_path, "bh/Lib.bs", """
+        package Lib where
+
+        import FIFO
+        import RegFile
+        import BRAMCore
+
+        interface Lib =
+            sized :: FIFO (Bit 8)
+            loopy :: FIFO (Bit 8)
+            regs  :: RegFile (Bit 4) (Bit 8)
+            mem   :: BRAM_DUAL_PORT (Bit 4) (Bit 8)
+
+        {-# verilog mkLib #-}
+        mkLib :: Clock -> Reset -> Module Lib
+        mkLib clkB rstB = module
+            clkA <- exposeCurrentClock
+            rstA <- exposeCurrentReset
+            s :: FIFO (Bit 8) <- mkSizedFIFO 8
+            l :: FIFO (Bit 8) <- mkLFIFO
+            r :: RegFile (Bit 4) (Bit 8) <- mkRegFileFull
+            m :: BRAM_DUAL_PORT (Bit 4) (Bit 8) <- mkSyncBRAMCore2 16 False clkA rstA clkB rstB
+            interface
+                sized = s
+                loopy = l
+                regs = r
+                mem = m
+
+        {-# verilog mkOther #-}
+        mkOther :: Module (RegFile (Bit 4) (Bit 8))
+        mkOther = mkRegFileFull
+    """)
+    _, res = run_bsc(tmp_path, {"file": "bh/Lib.bs"})
+    assert res.status == "passed", res
+    text = (tmp_path / "rtl_gen/mkLib.v").read_text()
+    assert all(f"  {m} " in text for m in ("SizedFIFO", "FIFOL1", "RegFile", "BRAM2")), text
+    assert (tmp_path / "rtl_gen/mkOther.v").is_file()
+
+    makefile = (REPO / "workspace/tb/Makefile").read_text()
+    makefile = makefile.replace("TOPLEVEL = soc_top", "TOPLEVEL = mkLib").replace("MODULE = test_soc", "MODULE = test_l")
+    _write(tmp_path, "tb/Makefile", makefile)
+    _write(tmp_path, "tb/test_l.py", """
+        import cocotb
+        from cocotb.clock import Clock
+        from cocotb.triggers import FallingEdge
+
+        async def reset(dut):
+            for name in ("sized_enq", "sized_deq", "sized_clear", "loopy_enq", "loopy_deq",
+                         "loopy_clear", "regs_upd", "mem_a_put", "mem_b_put"):
+                getattr(dut, "EN_" + name).value = 0
+            dut.RST_N.value = 0
+            dut.RST_N_rstB.value = 0
+            cocotb.start_soon(Clock(dut.CLK, 10, unit="ns").start())
+            cocotb.start_soon(Clock(dut.CLK_clkB, 14, unit="ns").start())
+            for _ in range(4):
+                await FallingEdge(dut.CLK)
+            dut.RST_N.value = 1
+            dut.RST_N_rstB.value = 1
+            await FallingEdge(dut.CLK)
+
+        @cocotb.test()
+        async def fifos_keep_the_order(dut):
+            await reset(dut)
+            dut.EN_sized_enq.value = 1
+            for v in range(1, 9):
+                assert dut.RDY_sized_enq.value == 1
+                dut.sized_enq_1.value = v
+                await FallingEdge(dut.CLK)
+            dut.EN_sized_enq.value = 0
+            assert dut.RDY_sized_enq.value == 0  # full
+            dut.EN_sized_deq.value = 1
+            for v in range(1, 9):
+                assert dut.sized_first.value == v
+                await FallingEdge(dut.CLK)
+            dut.EN_sized_deq.value = 0
+            assert dut.RDY_sized_deq.value == 0  # empty
+
+            assert dut.RDY_loopy_deq.value == 0
+            dut.loopy_enq_1.value = 0x5A
+            dut.EN_loopy_enq.value = 1
+            await FallingEdge(dut.CLK)
+            dut.loopy_enq_1.value = 0xC3  # in, while the first one leaves
+            dut.EN_loopy_deq.value = 1
+            assert dut.loopy_first.value == 0x5A
+            await FallingEdge(dut.CLK)
+            assert dut.loopy_first.value == 0xC3
+
+        @cocotb.test()
+        async def memories_hold_what_was_written(dut):
+            await reset(dut)
+            dut.regs_upd_1.value = 3
+            dut.regs_upd_2.value = 0xAB
+            dut.EN_regs_upd.value = 1
+            await FallingEdge(dut.CLK)
+            dut.EN_regs_upd.value = 0
+            dut.regs_sub_1.value = 3
+            await FallingEdge(dut.CLK)
+            assert dut.regs_sub.value == 0xAB
+
+            ports = ((dut.CLK, "a", 2, 0x11), (dut.CLK_clkB, "b", 5, 0x22))
+            for write in (1, 0):  # each port writes its word, then reads the other port's
+                for (clk, port, own, value), (_, _, other, expected) in zip(ports, ports[::-1], strict=True):
+                    await FallingEdge(clk)
+                    getattr(dut, f"mem_{port}_put_write").value = write
+                    getattr(dut, f"mem_{port}_put_address").value = own if write else other
+                    getattr(dut, f"mem_{port}_put_datain").value = value
+                    getattr(dut, f"EN_mem_{port}_put").value = 1
+                    await FallingEdge(clk)
+                    getattr(dut, f"EN_mem_{port}_put").value = 0
+                    if not write:
+                        assert getattr(dut, f"mem_{port}_read").value == expected
+    """)
+    res, log = _simulate(tmp_path, coverage=False)
+    assert res.status == "passed", (res, log)
+    assert res.metadata["tests"]["passed"] == 2, (res, log)
+
+
 @needs_cocotb
 def test_violated_rtl_assertion_fails_the_simulation(tmp_path):
     """The cocotb test itself passes; only the RTL's own assertion sees the bad value. The

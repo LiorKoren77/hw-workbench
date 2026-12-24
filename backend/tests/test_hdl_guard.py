@@ -1,6 +1,7 @@
 """The sim-time design guard (app.services.hdl_guard): checks RTL as Verilator parses it."""
 
 import asyncio
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -210,8 +211,6 @@ def test_sim_sources_take_sv_and_v_and_bsc_output(tmp_path):
 def test_sim_sources_match_the_testbench_makefile():
     """The adapter gives make its own list, but a run by hand uses the Makefile's wildcard:
     keep the two in step, and keep the library lines the adapter relies on."""
-    import re
-
     from app.adapters.verilator_sim import SIM_SOURCE_GLOBS
 
     text = (REPO / "workspace" / "tb" / "Makefile").read_text()
@@ -282,11 +281,17 @@ def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=()):
 
 def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     lib = Path("/opt/bsc/lib/Verilog")
+    from app.adapters.verilator_sim import BSC_WARNINGS_OFF
+
     seen = _capture_sim_cmd(tmp_path, monkeypatch, lib)
     ws = tmp_path.resolve()
     assert seen["sources"] == [str(ws / "rtl/top.sv"), str(ws / "rtl_gen/mkQ.v")]  # no dot file
     assert seen["lib_dirs"] == [lib]
-    assert "VERILOG_SOURCES=" + " ".join(seen["sources"]) in seen["cmd"]
+    # Before them only the app's own warning settings, which hold no RTL.
+    assert "VERILOG_SOURCES=" + " ".join([str(BSC_WARNINGS_OFF), *seen["sources"]]) in seen["cmd"]
+    rules = [ln for ln in BSC_WARNINGS_OFF.read_text().splitlines() if ln and not ln.startswith("//")]
+    assert rules[0] == "`verilator_config"
+    assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "\*/(rtl_gen|lib/Verilog)/\*\.v"', ln) for ln in rules[1:])
     assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
     assert "SIM_BUILD=sim_build" in seen["cmd"]  # the directory that was emptied
 

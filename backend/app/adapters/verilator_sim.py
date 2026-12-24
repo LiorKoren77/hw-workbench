@@ -83,6 +83,10 @@ SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
 # replaces a SIM_BUILD set in the Makefile. Removed before every run: make and Verilator
 # compare file times, so they would reuse a build made from other files or with other flags.
 SIM_BUILD = "sim_build"
+# Switches Verilator's warnings off for bsc's output and library, and nothing else. It goes
+# before the sources in VERILOG_SOURCES, so it works with any testbench's Makefile. The guard
+# does not need it: its parse is not stopped by warnings.
+BSC_WARNINGS_OFF = Path(__file__).resolve().with_name("bsc_generated.vlt")
 # A path make passes on without splitting or expanding it: no space, $, quote, #, ...
 _MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")
 
@@ -141,7 +145,7 @@ class VerilatorSimAdapter(ToolAdapter):
         # on the search path), before anything is compiled or run.
         sources = sim_sources(tb_dir)
         lib = bsc_verilog_lib()
-        unsafe = unsafe_for_make(sources + ([lib] if lib is not None else []))
+        unsafe = unsafe_for_make([*sources, BSC_WARNINGS_OFF, *([lib] if lib is not None else [])])
         if unsafe:
             msg = ("Rename these files (letters, digits and _ . + - only), so make gets "
                    "them as checked: " + ", ".join(unsafe[:8]))
@@ -172,8 +176,9 @@ class VerilatorSimAdapter(ToolAdapter):
             "SIM=verilator",
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
-            # Exactly the files the guard checked; overrides the Makefile's VERILOG_SOURCES.
-            "VERILOG_SOURCES=" + " ".join(str(p) for p in sources),
+            # Exactly the files the guard checked, after the warning settings; overrides the
+            # Makefile's VERILOG_SOURCES.
+            "VERILOG_SOURCES=" + " ".join(str(p) for p in [BSC_WARNINGS_OFF, *sources]),
             f"SIM_BUILD={SIM_BUILD}",
         ]
         if lib is not None:
