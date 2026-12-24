@@ -240,6 +240,13 @@ def test_code_behind_an_encoding_line_is_seen(line):
         check_python_source("tb/test_x.py", f"{line}\n# +AAo-import os\n")
 
 
+@pytest.mark.parametrize("source", ["x = 1\ry = 2\n", "x = 1\r\r\ny = 2\r\n"])
+def test_a_lone_carriage_return_is_refused(source):
+    with pytest.raises(PolicyError, match="carriage return"):
+        check_python_source("tb/test_x.py", source)
+    check_python_source("tb/test_x.py", "x = 1\r\ny = 2\r\n")
+
+
 @pytest.mark.parametrize("line", ["# coding: utf-8", "# -*- coding: utf8 -*-", "x = 1  # coding: not a first line"])
 def test_ordinary_encoding_lines_are_allowed(line):
     check_python_source("tb/test_x.py", f"{line}\nname = 'µs → ns'\n")
@@ -443,6 +450,8 @@ HDL_BYPASSES = {
     **{f"word_split_by_{ord(c):x}": f'initial $sys{c}tem("id");' for c in "\ufefb\ufffb\uffff"},
     "dumpfile_argument_from_a_macro": "`define P (f)\ninitial $dumpfile `P;",
     "define_in_the_middle_of_a_line": "logic a; `define I import\n",
+    "define_after_a_comment_of_two_lines": "`define I /*\n*/ import\n",
+    "string_of_two_lines": 'wire w; x "D\\\nPI-C" function int f(string s);',
     "import_in_a_macro_call": '`define F(x) x\n`F(import) "D\\\nPI-C" function int f(string s);',
     "import_and_string_in_a_macro_call": '`define F(x, y) x y\n`F(import, "DPI-C") function int f(string s);',
     "comment_end_split": '/* *\x1a/ initial $system("id"); /* */',

@@ -6,15 +6,19 @@ scans source text, and a text scan can disagree with the real parser. This guard
 every simulation, whoever wrote the files: the agent, the SoC generator, or anyone else
 sharing the workspace. It has two steps, and nothing is compiled or run in them:
 
-1. ``verilator -E``, run as the build is, prints the text that the build compiles: with the
-   includes and macros put in, and without comments. A DPI import and the name of a
-   ``$dumpfile`` are looked for there: the second step does not show them.
-2. ``verilator --xml-only`` parses that text, and only it: it cannot look for more modules in
-   the workspace, so what is parsed is what was printed. The run is refused if the design
-   calls something unsafe.
+1. ``verilator -E`` prints the text of the design: with the includes and macros put in, and
+   without comments. A DPI import and the name of a ``$dumpfile`` are looked for there: the
+   second step does not show them. No directive that could bring in more text may be left.
+2. ``verilator --xml-only`` parses that text. The run is refused if the design calls
+   something unsafe.
 
-The files that this text comes from (sources and includes) also go through the source
-check, which names the file and the reason in more cases.
+The build then compiles that text, not the files it came from: what runs is what was checked,
+whatever happens to the files, and no macro of the design reaches a library module. Its
+`line directives keep the names and lines of the files in every message.
+
+The files that the text comes from (sources and includes) also go through the source check,
+which names the file and the reason in more cases. Verilator runs under Landlock here, so an
+`include cannot bring a file of the server into an error message.
 
 ``--xml-only`` works in Verilator 5.020 and 5.036 (5.036 warns it is deprecated in favour
 of ``--json-only``, which 5.020 lacks). If a future Verilator drops it, the parse fails
@@ -32,8 +36,14 @@ from pathlib import Path, PurePosixPath
 from typing import TextIO
 
 from app.agent.policy import SAFE_PATH, PolicyError, check_hdl_source
-from app.services.sandbox import kill_process_group, spawn_contained, without_network
-from app.services.tool_jail import read_beneath, to_thread_to_the_end
+from app.services.landlock_exec import LANDLOCK_UNAVAILABLE
+from app.services.sandbox import (
+    kill_process_group,
+    spawn_contained,
+    tool_env,
+    without_network,
+)
+from app.services.tool_jail import jailed, read_beneath, to_thread_to_the_end
 
 PARSE_TIMEOUT_S = 60.0
 # The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
@@ -101,15 +111,20 @@ def _const_text(name: str) -> str | None:
     return bytes.fromhex(digits).lstrip(b"\0").decode("latin-1")
 
 
-# In the text that Verilator compiles, as -E prints it. It is what the parser gets except for a
-# `pragma line, which only the parser skips to its end (V3PreLex.l of 5.036), so none may be
-# there. Strings are not told apart: a message that holds one of these is refused too.
+# In the text that Verilator compiles, as -E prints it. It goes through the preprocessor once
+# more, so nothing may be left there that does something then: a directive that two macros made
+# together, or a `pragma line, which is skipped to its end (V3PreLex.l of 5.036). Strings are
+# not told apart: a message that holds one of these is refused too.
 # (what each starts with, all of it, why)
 _CUT = rb"(?:\\\n)*"  # a string can go on in the next line
 _FORBIDDEN_TEXT = [
-    (b"`pragma", re.compile(rb"`pragma\b"), "`pragma lines are not allowed"),
+    (b"`", re.compile(rb"`(?:pragma|define|undef|undefineall|include|ifdef|ifndef|elsif|else|endif)\b"),
+     "`pragma, or a directive that is made by a macro or is in a string"),
     (b'"', re.compile(b'"' + _CUT + _CUT.join([b"D", b"P", b"I"]) + rb"(?:" + _CUT + _CUT.join([b"-", b"C"])
                       + b")?" + _CUT + b'"'), "DPI imports/exports run native code"),
+    # However the string is written.
+    *((word, re.compile(word + rb'(?:\s|`line [^\n]*\n|/\*[^*]*\*/)*"'), "DPI imports/exports run native code")
+      for word in (b"import", b"export")),
     (b"$dumpfile", re.compile(rb"\$dumpfile\b(?!\s*\(\s*" + SAFE_PATH.encode() + rb"\s*\))"),
      "$dumpfile needs one relative \"path\" literal inside the workspace"),
 ]
@@ -214,12 +229,13 @@ def problems_in_xml(xml: TextIO, stop: threading.Event | None = None) -> tuple[l
 
 async def check_design(
     workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None,
-    include_dirs: list[Path] | None = None,
+    include_dirs: list[Path] | None = None, checked: Path | None = None,
 ) -> list[str]:
     """Read sources the way the testbench build does (same directory, same language flags,
     same include and ``-y`` library directories, assertions on) and return what makes the
-    design unsafe to run; [] means it may run. Every module must be in sources or in a
-    library directory; outside the workspace, it must be a trusted library file.
+    design unsafe to run; [] means that ``checked``, the text of the design, may be built with
+    these library directories and run. Every module must be in sources or in a library
+    directory; outside the workspace, it must be a trusted library file.
     No sources is a problem too: there is nothing to check, so nothing to run."""
     if not sources:
         return ["No RTL source files (*.sv or *.v under rtl/, *.v in rtl_gen/)"]
@@ -238,12 +254,12 @@ async def check_design(
         "-Wno-fatal", "-Wno-lint", "-Wno-style",
     ]
     with tempfile.TemporaryDirectory(prefix="hdl-guard-") as tmp:
-        text_file, empty, mdir = Path(tmp) / "design.sv", Path(tmp) / "empty", Path(tmp) / "out"
+        text_file, empty, mdir = checked or Path(tmp) / "design.sv", Path(tmp) / "empty", Path(tmp) / "out"
         empty.mkdir()
         mdir.mkdir()
         if problems := await _run_verilator(
                 ["-E", *flags, "--Mdir", str(mdir), *includes, *libs, *[str(p) for p in sources]],
-                tb_dir, MAX_TEXT_BYTES, text_file):
+                tb_dir, [workspace.resolve()], mdir, MAX_TEXT_BYTES, text_file):
             return problems
         # In threads: for a large design these take seconds.
         stop = threading.Event()
@@ -251,7 +267,8 @@ async def check_design(
                 lambda: problems_in_text(text_file.read_bytes(), stop), on_cancel=stop.set):
             return problems
         if problems := await _run_verilator(
-                ["--xml-only", *flags, "--Mdir", str(mdir), *libs, str(text_file)], empty, MAX_XML_BYTES):
+                ["--xml-only", *flags, "--Mdir", str(mdir), *libs, str(text_file)],
+                empty, [empty, text_file.parent, workspace.resolve(), *(lib_dirs or [])], mdir, MAX_XML_BYTES):
             return problems
         xml_files = list(mdir.glob("*.xml"))
         if not xml_files:
@@ -261,10 +278,22 @@ async def check_design(
             [tb_dir, *(include_dirs or [])], stop, on_cancel=stop.set)
 
 
-async def _run_verilator(args: list[str], cwd: Path, max_bytes: int, stdout: Path | None = None) -> list[str]:
-    """Run it in cwd, with at most max_bytes for each file it writes; why the design cannot be
-    checked, or []."""
-    cmd = without_network(["prlimit", f"--fsize={max_bytes}", "--", "verilator", *args])
+def verilator_jail(cmd: list[str], ro: list[Path], rw: list[Path]) -> list[str]:
+    """cmd, which can read only Verilator, ro and rw: its errors quote the files it reads. Give
+    directories, not files: it lists the directory of a file before it opens it."""
+    exe = shutil.which("verilator", path=tool_env()["PATH"])
+    if exe is None:
+        raise FileNotFoundError("verilator")
+    # Next to what is in /usr: the directory of an installation elsewhere (<prefix>/bin/verilator).
+    tools = [p for p in (Path("/usr"), Path("/etc/ld.so.cache"), Path(exe).resolve().parents[1]) if p.exists()]
+    return jailed(cmd, [*tools, *ro], [*rw, Path(os.devnull)])
+
+
+async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path, max_bytes: int,
+                         stdout: Path | None = None) -> list[str]:
+    """Run it in cwd. It can read ro and write mdir, with at most max_bytes for each file. Why
+    the design cannot be checked, or []."""
+    cmd = without_network(["prlimit", f"--fsize={max_bytes}", "--", *verilator_jail(["verilator", *args], ro, [mdir])])
     with (stdout or Path(os.devnull)).open("wb") as out:
         proc = await spawn_contained(cmd, cwd=str(cwd), stdout=out, stderr=asyncio.subprocess.PIPE)
     try:
@@ -276,7 +305,9 @@ async def _run_verilator(args: list[str], cwd: Path, max_bytes: int, stdout: Pat
     finally:
         if proc.returncode is None:  # too slow, or this run was cancelled
             await asyncio.shield(kill_process_group(proc))
-    written = [stdout] if stdout else Path(args[args.index("--Mdir") + 1]).glob("*.xml")
+    if proc.returncode == LANDLOCK_UNAVAILABLE:
+        return [f"The design was not checked, so it was not run: {err.decode(errors='replace').strip()[-300:]}"]
+    written = [stdout] if stdout else mdir.glob("*.xml")
     if any(f.stat().st_size >= max_bytes for f in written):
         what = "with its includes and macros put in, it" if stdout else "its parsed form"
         return [f"The design is too large to check: {what} has more than {max_bytes / 2**20:.0f} MiB."]

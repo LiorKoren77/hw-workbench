@@ -3,6 +3,7 @@ import contextlib
 import os
 import re
 import shutil
+import tempfile
 from collections import Counter
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -56,6 +57,13 @@ SIM_EXIT_RE = re.compile(r"^make(?:\[\d+\])?: \[(?:[^\]]*[ /])?results\.xml\] (.
 EXPECTED_RE = re.compile(
     r"^[ \d.-]{1,40}ns INFO +cocotb\.regression +(\S.*) passed: (?:failed|errored) as expected \(result was ")
 MAX_EXPECTED = 100  # listed
+
+
+def _defines_of(makefile: Path) -> str:
+    """The first macro that it gives Verilator, or "". Not one for the C++ compiler."""
+    text = re.sub(r"-CFLAGS\s+(\"[^\"]*\"|'[^']*'|\S+)", "", makefile.read_text(encoding="utf-8", errors="replace"))
+    found = re.search(r"^[^#\n]*?(?<![\w-])(-D ?\w+|\+define\+\w+)", text, re.MULTILINE)
+    return found.group(1) if found else ""
 
 
 def error_without_place(line: str) -> Diagnostic | None:
@@ -140,12 +148,15 @@ class VerilatorSimAdapter(ToolAdapter):
     ) -> AsyncIterator[str | ToolRunResult]:
         # One heavy tool at a time: Verilator's C++ build can take hundreds of MB, and so can
         # bsc and the formal solvers, in a 1500 MB container shared with uvicorn.
-        async with heavy_tool_slot, contextlib.aclosing(self._run(run_id, workspace_dir, params)) as items:
-            async for item in items:
-                yield item
+        async with heavy_tool_slot:
+            # For the text of the design as it was checked. Not in the workspace: nobody else writes there.
+            with tempfile.TemporaryDirectory(prefix="verilator-sim-") as tmp:
+                async with contextlib.aclosing(self._run(run_id, workspace_dir, params, Path(tmp))) as items:
+                    async for item in items:
+                        yield item
 
     async def _run(
-        self, run_id: str, workspace_dir: str, params: dict
+        self, run_id: str, workspace_dir: str, params: dict, tmp: Path
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = VerilatorSimParams.model_validate(params)
         try:
@@ -156,6 +167,12 @@ class VerilatorSimAdapter(ToolAdapter):
             return
         if not (tb_dir / "Makefile").is_file():
             msg = f"No Makefile found in {tb_dir}"
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+        if defines := _defines_of(tb_dir / "Makefile"):
+            msg = (f"The testbench's Makefile gives Verilator a macro ({defines}), which the design would not get: "
+                   "it is checked and put together before make runs. Put a `define in a header under rtl/.")
             yield f"[verilator] ERROR: {msg}"
             yield self._failed_result(run_id, msg)
             return
@@ -197,9 +214,10 @@ class VerilatorSimAdapter(ToolAdapter):
         for note in fresh.notes():
             yield f"[verilator] {note}"
         yield f"[verilator] Checking {len(sources)} RTL file(s) for unsafe system tasks..."
+        design = tmp / "design.sv"
         try:
             problems = await check_design(
-                root, tb_dir, sources, [lib] if lib is not None else None, includes
+                root, tb_dir, sources, [lib] if lib is not None else None, includes, design
             )
         except SandboxError as exc:
             problems = [str(exc)]
@@ -220,10 +238,10 @@ class VerilatorSimAdapter(ToolAdapter):
             "SIM=verilator",
             "WAVES=1",
             f"RTL_COVERAGE={1 if cfg.coverage else 0}",
-            # Exactly the files the guard checked, after the warning settings; overrides the
-            # Makefile's VERILOG_SOURCES.
-            "VERILOG_SOURCES=" + " ".join(str(p) for p in [BSC_WARNINGS_OFF, *sources]),
-            "VERILOG_INCLUDE_DIRS=" + " ".join(map(str, includes)),
+            # Exactly the text the guard checked, after the warning settings, and no directory
+            # to find more in; overrides the Makefile's variables.
+            f"VERILOG_SOURCES={BSC_WARNINGS_OFF} {design}",
+            "VERILOG_INCLUDE_DIRS=",
             f"SIM_BUILD={SIM_BUILD}",
         ]
         if lib is not None:

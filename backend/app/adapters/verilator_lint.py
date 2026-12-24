@@ -14,7 +14,7 @@ from app.adapters.verilator_sim import (
 )
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
-from app.services.hdl_guard import bsc_verilog_lib
+from app.services.hdl_guard import bsc_verilog_lib, verilator_jail
 from app.services.rtl_files import include_dirs, project_of, verilog_files
 from app.services.sandbox import (
     SandboxError,
@@ -86,7 +86,7 @@ class VerilatorLintAdapter(ToolAdapter):
 
         try:
             proc = await spawn_contained(
-                without_network(cmd),
+                without_network(verilator_jail(cmd, [root, BSC_WARNINGS_OFF.parent, *([lib] if lib is not None else [])], [])),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
                 cwd=str(root),

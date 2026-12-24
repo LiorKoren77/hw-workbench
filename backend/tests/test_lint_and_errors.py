@@ -61,7 +61,8 @@ def test_lint_uses_workspace_cwd_and_relative_paths(tmp_path, monkeypatch):
     _, res = run_lint(tmp_path, {})
     assert seen["kw"]["cwd"] == str(tmp_path.resolve())
     assert res.metadata["files"] == ["rtl/a.sv"]
-    assert str(tmp_path) not in " ".join(seen["cmd"])
+    cmd = seen["cmd"][seen["cmd"].index("verilator"):]
+    assert str(tmp_path) not in " ".join(cmd) and seen["cmd"][seen["cmd"].index("--ro"):].count("--rw") == 1
 
 
 def test_lint_keeps_its_result_when_a_line_is_very_long(tmp_path, monkeypatch):

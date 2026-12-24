@@ -257,6 +257,9 @@ def check_python_source(rel_path: str, source: str) -> None:
         tree = ast.parse(source.encode("utf-8"), filename=rel_path)
     except SyntaxError as exc:
         raise PolicyError(f"{rel_path}: Python syntax error at line {exc.lineno}: {exc.msg}") from exc
+    if "\r" in source.replace("\r\n", "\n"):
+        # Python ends a line there, and the tools that count lines for the agent do not.
+        raise PolicyError(f"{rel_path}: a carriage return that is not part of a line end (\\r\\n): remove it.")
     problems = [f"line {line}: {why}" for line, why in _python_violations(tree)]
     if problems:
         raise PolicyError(
@@ -331,8 +334,8 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
     """Remove comments in one left-to-right pass, the way the Verilog lexer does.
 
     Returns (code with string literals kept, but with ` and $ in them as %; code with string
-    literals reduced to ""; problems). Line breaks are kept so ^-anchored rules still see line
-    starts; a backslash-newline outside comments and strings (a `define continuation) becomes a space.
+    literals reduced to ""; problems). A comment of many lines becomes a space, and so does a
+    backslash-newline outside a string (a `define goes on after both).
     """
     keep: list[str] = []
     blank: list[str] = []
@@ -349,7 +352,8 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
             j = min(j, n)
             end = j + 1 if j < n and source[j] == '"' else j
             literal = source[i:end]
-            keep.append(literal.replace("`", "%").replace("$", "%"))
+            # A string goes on after a backslash-newline.
+            keep.append(literal.replace("\\\n", "").replace("`", "%").replace("$", "%"))
             blank.append('""' + "\n" * literal.count("\n"))
             i = end
         elif source.startswith("//", i):
@@ -361,9 +365,10 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
         elif source.startswith("/*", i):
             j = source.find("*/", i + 2)
             j = n if j < 0 else j + 2
-            breaks = "\n" * source.count("\n", i, j)
-            keep.append(breaks)
-            blank.append(breaks)
+            # A `define goes on after a comment, also after one of many lines.
+            space = " " if "\n" in source[i:j] else ""
+            keep.append(space)
+            blank.append(space)
             i = j
         elif c == "\\":
             if source.startswith("\n", i + 1):

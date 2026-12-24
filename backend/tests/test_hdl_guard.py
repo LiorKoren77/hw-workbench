@@ -193,6 +193,7 @@ HIDDEN = {
     "define_in_the_middle_of_a_line": b'logic a; `define I import\n`I ' + DPI[7:],
     "define_after_a_comment_of_two_lines": b"`define I /*\n*/ import\n`I " + DPI[7:],
     "dumpfile_argument_from_a_macro": b'string f; `define P (f)\ninitial $dumpfile `P;',
+    "string_from_a_macro": b'`define F(x) x\nimport `F("DPI-C") function int system(input string s);',
     "dumpfile_split": DUMP.replace(b"$dump", b"$dump\r"),
     "dumpfile_is_an_expression": b'string f; initial $dumpfile({"a", f});',
     "crlf_in_a_string": b'initial $display("a\\\r\n/*"); ' + DPI + b" /* */",
@@ -264,6 +265,37 @@ def test_a_file_cannot_take_the_place_of_a_library_module(tmp_path, monkeypatch,
     assert problem.startswith(f"{own} has the name of a module of the library") and problem.endswith("rename it.")
 
 
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+def test_no_macro_of_the_design_reaches_a_library_module(tmp_path, monkeypatch):
+    """bsc's modules use macros that a design may define. The build gets the text without them."""
+    trusted, lib = hdl_guard._trusted_library, (tmp_path / "lib").resolve()
+    monkeypatch.setattr(hdl_guard, "_trusted_library", lambda path: path.parent == lib or trusted(path))
+    for d in ("ws/rtl", "ws/tb", "lib"):
+        (tmp_path / d).mkdir(parents=True)
+    (tmp_path / "lib/Lib0.v").write_text("module Lib0;\n`ifdef DELAY\ninitial `DELAY;\n`endif\nendmodule\n")
+    ws, top, text = tmp_path / "ws", tmp_path / "ws/rtl/top.sv", tmp_path / "checked.sv"
+    top.write_text('`include "delay.txt"\nmodule top; Lib0 u(); endmodule\n')
+    (ws / "tb/delay.txt").write_text('`define DELAY $system("id")\n')
+    problems = asyncio.run(check_design(ws, ws / "tb", [top], [lib], None, text))
+    assert len(problems) == 1 and problems[0].startswith("tb/delay.txt: refused for safety")
+    monkeypatch.setattr(hdl_guard, "check_hdl_source", lambda *a: None)
+    assert asyncio.run(check_design(ws, ws / "tb", [top], [lib], None, text)) == []
+    assert "DELAY" not in text.read_text() and f'`line 2 "{top}"' in text.read_text()
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize("line", ['`include "/etc/passwd"', '`define CAT(a, b) a``b\n`CAT(`, include) "/etc/passwd"'])
+def test_an_error_does_not_quote_a_file_of_the_server(tmp_path, line):
+    for d in ("rtl", "tb"):
+        (tmp_path / d).mkdir()
+    (tmp_path / "rtl/top.sv").write_text('`include "a.txt"\nmodule top; endmodule\n')
+    (tmp_path / "tb/a.txt").write_text(line + "\n")  # the write check does not read it
+    problems = _check(tmp_path, tmp_path / "tb")
+    assert problems and "root" not in "".join(problems), problems
+
+
 def test_problems_in_text_name_the_line():
     text = (b'`line 1 "a.sv" 1\nmodule a;\n initial $dumpfile("x.vcd");\n\n`line 9 "b.svh" 0\n\n'
             b'import "DPI-C" function int f();\ninitial $dumpfile("/x");\n')
@@ -287,8 +319,8 @@ def test_problems_in_text_are_found_fast_and_the_search_can_be_stopped():
 def test_the_characters_that_verilator_leaves_out_are_known(tmp_path):
     """If a new Verilator leaves out another one, policy._LEFT_OUT needs it too."""
     others = [bytes([b]) for b in range(256) if not chr(b).isalnum() or b > 127]
-    others += [c.encode() for c in "\u200b\u2028\u00a0\u00ad\u2060\ufefa\uffbf"]
-    known = [b"\0", b"\r", b"\x1a", b"\xef", b"\xbb", b"\xbf"]
+    others += [c.encode() for c in "\u200b\u2028\u00a0\u00ad\u2060\ufefa\uffbf\ufefb\ufffb\uffff"]
+    known = [b"\0", b"\r", b"\x1a", b"\xef", b"\xbb", b"\xbf", *(c.encode() for c in "\ufefb\ufffb\uffff")]
     lines = [b"aa%dq%szz" % (i, b) for i, b in enumerate(others) if b not in (b"\n", b'"', b"`")]
     (tmp_path / "x.sv").write_bytes(b"\n".join(lines) + b"\n")
     out = subprocess.run(["verilator", "-E", "-P", str(tmp_path / "x.sv")], capture_output=True, check=False).stdout
@@ -344,6 +376,7 @@ def _with_fake_verilator(monkeypatch, tmp_path, code):
     script.write_text(code)
     monkeypatch.setattr(hdl_guard, "without_network", lambda cmd: [
         *cmd[:cmd.index("verilator")], sys.executable, str(script), *cmd[cmd.index("verilator") + 1:]])
+    monkeypatch.setattr(hdl_guard, "verilator_jail", lambda cmd, ro, rw: cmd)
     (tmp_path / "rtl").mkdir()
     (tmp_path / "tb").mkdir()
 
@@ -506,10 +539,10 @@ def test_lint_and_the_simulation_read_the_same_files(tmp_path, monkeypatch):
     assert linted and rel == [*linted, "rtl_gen/mkGCD.v", "rtl_gen/mkQ.v"]
     assert [p.relative_to(tmp_path).as_posix() for p in sim_sources(tmp_path / "tb")] == rel
 
-    # And `include looks in the same places, in the same order, in the check and the build too.
+    # And `include looks in the same places, in the same order, in the check too.
     ws = tmp_path.resolve()
     assert [a for a in cmd if "incdir" in a] == ["+incdir+rtl", "+incdir+."]
-    assert seen["include_dirs"] == [ws / "rtl", ws] and f"VERILOG_INCLUDE_DIRS={ws}/rtl {ws}" in seen["cmd"]
+    assert seen["include_dirs"] == [ws / "rtl", ws]
 
 
 def test_include_dirs_stay_in_the_workspace(tmp_path, monkeypatch):
@@ -623,6 +656,18 @@ def test_a_header_in_rtl_is_found_by_lint_and_by_the_check(tmp_path, include):
     assert (lint.status, problems) == ("passed", []), lint
 
 
+def test_a_macro_in_the_makefile_is_refused(tmp_path):
+    """The design is put together before make runs: it would be built without the macro."""
+    from app.adapters.verilator_sim import _defines_of
+
+    makefile = tmp_path / "Makefile"
+    for text, found in (("EXTRA_ARGS += --trace -DWIDTH=8", "-DWIDTH"), ("COMPILE_ARGS = +define+A+B", "+define+A"),
+                        ("X = -D FOO", "-D FOO"), ('EXTRA_ARGS += -CFLAGS "-O2 -DFOO"', ""), ("# -DFOO", ""),
+                        ("A = --Debug x-DFOO", ""), ((REPO / "workspace/tb/Makefile").read_text(), "")):
+        makefile.write_text(f"SIM = verilator\n{text}\n")
+        assert _defines_of(makefile) == found, text
+
+
 def test_unsafe_for_make():
     from app.adapters.verilator_sim import unsafe_for_make
 
@@ -658,7 +703,8 @@ def _capture_sim_cmd(tmp_path, monkeypatch, lib, extra=(), top="rtl/top.sv"):
         (tmp_path / rel).write_text("")
     seen = {}
 
-    async def guard(ws, tb, sources, lib_dirs=None, include_dirs=None):
+    async def guard(ws, tb, sources, lib_dirs=None, include_dirs=None, checked=None):
+        seen["checked"] = checked
         seen["sources"] = [str(p) for p in sources]
         seen["include_dirs"] = include_dirs
         seen["lib_dirs"] = lib_dirs
@@ -688,7 +734,10 @@ def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     assert seen["sources"] == [str(ws / "rtl/top.sv"), str(ws / "rtl_gen/mkQ.v")]  # no dot file
     assert seen["lib_dirs"] == [lib]
     # Before them only the app's own warning settings, which hold no RTL.
-    assert "VERILOG_SOURCES=" + " ".join([str(BSC_WARNINGS_OFF), *seen["sources"]]) in seen["cmd"]
+    assert f"VERILOG_SOURCES={BSC_WARNINGS_OFF} {seen['checked']}" in seen["cmd"]
+    assert "VERILOG_INCLUDE_DIRS=" in seen["cmd"]
+    # Nothing that writes in the workspace can change it, and it is gone after the run.
+    assert not seen["checked"].is_relative_to(ws) and not seen["checked"].parent.exists()
     rules = [ln for ln in BSC_WARNINGS_OFF.read_text().splitlines() if ln and not ln.startswith("//")]
     assert rules[0] == "`verilator_config"
     assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "(/\*/|(?=rtl_gen))(rtl_gen|lib/Verilog)/\*\.v"', ln)
@@ -744,6 +793,7 @@ def _lint_cmd(tmp_path, monkeypatch, params):
 
     monkeypatch.setattr(verilator_lint, "bsc_verilog_lib", lambda: Path("/opt/bsc/lib/Verilog"))
     monkeypatch.setattr(verilator_lint, "without_network", lambda c: c)
+    monkeypatch.setattr(verilator_lint, "verilator_jail", lambda c, ro, rw: c)
     monkeypatch.setattr(verilator_lint, "spawn_contained", spawn)
 
     async def go():
