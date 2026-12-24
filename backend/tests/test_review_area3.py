@@ -1,23 +1,15 @@
 """Known problems in the agent, the model providers and the runs, not fixed yet.
 
 Each test describes the behaviour we want, so it fails today. It is skipped until its
-problem is fixed: remove the skip mark together with the fix. No network and no EDA tool:
-the runs get fake adapters.
+problem is fixed: remove the skip mark together with the fix.
 """
 
 import asyncio
-import json
-import re
 
 import pytest
 
-from app.adapters import verilator_sim
-from app.adapters.base import EmptyParams
-from app.adapters.verilator_sim import VerilatorSimAdapter
 from app.agent import tools
 from app.agent.workspace_tools import WORKSPACE_TOOLS
-from app.models import ToolCapability, ToolRunResult
-from app.services.run_service import RunService
 from app.services.workspace_service import WorkspaceService
 
 # ---------------- helpers ----------------
@@ -35,76 +27,6 @@ def _call(ws, name, **args):
         tools.dispatch_tool(
             name, args, allowed=frozenset(WORKSPACE_TOOLS), run_service=None, workspace_service=ws
         )
-    )
-
-
-class _Registry:
-    def __init__(self, *adapters):
-        self._adapters = {a.tool_id: a for a in adapters}
-
-    def get(self, tool_id):
-        return self._adapters.get(tool_id)
-
-    def list_tools(self):
-        return []
-
-
-class _FakeAdapter:
-    """Prints lines, then ends with the given diagnostics."""
-
-    tool_id = "verilator_lint"
-    capability = ToolCapability.LINTER
-    params_model = EmptyParams
-
-    def __init__(self, lines=(), diagnostics=()):
-        self.lines, self.diagnostics = lines, list(diagnostics)
-
-    async def run(self, run_id, workspace_dir, params):
-        for line in self.lines:
-            yield line
-        yield ToolRunResult(
-            run_id=run_id, tool_id=self.tool_id, capability=self.capability, status="failed",
-            summary=f"Lint finished with {len(self.diagnostics)} diagnostic(s) (exit code 1).",
-            diagnostics=self.diagnostics,
-        )
-
-
-def _eda_call(adapter, tmp_path):
-    service = RunService(_Registry(adapter), workspace_dir=tmp_path)
-    return asyncio.run(tools._run_eda_tool(adapter.tool_id, {}, service, None))
-
-
-# ---------------- A3-10: waiting for another run is reported as a hanging test ----------------
-
-@pytest.mark.skip(reason="A3-10: not fixed yet")
-def test_a3_10_waiting_for_another_run_is_not_a_hanging_test(monkeypatch, tmp_path):
-    slot = asyncio.Semaphore(1)
-    monkeypatch.setattr(verilator_sim, "heavy_tool_slot", slot)
-    monkeypatch.setattr(tools, "EDA_TIMEOUT_SEC", 0.3)
-    service = RunService(_Registry(VerilatorSimAdapter()), workspace_dir=tmp_path)
-
-    async def scenario():
-        async with slot:  # somebody else's simulation
-            call = asyncio.create_task(tools._run_eda_tool("verilator_sim", {"tb_dir": "tb"}, service, None))
-            await asyncio.sleep(0.8)
-        return await asyncio.wait_for(call, 5)
-
-    out = json.dumps(asyncio.run(scenario()))
-    # Either the call waited and then ran (and found no Makefile), or it says why it did not run.
-    assert "No Makefile" in out or re.search(r"wait|queue|busy|another|did not start", out), out
-    assert "never ends" not in out
-
-
-# ---------------- A3-11: a cut log does not say so ----------------
-
-@pytest.mark.skip(reason="A3-11: not fixed yet")
-def test_a3_11_cut_log_is_marked(tmp_path):
-    result = _eda_call(_FakeAdapter(lines=[f"check {i}: mismatches 1{i}" for i in range(3000)]), tmp_path)
-    log = result["log_tail"]
-    assert len(log) < 20_000
-    text = json.dumps(result)
-    assert re.search(r"\b(cut|truncated|earlier|dropped|omitted|last \d+)\b", text), (
-        f"the log starts with {log[:20]!r} and nothing says it is only the end"
     )
 
 

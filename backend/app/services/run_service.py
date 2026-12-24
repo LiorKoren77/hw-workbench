@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import json
 import sys
 import uuid
@@ -39,6 +40,9 @@ class RunState:
     dropped_logs: int = 0
     result: ToolRunResult | None = None
     result_bytes: int = 0  # once it has ended
+    # Set when the tool works on it: at once for a light tool, and with its first line for a heavy
+    # one, which it prints when it has the slot. Also set when the run ends before that.
+    started: asyncio.Event = field(default_factory=asyncio.Event)
     # Set when the task is over, however it ended: the result and the last line are there, and
     # its processes are gone.
     ended: asyncio.Event = field(default_factory=asyncio.Event)
@@ -109,6 +113,7 @@ class RunService:
             run.result = self._failed(
                 run, "Run cancelled" if task.cancelled() else "Tool finished without producing a result"
             )
+        run.started.set()
         run.ended.set()
         run.notify()
         run.result_bytes = len(json.dumps(run.result.model_dump(), default=str))
@@ -180,8 +185,16 @@ class RunService:
         """Run the tool to its end. _finish does the rest, also for a run that is cancelled."""
         adapter = self._registry.get(run.tool_id)
         assert adapter is not None
+        if not run.heavy:
+            run.started.set()
+        elif before := sum(r.heavy and not r.ended.is_set()
+                           for r in itertools.takewhile(lambda r: r is not run, self._runs.values())):
+            self._append_log(run, f"Waiting: {before} other simulation(s), compile(s) or formal check(s) "
+                             "are before this one on this server, and one runs at a time.")
+            run.notify()
         try:
             async for item in adapter.run(run.run_id, self._workspace_dir, params):
+                run.started.set()
                 if isinstance(item, str):
                     self._append_log(run, item)
                 else:

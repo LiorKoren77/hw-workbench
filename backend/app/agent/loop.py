@@ -27,6 +27,17 @@ DEFAULT_MAX_STEPS = 40
 DEFAULT_MAX_TOOL_CALLS = 60
 DEFAULT_MAX_SIM_RUNS = 12
 SIM_TOOLS = frozenset({"bsc_compile", "formal_check", "verilator_sim"})
+# A call whose run never started, because the server was busy, is a tool call but no simulation.
+# Each can wait for minutes, so only this many.
+MAX_NOT_STARTED = 3
+
+# The calls made in a request: by the tool's name, or (name, "not started"). Not one string for
+# that: the model chooses the names, so it could be the name of a call too.
+type ToolCounts = Counter[str | tuple[str, str]]
+
+
+def _not_started(name: str) -> tuple[str, str]:
+    return name, "not started"
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -44,7 +55,7 @@ def _resolve_max_steps(max_steps: int | None) -> int:
     return _env_positive_int("AGENT_MAX_STEPS", DEFAULT_MAX_STEPS)
 
 
-def _call_over_budget(name: str, tools_used: Counter[str]) -> str | None:
+def _call_over_budget(name: str, tools_used: ToolCounts) -> str | None:
     """Why this tool call is over the per-request budget, or None. tools_used counts calls
     already made in this request, this one excluded."""
     max_calls = _env_positive_int("AGENT_MAX_TOOL_CALLS", DEFAULT_MAX_TOOL_CALLS)
@@ -53,10 +64,12 @@ def _call_over_budget(name: str, tools_used: Counter[str]) -> str | None:
     max_sims = _env_positive_int("AGENT_MAX_SIM_RUNS", DEFAULT_MAX_SIM_RUNS)
     if name in SIM_TOOLS and sum(tools_used[t] for t in SIM_TOOLS) >= max_sims:
         return f"at most {max_sims} simulations, bsc compiles and formal checks per request"
+    if name in SIM_TOOLS and sum(tools_used[_not_started(t)] for t in SIM_TOOLS) >= MAX_NOT_STARTED:
+        return f"the server was too busy to start a run {MAX_NOT_STARTED} times"
     return None
 
 
-def _step_limit_message(max_steps: int, tools_used: Counter[str]) -> str:
+def _step_limit_message(max_steps: int, tools_used: ToolCounts) -> str:
     """Explain why the turn stopped and what had been done, so the user can decide how to continue."""
     return (
         f"Stopped after reaching the {max_steps}-step safety limit before finishing.\n"
@@ -66,7 +79,7 @@ def _step_limit_message(max_steps: int, tools_used: Counter[str]) -> str:
     )
 
 
-def _context_full_message(tools_used: Counter[str]) -> str:
+def _context_full_message(tools_used: ToolCounts) -> str:
     return (
         "Stopped before finishing: this chat has become too long for the model.\n"
         f"Tool calls made: {_calls_made(tools_used)}.\n"
@@ -74,7 +87,7 @@ def _context_full_message(tools_used: Counter[str]) -> str:
     )
 
 
-def _no_reply_message(tools_used: Counter[str]) -> str:
+def _no_reply_message(tools_used: ToolCounts) -> str:
     return (
         "Stopped before finishing: the model sent no usable reply, also after it was asked again.\n"
         f"Tool calls made: {_calls_made(tools_used)}.\n"
@@ -82,8 +95,11 @@ def _no_reply_message(tools_used: Counter[str]) -> str:
     )
 
 
-def _calls_made(tools_used: Counter[str]) -> str:
-    return ", ".join(f"{name} x{count}" for name, count in tools_used.most_common()) or "none"
+def _calls_made(tools_used: ToolCounts) -> str:
+    return ", ".join(
+        f"{call if isinstance(call, str) else f'{call[0]} ({call[1]})'} x{count}"
+        for call, count in tools_used.most_common() if count
+    ) or "none"
 
 
 def _run_started_callback(queue: asyncio.Queue[dict[str, Any]], step: int):
@@ -206,7 +222,7 @@ async def run_agent_turn(
 ) -> AsyncGenerator[dict[str, Any], None]:
     """Run the model until it answers without calling tools, or the step limit is reached."""
     max_steps = _resolve_max_steps(max_steps)
-    tools_used: Counter[str] = Counter()
+    tools_used: ToolCounts = Counter()
     tool_specs = build_tool_specs(registry)
     allowed = allowed_tool_names(tool_specs)
 
@@ -268,6 +284,9 @@ async def run_agent_turn(
                     yield event
                     if event["type"] == "tool_end":
                         completed_calls.append((tc, event["result"]))
+                        if event["result"].get("not_started"):
+                            tools_used[tc.name] -= 1
+                            tools_used[_not_started(tc.name)] += 1
 
         if step_resp.ended_early == "context":  # the next request would be larger still
             yield {"type": "message", "text": _context_full_message(tools_used)}

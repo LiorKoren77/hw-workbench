@@ -18,11 +18,12 @@ from app.agent.specs import ToolSpec, clean_schema
 from app.agent.workspace_tools import WORKSPACE_TOOLS
 from app.models import ToolRunResult
 from app.registry import ToolRegistry
-from app.services.run_service import RunService, RunState
+from app.services.run_service import RunService, RunState, TooManyRuns
 from app.services.sandbox import SandboxError
 from app.services.workspace_service import WorkspaceService
 
-EDA_TIMEOUT_SEC = 300.0
+EDA_TIMEOUT_SEC = 300.0  # from when the tool starts to work on the run
+EDA_QUEUE_SEC = 300.0  # before that: how long a run may wait for the others on this server
 STOP_WAIT_SEC = 10.0  # how long to wait for a timed-out run to be killed
 MAX_LOG_CHARS = 12000
 # Of one tool result, as JSON. The model gets it again in every later step of the request.
@@ -129,6 +130,8 @@ async def _call_tool(
         return {"ok": False, "error": "Validation failed", "details": exc.errors(include_url=False, include_context=False)}
     except (PolicyError, SandboxError) as exc:
         return {"ok": False, "error": f"Refused: {exc}"}
+    except TooManyRuns as exc:
+        return {"ok": False, "not_started": True, "error": str(exc)}
     except TimeoutError:
         return {"ok": False, "error": f"Tool '{name}' timed out after {EDA_TIMEOUT_SEC}s"}
     except Exception as exc:  # noqa: BLE001 - errors go back to the model as a tool result so it can self-correct
@@ -149,9 +152,23 @@ async def _run_eda_tool(
     try:
         if on_run_started:
             await on_run_started(run.run_id, name)
-        async with asyncio.timeout(EDA_TIMEOUT_SEC):
-            await run.ended.wait()
-    except TimeoutError:
+        if not await _set_within(run.started, EDA_QUEUE_SEC):
+            await _stop_run(run_service, run)
+            return {
+                "ok": False,
+                "not_started": True,
+                "run_id": run.run_id,
+                "status": "failed",
+                "error": f"'{name}' was not started: other simulations, compiles or formal checks kept this "
+                f"server busy for {EDA_QUEUE_SEC:g}s. This says nothing about your files: do not change "
+                "them for it. Try once more, or tell the user that the server is busy.",
+            }
+        finished = await _set_within(run.ended, EDA_TIMEOUT_SEC)
+    except asyncio.CancelledError:
+        # The agent itself was cancelled (e.g. the client went away): do not leave the run behind.
+        run_service.cancel_run(run.run_id)
+        raise
+    if not finished:
         await _stop_run(run_service, run)
         return {
             "ok": False,
@@ -160,13 +177,27 @@ async def _run_eda_tool(
             "error": f"Tool '{name}' did not finish within {EDA_TIMEOUT_SEC:g}s; the run and its "
             "processes were killed. Check for a test that never ends (e.g. a loop with no exit "
             "condition) or a missing timeout in the testbench.",
-            "log_tail": "\n".join(run.logs)[-MAX_LOG_CHARS:],
+            "log_tail": _log_tail(run),
         }
-    except asyncio.CancelledError:
-        # The agent itself was cancelled (e.g. the client went away): do not leave the run behind.
-        run_service.cancel_run(run.run_id)
-        raise
     return _format_run_output(run)
+
+
+async def _set_within(event: asyncio.Event, seconds: float) -> bool:
+    try:
+        async with asyncio.timeout(seconds):
+            await event.wait()
+    except TimeoutError:
+        pass
+    return event.is_set()
+
+
+def _log_tail(run: RunState) -> str:
+    # The run's own line about the lines it dropped stays the first one.
+    left_out = run.logs[:1] if run.dropped_logs else []
+    log = "\n".join(run.logs[len(left_out):])
+    if (more := len(log) - MAX_LOG_CHARS) > 0:
+        left_out = [*left_out, f"[... {more} earlier characters of the log are not shown ...]"]
+    return "\n".join([*left_out, log[-MAX_LOG_CHARS:]])
 
 
 async def _stop_run(run_service: RunService, run: RunState) -> None:
@@ -177,7 +208,7 @@ async def _stop_run(run_service: RunService, run: RunState) -> None:
 
 
 def _format_run_output(run: RunState) -> dict[str, Any]:
-    log_tail = "\n".join(run.logs)[-MAX_LOG_CHARS:]
+    log_tail = _log_tail(run)
     result: ToolRunResult | None = run.result
     if result is None:
         return {

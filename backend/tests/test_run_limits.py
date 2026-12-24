@@ -11,6 +11,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from app.adapters import bsc_compile, formal_check, verilator_sim
 from app.adapters.base import (
     MAX_DIAGNOSTICS,
     MAX_MESSAGE_CHARS,
@@ -29,6 +30,7 @@ from app.services.run_service import (
     MAX_HEAVY_RUNS,
     MAX_LIGHT_RUNS,
     RunService,
+    RunState,
     TooManyRuns,
 )
 
@@ -131,7 +133,131 @@ def test_the_agent_is_told_that_the_server_is_busy():
                                          workspace_service=None)
 
     result = asyncio.run(scenario())
-    assert result["ok"] is False and "Nothing was started" in result["error"]
+    assert result["ok"] is False and "Nothing was started" in result["error"] and result["not_started"]
+
+
+def _call(service, tool_id):
+    return tools.dispatch_tool(tool_id, {}, allowed=frozenset({tool_id}), run_service=service, workspace_service=None)
+
+
+class _SlotAdapter(_Adapter):
+    """Works on a run when it has the slot, as the heavy tools do."""
+
+    def __init__(self, slot, lines=("compiling",)):
+        super().__init__("sim", heavy=True, lines=lines)
+        self.slot = slot
+
+    async def run(self, run_id, workspace_dir, params):
+        async with self.slot:
+            async for item in super().run(run_id, workspace_dir, params):
+                yield item
+
+
+def test_waiting_for_another_run_is_not_a_test_that_hangs(monkeypatch):
+    monkeypatch.setattr(tools, "EDA_QUEUE_SEC", 0.2)
+    monkeypatch.setattr(tools, "EDA_TIMEOUT_SEC", 0.2)
+
+    async def scenario():
+        sim = _SlotAdapter(asyncio.Semaphore(1))
+        service = RunService(_Registry(sim), workspace_dir=".")
+        other = service.start_run("sim")  # another user's
+        await asyncio.sleep(0)
+        waited = await _call(service, "sim")
+        assert other.logs == ["compiling"] and not other.ended.is_set()  # it goes on
+        service.cancel_run(other.run_id)
+        hung = await _call(service, "sim")
+        assert sim.running == 2  # the one that waited did not run later
+        return waited, service.get_run(waited["run_id"]), hung
+
+    waited, run, hung = asyncio.run(scenario())
+    assert waited["ok"] is False and waited["not_started"] and "says nothing about your files" in waited["error"]
+    assert "never ends" not in str(waited)
+    assert run.ended.is_set() and "Waiting: 1 other simulation(s)" in run.logs[0]
+    assert "not_started" not in hung and "test that never ends" in hung["error"] and hung["log_tail"].endswith("compiling")
+
+
+def test_a_run_waits_only_for_those_before_it():
+    async def scenario():
+        service = RunService(_Registry(_SlotAdapter(asyncio.Semaphore(1))), workspace_dir=".")
+        runs = [service.start_run("sim") for _ in range(3)]  # all three before the first one's first step
+        await asyncio.sleep(0.05)
+        for run in runs:
+            service.cancel_run(run.run_id)
+        return [run.logs[0] for run in runs]
+
+    first, second, third = asyncio.run(scenario())
+    assert first == "compiling" and second.startswith("Waiting: 1 other") and third.startswith("Waiting: 2 other")
+
+
+def test_the_time_limit_starts_when_the_run_has_the_slot(monkeypatch):
+    monkeypatch.setattr(tools, "EDA_TIMEOUT_SEC", 0.5)
+
+    async def scenario():
+        sim = _SlotAdapter(asyncio.Semaphore(1))
+        service = RunService(_Registry(sim), workspace_dir=".")
+        call = asyncio.create_task(_call(service, "sim"))
+        async with sim.slot:  # held before the call takes its first step
+            await asyncio.sleep(0.8)
+            assert not call.done()
+        sim.go.set()
+        return await call
+
+    assert asyncio.run(scenario())["ok"] is True
+
+
+@pytest.mark.parametrize("adapter", [VerilatorSimAdapter, BscCompileAdapter, FormalCheckAdapter])
+def test_a_heavy_tool_prints_nothing_before_it_has_the_slot(monkeypatch, tmp_path, adapter):
+    """Its first line is what says that a run has started."""
+    slot = asyncio.Semaphore(1)
+    for module, name in ((verilator_sim, "heavy_tool_slot"), (bsc_compile, "_compile_slots"),
+                         (formal_check, "heavy_tool_slot")):
+        monkeypatch.setattr(module, name, slot)
+    params = {"verilator_sim": {}, "bsc_compile": {"file": "bh/A.bs"},
+              "formal_check": {"files": ["rtl/a.sv"], "top": "a"}}[adapter.tool_id]
+
+    async def scenario():
+        service = RunService(_Registry(adapter()), workspace_dir=tmp_path)
+        async with slot:
+            run = service.start_run(adapter.tool_id, params)
+            await asyncio.sleep(0.1)
+            assert not run.started.is_set() and run.logs == []
+        await asyncio.wait_for(run.ended.wait(), 5)
+        return run
+
+    run = asyncio.run(scenario())
+    assert run.started.is_set() and run.logs and run.result.status == "failed"  # an empty workspace
+
+
+def test_a_cut_log_says_so(monkeypatch):
+    lines = [f"check {i}: 1{i} mismatches" for i in range(300)]
+
+    async def scenario():
+        adapter = _Adapter("lint", lines=lines)
+        adapter.go.set()
+        service = RunService(_Registry(adapter), workspace_dir=".")
+        monkeypatch.setattr(tools, "MAX_LOG_CHARS", 1000)
+        cut = await _call(service, "lint")
+        monkeypatch.setattr(tools, "MAX_LOG_CHARS", len("\n".join(lines)))
+        return cut["log_tail"], (await _call(service, "lint"))["log_tail"]
+
+    cut, whole = asyncio.run(scenario())
+    assert whole == "\n".join(lines)
+    first, rest = cut.split("\n", 1)
+    assert first == f"[... {len(whole) - 1000} earlier characters of the log are not shown ...]" and rest == whole[-1000:]
+
+
+def test_a_cut_log_also_says_which_lines_the_run_dropped(monkeypatch):
+    monkeypatch.setattr(run_service, "MAX_LOG_LINES", 100)
+    monkeypatch.setattr(run_service, "_LOG_SLACK", 10)
+    run = RunState(run_id="r", tool_id="t")
+    for i in range(300):
+        RunService._append_log(run, f"line {i:03}")
+    dropped, kept = run.logs[0], "\n".join(run.logs[1:])
+    assert run.dropped_logs and str(run.dropped_logs) in dropped
+    assert tools._log_tail(run) == f"{dropped}\n{kept}"
+    monkeypatch.setattr(tools, "MAX_LOG_CHARS", 50)
+    assert tools._log_tail(run) == (
+        f"{dropped}\n[... {len(kept) - 50} earlier characters of the log are not shown ...]\n{kept[-50:]}")
 
 
 # ---------------- logs ----------------

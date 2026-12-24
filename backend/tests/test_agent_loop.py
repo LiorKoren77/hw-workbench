@@ -1,4 +1,5 @@
 import asyncio
+from collections import Counter
 
 import pytest
 
@@ -192,8 +193,9 @@ def test_llm_timeout_env(monkeypatch):
 class FanOutSession:
     """Asks for many simulations in one step (B10.01 ran 21 from one request), then answers."""
 
-    def __init__(self, calls_per_step=10, steps_with_calls=2):
+    def __init__(self, calls_per_step=10, steps_with_calls=2, name="verilator_sim"):
         self.steps = 0
+        self.name = name
         self.calls_per_step = calls_per_step
         self.steps_with_calls = steps_with_calls
         self.results = []
@@ -202,7 +204,7 @@ class FanOutSession:
         self.steps += 1
         if self.steps <= self.steps_with_calls:
             return StepResponse(text="", tool_calls=[
-                ToolCall(call_id=f"c{self.steps}-{i}", name="verilator_sim", args={})
+                ToolCall(call_id=f"c{self.steps}-{i}", name=self.name, args={})
                 for i in range(self.calls_per_step)
             ])
         return StepResponse(text="done", tool_calls=[])
@@ -238,6 +240,38 @@ def test_simulations_per_request_are_capped(patch_loop, tmp_path, monkeypatch):
     # The model is told about every refused call, and the turn still ends with its answer.
     assert len(session.results) == 20
     assert events[-1] == {"type": "message", "text": "done"}
+
+
+def test_a_run_that_never_started_is_no_simulation(patch_loop, tmp_path, monkeypatch):
+    """The server was busy: the request keeps its simulations, but does not wait for ever."""
+    monkeypatch.setenv("AGENT_MAX_SIM_RUNS", "2")
+    monkeypatch.setenv("AGENT_MAX_STEPS", "4")
+
+    class Busy(CountingTool):
+        def __init__(self, busy):
+            super().__init__()
+            self.busy = busy
+
+        async def __call__(self, name, args, **kwargs):
+            result = await super().__call__(name, args, **kwargs)
+            return {"ok": False, "not_started": True} if len(self.calls) <= self.busy else result
+
+    tool = Busy(2)
+    patch_loop(FanOutSession(calls_per_step=1, steps_with_calls=9), tool)
+    assert "Tool calls made: verilator_sim x2, verilator_sim (not started) x2." in _collect(_turn(tmp_path))[-1]["text"]
+    tool = Busy(9)
+    patch_loop(FanOutSession(calls_per_step=1, steps_with_calls=9), tool)
+    events = _collect(_turn(tmp_path))
+    assert len(tool.calls) == 3 and "too busy to start a run 3 times" in events[-2]["result"]["error"]
+
+
+def test_a_made_up_tool_name_is_not_a_run_that_never_started(patch_loop, tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_MAX_STEPS", "4")
+    tool = CountingTool()
+    patch_loop(FanOutSession(calls_per_step=1, steps_with_calls=3, name="verilator_sim (not started)"), tool)
+    events = _collect(_turn(tmp_path))
+    assert len(tool.calls) == 3 and not any("too busy" in str(e) for e in events)
+    assert loop._call_over_budget("verilator_sim", Counter({"verilator_sim (not started)": 9})) is None
 
 
 def test_tool_calls_per_request_are_capped(patch_loop, tmp_path, monkeypatch):

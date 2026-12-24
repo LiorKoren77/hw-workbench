@@ -45,6 +45,7 @@ Unless the user asks for a single step, follow this verification loop in order:
 
 ## Execution Guardrails
 - Each request has a budget of tool calls and simulations. If a tool answers that the limit is reached, stop calling tools, report what you have, and tell the user they can ask you to continue.
+- If a tool answers that a run was not started because the server is busy, that says nothing about the design: change no files for it. Try once more, then tell the user.
 - Never invent file paths, bus signals, or tool parameters—inspect first.
 - Use `start_line` and `end_line` in `read_file` when inspecting large generated interconnects or coverage reports.
 - If a tool returns a parameter validation error, fix the arguments and retry once.
