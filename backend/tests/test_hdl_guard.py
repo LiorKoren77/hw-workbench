@@ -1,9 +1,12 @@
 """The sim-time design guard (app.services.hdl_guard): checks RTL as Verilator parses it."""
 
 import asyncio
+import io
 import re
 import shutil
 import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -62,7 +65,7 @@ def test_problems_in_xml_flags_nodes_and_file_names():
       <dumpctl loc="d,10,1,10,2"><const name="32'h0"/></dumpctl>
       <dumpctl loc="d,11,1,11,2"><const name="&quot;/tmp/d.vcd&quot;"/></dumpctl>
     </module></netlist></verilator_xml>"""
-    problems, read = problems_in_xml(xml)
+    problems, read = problems_in_xml(io.StringIO(xml))
     assert read == ["rtl/top.sv"]
     text = "\n".join(problems)
     assert "rtl/top.sv:5: $system" in text
@@ -97,7 +100,7 @@ def test_parsed_design_shows_unsafe_calls(tmp_path, body):
         capture_output=True, check=True,
     )
     xml = next((tmp_path / "obj").glob("*.xml")).read_text()
-    problems, _ = problems_in_xml(xml)
+    problems, _ = problems_in_xml(io.StringIO(xml))
     assert problems, f"parser output did not flag: {body!r}"
 
 
@@ -178,6 +181,96 @@ def test_check_design_refuses_a_design_that_does_not_parse(tmp_path):
     ws, tb = _workspace(tmp_path, "this is not verilog;")
     problems = _check(ws, tb)
     assert problems and "does not parse" in problems[0]
+
+
+def test_problems_in_xml_reads_a_file_node_by_its_first_argument_only():
+    xml = """<x><netlist>
+      <readmem loc="d,1"/>
+      <readmem loc="d,2"><varref name="m"/><const name="&quot;rom.hex&quot;"/></readmem>
+      <readmem loc="d,3"><const name="&quot;rom.hex&quot;"/><const name="&quot;/etc/x&quot;"/></readmem>
+      <readmem loc="d,4"><cvtpackstring><const name="&quot;rom.hex&quot;"/></cvtpackstring></readmem>
+      <writemem loc="d,5"><const name="&quot;/etc/x&quot;"><systemt loc="d,6"/></const></writemem>
+      <systemt loc="d,7,1"/><systemt loc="d,7,9"/><systemt/>
+    </netlist><files><file id="d" filename="a.sv"/><file id="e" filename="&lt;built-in&gt;"/></files></x>"""
+    problems, read = problems_in_xml(io.StringIO(xml))  # the file names come last here
+    assert [p.split(" ")[0] + p.split(" ")[1] for p in problems] == [
+        "a.sv:1:$readmem", "a.sv:2:$readmem", "a.sv:4:$readmem", "a.sv:5:$writemem", "a.sv:6:$system",
+        "a.sv:7:$system", "?:$system"]
+    assert read == ["a.sv"]
+
+
+# Stands in for Verilator: writes the XML of a design that reads the files given to it.
+FAKE_VERILATOR = """
+import sys
+args = sys.argv[1:]
+mdir, sources = args[args.index("--Mdir") + 1], [a for a in args if a.endswith((".sv", ".v"))]
+with open(f"{mdir}/Vtop.xml", "w") as f:
+    f.write("<verilator_xml><files>")
+    f.writelines(f'<file id="{i}" filename="{s}"/>' for i, s in enumerate(sources))
+    f.write("</files><netlist>" + '<assign loc="0,1,1,1,2"><const name="8&apos;h1"/></assign>' * NODES)
+    f.write("<systemt loc='0,9,1,9,2'/></netlist></verilator_xml>")
+"""
+
+
+def _with_fake_verilator(monkeypatch, tmp_path, code):
+    script = tmp_path / "fake_verilator.py"
+    script.write_text(code)
+    monkeypatch.setattr(hdl_guard, "without_network", lambda cmd: [sys.executable, str(script), *cmd[1:]])
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "tb").mkdir()
+
+
+def test_a_large_design_is_checked_without_stopping_the_server(monkeypatch, tmp_path):
+    _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "150_000"))
+    line = f'      $display("{"x" * 900}", a);\n'
+    for i in range(2):
+        (tmp_path / f"rtl/m{i}.v").write_text(f"module m{i}(input a);\n  initial begin\n{line * 1500}  end\nendmodule\n")
+
+    async def main():
+        longest, checking = 0.0, asyncio.create_task(
+            check_design(tmp_path, tmp_path / "tb", sorted((tmp_path / "rtl").glob("*.v"))))
+        started = time.monotonic()
+        while not checking.done():
+            before = time.monotonic()
+            await asyncio.sleep(0.005)
+            longest = max(longest, time.monotonic() - before)
+        return checking.result(), longest, time.monotonic() - started
+
+    problems, longest, took = asyncio.run(main())
+    assert len(problems) == 1 and "m0.v:9: $system" in problems[0]
+    assert longest < max(0.25, took / 4)  # on the event loop it was nearly all of the time
+
+
+def test_a_design_that_is_too_large_is_refused_before_it_is_parsed(monkeypatch, tmp_path):
+    _with_fake_verilator(monkeypatch, tmp_path, "raise SystemExit('parsed')")
+    monkeypatch.setattr(hdl_guard, "MAX_DESIGN_BYTES", 1000)
+    for i in range(2):
+        (tmp_path / f"rtl/m{i}.sv").write_text("// " + "x" * 600)
+    (problem,) = _check(tmp_path, tmp_path / "tb")
+    assert "too large to check" in problem and "2 files" in problem
+
+
+def test_includes_count_for_the_size_of_a_design(monkeypatch, tmp_path):
+    _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "0").replace(
+        'if a.endswith((".sv", ".v"))]', 'if a.endswith((".sv", ".v"))] + ["../big.svh"]'))
+    monkeypatch.setattr(hdl_guard, "MAX_DESIGN_BYTES", 1000)
+    (tmp_path / "rtl/m.sv").write_text("module m; endmodule")
+    (tmp_path / "big.svh").write_text("// " + "x" * 990)
+    problems = _check(tmp_path, tmp_path / "tb")
+    assert any("was not checked" in p for p in problems), problems
+
+
+@pytest.mark.parametrize("code,why", [
+    ("import sys; sys.stderr.write('%Error: ' + 'x' * 3_000_000 + '\\nlast line\\n'); sys.exit(1)", "last line"),
+    (FAKE_VERILATOR.replace("NODES", "0").replace("</netlist>", ""), "cannot be read"),
+    (FAKE_VERILATOR.replace("NODES", "40"), "too large to check"),
+])
+def test_a_parse_without_a_usable_answer_refuses_the_design(monkeypatch, tmp_path, code, why):
+    _with_fake_verilator(monkeypatch, tmp_path, code)
+    monkeypatch.setattr(hdl_guard, "MAX_XML_BYTES", 2000)
+    (tmp_path / "rtl/m.sv").write_text("module m; endmodule")
+    (problem,) = _check(tmp_path, tmp_path / "tb")
+    assert why in problem and len(problem) < 9000
 
 
 def test_check_design_with_no_sources_is_a_problem(tmp_path):

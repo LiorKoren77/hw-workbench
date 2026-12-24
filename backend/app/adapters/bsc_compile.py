@@ -66,9 +66,9 @@ COMPILE_TIMEOUT_S = 120.0
 MAX_DIAGNOSTICS = 50
 MAX_SOURCE_BYTES = 1024 * 1024        # per .bs file
 MAX_SOURCES = 200                     # .bs files in the design's directory
-MAX_VERILOG_BYTES = 8 * 1024 * 1024   # per generated .v file
+MAX_VERILOG_BYTES = 4 * 1024 * 1024   # per generated .v file
 MAX_VERILOG_FILES = 64
-MAX_VERILOG_TOTAL = 32 * 1024 * 1024  # all generated .v files of one run
+MAX_VERILOG_TOTAL = 8 * 1024 * 1024   # all generated .v files of one run
 MAX_LOG_LINES = 2000                  # bsc output kept and streamed; the rest is counted
 MAX_LINE_CHARS = 2000
 

@@ -17,16 +17,25 @@ and every simulation is refused: the guard fails closed, it never silently skips
 """
 
 import asyncio
+import os
 import re
 import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
+from typing import TextIO
 
 from app.agent.policy import PolicyError, check_hdl_source
 from app.services.sandbox import kill_process_group, spawn_contained, without_network
+from app.services.tool_jail import read_regular
 
 PARSE_TIMEOUT_S = 60.0
+# The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
+MAX_DESIGN_BYTES = 16 * 1024 * 1024
+MAX_XML_BYTES = 256 * 1024 * 1024
+_MAX_PROBLEMS = 100  # collected; one is enough to refuse the design
+_FEED_CHARS = 64 * 1024
+_ERR_TAIL_BYTES = 8 * 1024
 
 
 def bsc_home() -> Path | None:
@@ -95,35 +104,63 @@ def _looks_like_text(s: str | None) -> bool:
     return bool(s) and all(32 <= ord(c) < 127 for c in s)
 
 
-def problems_in_xml(xml_text: str) -> tuple[list[str], list[str]]:
+class _DesignWalk:
+    """Finds the unsafe nodes while Verilator's XML is parsed (an XMLParser target): the XML
+    is several times larger than the design, and as a tree larger again."""
+
+    def __init__(self) -> None:
+        self.files: dict[str | None, str] = {}
+        self.found: dict[tuple[str, str], None] = {}  # (loc, what), in order
+        # Per open element: the (tag, loc) of a file node that still waits for its first child.
+        self._open: list[tuple[str, str] | None] = []
+
+    def _add(self, loc: str, what: str) -> None:
+        if len(self.found) < _MAX_PROBLEMS:
+            self.found[loc, what] = None
+
+    def start(self, tag: str, attrib: dict[str, str]) -> None:
+        if self._open and self._open[-1]:
+            self._file_node(*self._open[-1], attrib.get("name", "") if tag == "const" else None)
+            self._open[-1] = None
+        loc = attrib.get("loc", "")
+        self._open.append((tag, loc) if tag in _FILE_NODES or tag == "dumpctl" else None)
+        if tag == "file":
+            self.files[attrib.get("id")] = attrib.get("filename", "?")
+        elif tag in _FORBIDDEN:
+            self._add(loc, _FORBIDDEN[tag])
+
+    def end(self, _tag: str) -> None:
+        waiting = self._open.pop()
+        if waiting:
+            self._file_node(*waiting, None)
+
+    def _file_node(self, tag: str, loc: str, first: str | None) -> None:
+        """A node whose first argument is a file name; first: that argument, if constant."""
+        text = _const_text(first) if first is not None else None
+        if tag == "dumpctl":
+            # $dumpfile("name") and $dumpvars(0, top) share this node: only a text
+            # argument is a file name; a non-constant one was refused by the source check.
+            if _looks_like_text(text) and not _safe_relative(text):
+                self._add(loc, f"$dumpfile outside the workspace ({text!r})")
+        elif text is None or not _safe_relative(text):
+            shown = repr(text) if text is not None else "not a constant"
+            self._add(loc, f"{_FILE_NODES[tag]} file name must be a relative path inside the workspace ({shown})")
+
+    def where(self, loc: str) -> str:
+        parts = loc.split(",")
+        return f"{self.files.get(parts[0], '?')}:{parts[1]}" if len(parts) >= 2 else "?"
+
+
+def problems_in_xml(xml: TextIO) -> tuple[list[str], list[str]]:
     """Return (problems, files the parse read) for Verilator --xml-only output."""
-    root = ET.fromstring(xml_text)
-    files = {f.get("id"): f.get("filename", "?") for f in root.iter("file")}
-
-    def where(node: ET.Element) -> str:
-        loc = (node.get("loc") or "").split(",")
-        if len(loc) >= 2:
-            return f"{files.get(loc[0], '?')}:{loc[1]}"
-        return "?"
-
-    problems: list[str] = []
-    for node in root.iter():
-        tag = node.tag
-        if tag in _FORBIDDEN:
-            problems.append(f"{where(node)}: {_FORBIDDEN[tag]}")
-        elif tag in _FILE_NODES or tag == "dumpctl":
-            first = next(iter(node), None)
-            text = _const_text(first.get("name", "")) if first is not None and first.tag == "const" else None
-            if tag == "dumpctl":
-                # $dumpfile("name") and $dumpvars(0, top) share this node: only a text
-                # argument is a file name; a non-constant one was refused by the source check.
-                if _looks_like_text(text) and not _safe_relative(text):
-                    problems.append(f"{where(node)}: $dumpfile outside the workspace ({text!r})")
-            elif text is None or not _safe_relative(text):
-                shown = repr(text) if text is not None else "not a constant"
-                problems.append(f"{where(node)}: {_FILE_NODES[tag]} file name must be a relative path inside the workspace ({shown})")
-    read = sorted({name for name in files.values() if not name.startswith("<")})
-    return list(dict.fromkeys(problems)), read
+    walk = _DesignWalk()
+    parser = ET.XMLParser(target=walk)
+    # In pieces: one feed holds Python's lock, so the server stands still for its length.
+    while piece := xml.read(_FEED_CHARS):
+        parser.feed(piece)
+    parser.close()
+    problems = [f"{walk.where(loc)}: {what}" for loc, what in walk.found]
+    return list(dict.fromkeys(problems)), sorted({name for name in walk.files.values() if not name.startswith("<")})
 
 
 async def check_design(
@@ -136,7 +173,11 @@ async def check_design(
     No sources is a problem too: there is nothing to check, so nothing to run."""
     if not sources:
         return ["No RTL source files (*.sv or *.v in rtl/, *.v in rtl_gen/)"]
-    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir:
+    size = sum(p.stat().st_size for p in sources if p.is_file())
+    if size > MAX_DESIGN_BYTES:
+        return [(f"The RTL is too large to check: {size / 2**20:.1f} MiB in {len(sources)} files, more than "
+                 f"{MAX_DESIGN_BYTES // 2**20} MiB. Remove what this design does not use from rtl/ and rtl_gen/.")]
+    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir, tempfile.TemporaryFile() as err:
         libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
         cmd = [
             "verilator", "--xml-only", "--sv", "--timing",
@@ -151,20 +192,33 @@ async def check_design(
             without_network(cmd),
             cwd=str(tb_dir),
             stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+            stderr=err,
         )
         try:
-            _, err = await asyncio.wait_for(proc.communicate(), PARSE_TIMEOUT_S)
+            await asyncio.wait_for(proc.wait(), PARSE_TIMEOUT_S)
         except TimeoutError:
             await kill_process_group(proc)
             return [f"Verilator did not finish parsing the design within {PARSE_TIMEOUT_S:.0f}s."]
         xml_files = list(Path(mdir).glob("*.xml"))
         if proc.returncode != 0 or not xml_files:
-            tail = "\n".join(err.decode(errors="replace").strip().splitlines()[-8:])
+            err.seek(max(0, err.seek(0, os.SEEK_END) - _ERR_TAIL_BYTES))
+            tail = "\n".join(err.read().decode(errors="replace").strip().splitlines()[-8:])
             return [f"The design does not parse, so it was not run:\n{tail}"]
-        problems, read = problems_in_xml(xml_files[0].read_text(encoding="utf-8", errors="replace"))
+        # In a thread: for a large design this takes seconds.
+        return await asyncio.to_thread(_problems, workspace.resolve(), tb_dir, xml_files[0])
 
-    root = workspace.resolve()
+
+def _problems(root: Path, tb_dir: Path, xml_file: Path) -> list[str]:
+    """What is unsafe in the parsed design, and in the text of every file the parse read."""
+    if xml_file.stat().st_size > MAX_XML_BYTES:
+        return [("The design is too large to check: Verilator's description of it is over "
+                 f"{MAX_XML_BYTES // 2**20} MiB.")]
+    try:
+        with xml_file.open(encoding="utf-8", errors="replace") as xml:
+            problems, read = problems_in_xml(xml)
+    except ET.ParseError as exc:
+        return [f"Verilator's description of the design cannot be read ({exc}), so it was not run."]
+    left = MAX_DESIGN_BYTES
     for name in read:
         path = (tb_dir / name).resolve()
         try:
@@ -173,10 +227,17 @@ async def check_design(
             if not _trusted_library(path):
                 problems.append(f"The design reads a file outside the workspace: {name}")
             continue
+        if not path.is_file():  # a name from a `line directive
+            continue
         try:
-            check_hdl_source(rel, path.read_text(encoding="utf-8", errors="replace"))
+            source = read_regular(str(path), left)
+        except ValueError as exc:
+            problems.append(f"{rel} was not checked ({exc}). The files of a design may have "
+                            f"{MAX_DESIGN_BYTES // 2**20} MiB in all.")
+            continue
+        left -= len(source)
+        try:
+            check_hdl_source(rel, source.decode("utf-8", errors="replace"))
         except PolicyError as exc:
             problems.append(str(exc))
-        except OSError:
-            pass
     return problems
