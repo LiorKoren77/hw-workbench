@@ -243,6 +243,8 @@ def read_coverage(tb_dir: Path, workspace: Path) -> tuple[dict | None, list[str]
         return None, ["", f"[coverage] No coverage: coverage.dat cannot be used ({exc})."]
 
     toggle, expression, covers = cov["toggle"], cov["expression"], cov["cover_statements"]
+    if not any((cov["lines_found"], cov["branches_found"], toggle["found"], expression["found"], covers["found"])):
+        return None, ["", "[coverage] No coverage: coverage.dat has no point of the design that can be counted."]
     logs = [""]
     for what, unit, pct, hit, found, listed in (
         ("Line", "lines of code run", cov["line_pct"], cov["lines_hit"], cov["lines_found"], cov["uncovered"]),

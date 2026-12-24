@@ -254,10 +254,10 @@ def test_a_very_long_line_is_cut_and_the_run_keeps_its_result(tmp_path, monkeypa
 def test_a_long_line_does_not_stop_the_server():
     """Matching is on the event loop, and a design can print any line."""
     start = time.monotonic()
-    for line in ("%Error: " + " " * MAX_LINE_BYTES + "x", "%Error: a:" + "1" * MAX_LINE_BYTES):
+    for line in ("%Error: " + " " * MAX_LINE_BYTES + "x", "%Error: a:" + "1" * MAX_LINE_BYTES,
+                 "[" + " " * MAX_LINE_BYTES + "] %Error: a", "[" + "] %Error: " * 6000, "[" + "] %Warning: " * 5000):
         assert VerilatorSimAdapter()._parse_diagnostic(line, {}).file is None
     for line in ("%Warning: " + " " * MAX_LINE_BYTES + "x", "%Warning-" + "A" * MAX_LINE_BYTES,
-                 "[" + " " * MAX_LINE_BYTES + "] %Error: a",
                  "make: [" + "/" * MAX_LINE_BYTES + "results.xml] x", "1ns INFO cocotb.regression " + "x passed: " * 10_000):
         assert VerilatorSimAdapter()._parse_diagnostic(line, {}) is None
     assert time.monotonic() - start < 1  # it was 10 s
@@ -357,24 +357,29 @@ def test_failed_assertion_is_a_diagnostic():
     assert parse("%Error: /ws/rtl/ram.sv:37: Verilog $stop") == ("error", "/ws/rtl/ram.sv", 37, "Verilog $stop")
     assert parse("  12.00ns INFO  test  [1] %Error: ram.sv:4: Assertion failed in top: x") is None
     # A forged line number too long for int() is not a diagnostic, and does not raise.
-    assert parse(f"[1] %Error: ram.sv:{'9' * 5000}: Assertion failed in top: x") is None
+    assert parse(f"[1] %Error: ram.sv:{'9' * 5000}: Assertion failed in top: x")[:3] == ("error", None, None)
+    # $timeformat and `line can hold anything.
+    assert parse("[        10] ] %Error: ram.sv:4: Assertion failed in top: x") == (
+        "error", "/ws/rtl/ram.sv", 4, "Assertion failed in top: x")
+    assert parse("[1] %Error:  a.sv:4: Assertion failed in top: x")[:3] == ("error", None, None)
+    assert parse("[0] %Error: a:b.sv:1: top: ] %Warning: x.sv:1: y")[0] == "error"
+    assert parse("[0] %Warning: x.sv:1: ] %Error: ram.sv:4: y") == ("error", "/ws/rtl/ram.sv", 4, "y")
     assert parse(f"%Error: ram.sv:{'9' * 5000}: x")[:3] == ("error", None, None)
 
 
+COCOTB_LINE = "    20.00ns INFO     cocotb.regression                  "
+A_PASSED = COCOTB_LINE + "test_top.a passed\n"
 MAKE_LINE = "make: [/x/cocotb_tools/makefiles/simulators/Makefile.verilator:73: results.xml] {} (ignored)"
 
 
 @pytest.mark.parametrize("how", ["Aborted (core dumped)", "Segmentation fault", "Error 1"])
 def test_a_simulator_that_crashes_after_the_tests_fails_the_run(tmp_path, monkeypatch, how):
     """cocotb's rule ignores its exit code, so results.xml and make's own code are those of a pass."""
-    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr(MAKE_LINE.format(how)))
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr(A_PASSED + MAKE_LINE.format(how)))
     assert res.metadata["return_code"] == 0 and res.status == "failed"
     assert f"the first: The simulator did not end normally: {how} (1/1 tests passed)" in res.summary
     res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr("make: [Makefile:3: clean] Error 1 (ignored)"))
     assert res.status == "passed"
-
-
-COCOTB_LINE = "    20.00ns INFO     cocotb.regression                  "
 
 
 def test_tests_that_fail_as_expected_are_not_counted_as_passed(tmp_path, monkeypatch):
@@ -390,7 +395,27 @@ def test_tests_that_fail_as_expected_are_not_counted_as_passed(tmp_path, monkeyp
     res = _run_with_fake_make(tmp_path, monkeypatch, build, repr("\n".join(lines)))
     assert res.summary == ("Simulation passed (1/3 tests passed, 2 FAILED AS EXPECTED: test_top.known_bug, "
                            "test_top.known_error/n=1).")
-    assert res.metadata["tests"]["expected_failures"] == 2
+    tests = res.metadata["tests"]
+    assert (tests["total"], tests["passed"], tests["expected_failures"]) == (3, 1, 2)
+    # A design can print such a line too.
+    shutil.rmtree(tmp_path / "tb/sim_build", ignore_errors=True)
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr("\n".join(lines[:2])))
+    assert res.metadata["tests"]["passed"] == 0 and "0/1 tests passed, 1 FAILED AS EXPECTED: test_top.known_bug)" in res.summary
+
+
+def test_a_pass_that_cocotb_s_log_does_not_name_is_told(tmp_path, monkeypatch):
+    """A testbench can turn the log off, and with it the line of an expected failure."""
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build)
+    assert res.status == "passed" and "1/1 tests passed, 1 of them NOT NAMED IN COCOTB'S LOG" in res.summary
+    res = _run_with_fake_make(tmp_path, monkeypatch, _passing_build, repr(A_PASSED))
+    assert res.summary == "Simulation passed (1/1 tests passed)."
+
+
+def test_a_build_that_fails_names_its_first_error(tmp_path):
+    diags = [Diagnostic(severity="warning", file="a.sv", line=1, message="w"),
+             Diagnostic(severity="error", file="rom.hex", message="not found")]
+    summary = _build(None, rc=2, diags=diags).summary
+    assert "no tests ran" in summary and "1 error(s) in the output, the first: rom.hex: not found" in summary
 
 
 def test_a_run_without_the_coverage_that_was_asked_for_says_so(tmp_path, monkeypatch):
@@ -497,6 +522,9 @@ def test_read_coverage(tmp_path, monkeypatch):
     res = VerilatorSimAdapter()._build_result("r", 0, DiagnosticList(), {}, "", None, cov)
     assert "66.6% line coverage, 0.0% branch coverage)" in res.summary
 
+    dat.write_text("# SystemC::Coverage-3\n")
+    cov, logs = read_coverage(tb, tmp_path)
+    assert cov is None and "no point" in logs[-1]
     # The simulation writes the file, so it can hold anything.
     dat.write_text(_point("v_line", 1, "block", 1, "1-999999999"))
     assert read_coverage(tb, tmp_path)[0] is None
@@ -524,7 +552,7 @@ def test_a_simulation_of_out_of_date_verilog_is_refused_unless_the_user_forces_i
     assert res.status == "passed" and "not compared with a .bs source: rtl_gen/mkA.v" in res.summary
 
     record(tmp_path, "bh/A.bs", tmp_path / "bh", {"A"}, ["mkA"])
-    res = _run_with_fake_make(tmp_path, monkeypatch, make)
+    res = _run_with_fake_make(tmp_path, monkeypatch, make, repr(A_PASSED))
     assert res.status == "passed" and res.summary == "Simulation passed (1/1 tests passed)."
 
     (tmp_path / "bh/A.bs").write_text("package A where -- a bug")
