@@ -61,6 +61,7 @@ def test_a_link_that_only_starts_like_the_user_s_is_flagged(typed, answer):
     ("https://a.example/x—my notes", "https://a.example/x"),
     ("“https://a.example/x”, please", "“https://a.example/x”"),
     ("https://a.example/x-y https://a.example/x/y https://a.example/x.y", "https://a.example/x"),
+    ("nothing", "--@example.org and @example.org"),  # no address
     ("nothing", "https://"),
     ("nothing", "https:///..."),
 ])

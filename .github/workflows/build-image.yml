@@ -71,7 +71,7 @@ jobs:
         # the step also needs the script's last line.
         run: |
           set -o pipefail
-          docker run --rm -i --memory 1500m --pids-limit 512 \
+          docker run --rm -i --memory 1500m --memory-swap 1500m --pids-limit 512 \
             --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
           grep -qx SMOKE-OK smoke.log
@@ -79,15 +79,16 @@ jobs:
       # The tests that need the real bsc and sby (bsc's libraries, the allowed .bs samples
       # compiling, real formal checks). HWWB_REQUIRE_BSC makes a missing tool fail them
       # instead of skipping. Under production's limits: the sandbox (unshare, Landlock,
-      # prlimit) of bsc_compile and formal_check must work there.
-      - name: bsc- and sby-gated tests, inside the image
+      # prlimit) of bsc_compile, formal_check and verilator_sim must work there.
+      - name: Tests that need the real tools and the sandbox, inside the image
         run: |
-          docker run --rm --memory 1500m --pids-limit 512 \
+          docker run --rm --memory 1500m --memory-swap 1500m --pids-limit 512 \
             --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -p no:cacheprovider tests/test_bsc_compile.py \
             tests/test_formal_check.py tests/test_policy.py tests/test_hdl_guard.py tests/test_equivalence.py \
-            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py or test_equivalence.py"
+            tests/test_simulation_jail.py tests/test_testbench.py \
+            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py or test_equivalence.py or test_simulation_jail.py or test_testbench.py"
 
       # Push the very image that passed the smoke test; no second build that could differ from it.
       - name: Push image

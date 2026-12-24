@@ -12,7 +12,7 @@ import re
 from bisect import bisect_left
 
 _URL = re.compile(r"\b(?:https?://|www\.)[^\s<>()\"'`]+", re.IGNORECASE)
-_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[.%+-]*([A-Za-z0-9_][A-Za-z0-9._%+-]*@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b")
 _QUOTES_AND_DASHES = "“”‘’«»–—…"
 _AFTER_A_LINK = ".,;:!?)]}*_" + _QUOTES_AND_DASHES
 # These can be part of a link, or end it, in what the user types without a space.
@@ -40,7 +40,7 @@ def _links(text: str) -> list[str]:
 
 
 def _emails(text: str) -> list[str]:
-    return [_normalize(email).lstrip(".%+-") for email in _EMAIL.findall(text)]
+    return list(map(_normalize, _EMAIL.findall(text)))
 
 
 def _links_given(user_text: str) -> list[str]:

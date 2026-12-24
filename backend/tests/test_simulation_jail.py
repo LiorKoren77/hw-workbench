@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 import socket
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -71,7 +72,7 @@ HOSTILE = """
             "app": lambda: open(at["app"]).read(),
             "users of the computer": lambda: open("/etc/passwd").read(),
             "environment of the server": lambda: open(f"/proc/{at['pid']}/environ", "rb").read(),
-            "signal to the server": lambda: os.kill(at["pid"], 0),
+            "signal to another program": lambda: os.kill(at["other"], 0),
             "cache, list": lambda: os.listdir(at["cache"]),
             "cache, write": lambda: write(at["cache"] + "/x"),
             "network of the server": lambda: reach(at["port"]),
@@ -82,8 +83,23 @@ HOSTILE = """
 """
 
 
+@pytest.fixture
+def outside():
+    """A program outside the sandbox. Its number is higher than any in the sandbox, which counts its
+    own processes from 1: under a number that is in use there, a signal would reach one of those."""
+    for _ in range(2000):
+        proc = subprocess.Popen(["sleep", "600"])
+        if proc.pid > 1000:
+            break
+        proc.kill()
+        proc.wait()
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
 @needs_cocotb
-def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch):
+def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch, outside):
     ws, cache = tmp_path / "ws", tmp_path / "ccache"
     monkeypatch.setenv("CCACHE_DIR", str(cache))
     cache.mkdir()
@@ -92,10 +108,11 @@ def test_a_simulation_reaches_only_its_own_copy(tmp_path, monkeypatch):
     before = {p: p.read_bytes() for p in ws.rglob("*") if p.is_file()}
     with socket.create_server(("127.0.0.1", 0)) as server:
         paths = {"ws": str(ws), "app": app.__file__ or str(Path(app.__path__[0]) / "main.py"), "pid": os.getpid(),
-                 "cache": str(cache), "port": server.getsockname()[1]}
+                 "other": outside.pid, "cache": str(cache), "port": server.getsockname()[1]}
         _write(ws, "tb/paths.json", json.dumps(paths))
         res, log = _run(ws, allow_unchecked_python=True, coverage=True)
     assert res.status == "passed", (res, log[-3000:])
+    assert outside.pid > 1000 and outside.poll() is None
     got = json.loads(next(line for line in log.splitlines() if line.startswith("GOT "))[4:])
     assert {name for name, what in got.items() if what == "allowed"} == {
         "own file", "own new file", "temporary file", "its program, read"}
