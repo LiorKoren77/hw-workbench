@@ -251,7 +251,9 @@ def _python_violations(tree: ast.AST) -> list[tuple[int, str]]:
 
 def check_python_source(rel_path: str, source: str) -> None:
     try:
-        tree = ast.parse(source, filename=rel_path)
+        # The bytes that go into the file: Python then follows an encoding line ("# coding: ...") as
+        # it does when it imports the file. For a text it ignores that line, and sees other code.
+        tree = ast.parse(source.encode("utf-8"), filename=rel_path)
     except SyntaxError as exc:
         raise PolicyError(f"{rel_path}: Python syntax error at line {exc.lineno}: {exc.msg}") from exc
     problems = [f"line {line}: {why}" for line, why in _python_violations(tree)]
@@ -269,7 +271,7 @@ def check_python_source(rel_path: str, source: str) -> None:
 # C++, the shell or host files is refused. Comments are removed first (so
 # `import /* x */ "DPI-C"` is seen as `import "DPI-C"`); string literals are kept.
 # This scan is the fast first check on every write; before a simulation,
-# app.services.hdl_guard also checks the design as Verilator itself parsed it.
+# app.services.hdl_guard checks the text and the parsed design that Verilator itself has.
 # Preprocessor tricks that could assemble a forbidden token out of harmless pieces
 # (token pasting ``, stringification `", a macro or line break right after `import`)
 # are refused outright rather than expanded: being conservative here costs little,
@@ -279,33 +281,46 @@ _FILE_TASKS = (
     r"fopen|fclose|fdisplay\w*|fwrite\w*|fstrobe\w*|fmonitor\w*|fscanf|fgets|fgetc|ungetc"
     r"|fread|fflush|feof|ferror|fseek|ftell|frewind|getenv"
 )
-_SAFE_PATH = r"\"(?![/~$])(?![^\"]*\.\.)[^\"`$%\\]*\""
+SAFE_PATH = r"\"(?![/~$])(?![^\"]*\.\.)[^\"`$%\\]*\""
 # (pattern, reason, needs string literals): rules marked False run on the code with the
 # contents of string literals blanked, so `$display("costs $5 // not a comment")` is fine.
 _HDL_RULES: list[tuple[re.Pattern[str], str, bool]] = [
     (re.compile(r"\$system\b"), "$system runs shell commands", False),
     (re.compile(r"\$c(?:pure)?\d*\b"), "$c/$cN inline C++ runs native code", False),
     (re.compile(r"`systemc_\w*"), "`systemc_* blocks inject C++ into the model", False),
-    (re.compile(r"\b(?:import|export)\s*(?:\"|`)"), "DPI imports/exports run native code", False),
+    (re.compile(r"`pragma\b"), "`pragma lines (Verilator skips their text, also a /* or a quote)", False),
+    (re.compile(r"\b(?:import|export)\s*[\"`)]"), "DPI imports/exports run native code", False),
     (re.compile(r"\"DPI"), "\"DPI...\" strings (DPI imports run native code)", True),
     (re.compile(r"``|`\\`\"|`\""), "macro token pasting/stringification (`` and `\")", False),
-    (re.compile(r"\$\s*`|^[ \t]*`define\b[^\n]*\$(?![A-Za-z_])", re.MULTILINE),
+    (re.compile(r"\$\s*`|`define\b[^\n]*\$(?![A-Za-z_])"),
      "a '$' that a macro could complete (write system task names out in full)", False),
-    (re.compile(r"^[ \t]*`define\b[^\n]*\b(?:import|export)\b", re.MULTILINE),
+    (re.compile(r"`define\b[^\n]*\b(?:import|export)\b"),
      "`define bodies containing import/export", False),
     (re.compile(r"\$(?:" + _FILE_TASKS + r")\b"), "file I/O / environment system tasks", False),
-    (re.compile(r"`include\b(?!\s*" + _SAFE_PATH + ")"),
+    (re.compile(r"`include\b(?!\s*" + SAFE_PATH + ")"),
      "`include other than a relative \"path\" inside the workspace", True),
-    (re.compile(r"\$(?:readmem[bh]|writemem[bh]|dumpfile)\s*\((?!\s*" + _SAFE_PATH + ")"),
+    (re.compile(r"\$(?:(?:readmem|writemem)[bh]\b(?!\s*\(\s*" + SAFE_PATH + r")"
+                r"|dumpfile\b(?!\s*\(\s*" + SAFE_PATH + r"\s*\)))"),
      "$readmem/$writemem/$dumpfile need a relative \"path\" literal inside the workspace", True),
 ]
 # Lexing must agree with Verilator about where comments, strings and identifiers start and
 # end: if it does not, code can hide from the rules inside what the scan takes for a comment
-# or a string. Two constructs are read differently by different tools, so they are refused
-# rather than interpreted: escaped identifiers (\\name, which may contain // " or /*) and a
-# // comment that ends in a backslash (is the next line a comment or code?).
+# or a string. What is read differently by different tools is refused rather than interpreted:
+# escaped identifiers (\\name, which may contain // " or /*), a // comment that ends in a
+# backslash (is the next line a comment or code?), triple-quoted strings (new in SystemVerilog
+# 2023), and the characters that Verilator (5.036) leaves out wherever they are, also in the
+# middle of a word: carriage return, NUL, Ctrl-Z and the byte order mark. A carriage return that
+# ends a line and a mark that starts the file are fine, and are left out here too. Of the mark
+# (EF BB BF) it leaves out each byte: U+FEFB, U+FFFB and U+FFFF have no other bytes, and a single
+# one, in a file that is not UTF-8, is a surrogate here (see hdl_guard, which reads the bytes).
 _ESCAPED_IDENTIFIER = "escaped identifiers (\\name): write plain identifiers"
 _COMMENT_CONTINUATION = "a // comment that ends in '\\' (the next line would be hidden from this check)"
+_TRIPLE_QUOTE = "triple-quoted strings (\"\"\"): write ordinary strings"
+_LEFT_OUT = re.compile("[\r\0\x1a\ufeff\ufefb\ufffb\uffff\udcef\udcbb\udcbf]")
+_LEFT_OUT_PROBLEM = (
+    "a carriage return in the middle of a line, a NUL, a Ctrl-Z, a byte order mark or another "
+    "character of its bytes (Verilator joins the text around it): remove it"
+)
 
 
 def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
@@ -322,6 +337,8 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
     while i < n:
         c = source[i]
         if c == '"':
+            if source.startswith('"""', i):
+                problems.append(_TRIPLE_QUOTE)
             j = i + 1
             while j < n and source[j] != '"' and source[j] != "\n":
                 j += 2 if source[j] == "\\" else 1
@@ -334,7 +351,7 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
         elif source.startswith("//", i):
             j = source.find("\n", i)
             j = n if j < 0 else j
-            if source[i:j].rstrip("\r").endswith("\\"):
+            if source[i:j].endswith("\\"):
                 problems.append(_COMMENT_CONTINUATION)
             i = j
         elif source.startswith("/*", i):
@@ -345,10 +362,10 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
             blank.append(breaks)
             i = j
         elif c == "\\":
-            if source.startswith("\n", i + 1) or source.startswith("\r\n", i + 1):
+            if source.startswith("\n", i + 1):
                 keep.append(" ")
                 blank.append(" ")
-                i += 2 if source[i + 1] == "\n" else 3
+                i += 2
             else:
                 problems.append(_ESCAPED_IDENTIFIER)
                 keep.append(c)
@@ -362,7 +379,10 @@ def _lex_hdl(source: str) -> tuple[str, str, list[str]]:
 
 
 def check_hdl_source(rel_path: str, source: str) -> None:
+    source = source.removeprefix("\ufeff").replace("\r\n", "\n")
     kept, blanked, problems = _lex_hdl(source)
+    if _LEFT_OUT.search(source):  # anywhere, also in a comment: it can hide the comment's end
+        problems.append(_LEFT_OUT_PROBLEM)
     views = {True: kept, False: blanked}
     problems += [why for pattern, why, keep in _HDL_RULES if pattern.search(views[keep])]
     if problems:

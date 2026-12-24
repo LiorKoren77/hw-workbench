@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -178,6 +179,124 @@ def test_check_design_runs_source_check_on_includes(tmp_path):
     assert any("dpi.svh" in p and "DPI" in p for p in problems), problems
 
 
+DPI = b'import "DPI-C" function int system(input string s);'
+DUMP = b"string f = {\"/t\", \"mp/x\"}; initial $dumpfile(f);"
+# Each hides code from a reader that takes comments, strings or words in another way than Verilator.
+HIDDEN = {
+    **{f"word_split_by_{b.hex()}": DPI.replace(b"imp", b"imp" + b)
+       for b in (b"\r", b"\0", b"\x1a", b"\xef", b"\xbb", b"\xbf", b"\xef\xbb\xbf")},
+    "word_and_string_split": DPI.replace(b"imp", b"imp\r").replace(b"DPI", b"D\r\0PI"),
+    # Characters that have no other bytes than those of the byte order mark.
+    **{f"word_split_by_{ord(c):x}": DPI.replace(b"imp", b"imp" + c.encode()) for c in "\ufefb\ufffb\uffff"},
+    "string_goes_on_in_the_next_line": b"`define F(x) x\n`F(import) " + DPI[7:].replace(b"DPI", b"D\\\nPI"),
+    "word_in_a_macro_call": b"`define F(x) x\n`F(import) " + DPI[7:],
+    "define_in_the_middle_of_a_line": b'logic a; `define I import\n`I ' + DPI[7:],
+    "define_after_a_comment_of_two_lines": b"`define I /*\n*/ import\n`I " + DPI[7:],
+    "dumpfile_argument_from_a_macro": b'string f; `define P (f)\ninitial $dumpfile `P;',
+    "dumpfile_split": DUMP.replace(b"$dump", b"$dump\r"),
+    "dumpfile_is_an_expression": b'string f; initial $dumpfile({"a", f});',
+    "crlf_in_a_string": b'initial $display("a\\\r\n/*"); ' + DPI + b" /* */",
+    "pragma": b"`pragma foo /*\n" + DPI + b" /* */",
+    "comment_between": b'import /* "x" */\n"DPI-C" function int system(input string s);',
+    "macros": b'`define I import\n`define D "DPI-C"\n`I `D function int system(input string s);',
+}
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize("text_check", [True, False])
+def test_check_design_finds_what_is_hidden_from_the_text_check(tmp_path, monkeypatch, text_check):
+    """Neither a DPI import nor a computed $dumpfile name shows in the XML. Without the text
+    check too: the text that Verilator compiles has to show them."""
+    if not text_check:
+        monkeypatch.setattr(hdl_guard, "check_hdl_source", lambda *a: None)
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "rtl").mkdir()
+    got = {}
+    for name, body in HIDDEN.items():
+        (tmp_path / "rtl/top.sv").write_bytes(b"module top;\n" + body + b"\nendmodule\n")
+        got[name] = "; ".join(_check(tmp_path, tmp_path / "tb"))
+    why = "refused for safety|top.sv:[2345]: " if text_check else r"top\.sv:[2345]: (DPI|\$dumpfile|`pragma)"
+    assert {name: p for name, p in got.items() if not re.search(why, p)} == {}
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+def test_check_design_takes_no_module_from_the_testbench_directory(tmp_path, monkeypatch):
+    """Verilator looks for a module by its name there, in an order that its text output does not show:
+    here z before a, so what SAFE hides in the order of the names is compiled."""
+    monkeypatch.setattr(hdl_guard, "check_hdl_source", lambda *a: None)
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "rtl/top.sv").write_text('`include "defs.svh"\nmodule top; z u(); endmodule\n')
+    (tmp_path / "tb/defs.svh").write_text("`undef NONE\n")
+    (tmp_path / "tb/a.sv").write_text("`define SAFE\nmodule a; endmodule\n")
+    z = b"module z;\n`ifndef SAFE\n" + DPI + b"\n`endif\na u(); endmodule\n"
+    (tmp_path / "tb/z.sv").write_bytes(z)
+    (problem,) = _check(tmp_path, tmp_path / "tb")
+    assert "'z'" in problem and problem.endswith("must be in rtl/ or rtl_gen/.")
+    for name in ("a.sv", "z.sv"):
+        (tmp_path / "tb" / name).rename(tmp_path / "rtl" / name)
+    assert _check(tmp_path, tmp_path / "tb") == []  # as the build: a comes first there
+    (tmp_path / "rtl/z.sv").rename(tmp_path / "rtl/Z.sv")  # before a
+    assert ["Z.sv:3: DPI" in p for p in _check(tmp_path, tmp_path / "tb")] == [True]
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize("own", ["tb/Lib0.v", "tb/Lib0.sv", "inc/Lib0.v", "tb/Lib0"])
+def test_a_file_cannot_take_the_place_of_a_library_module(tmp_path, monkeypatch, own):
+    """The build looks for the module in tb/ and the include directories too."""
+    trusted, lib = hdl_guard._trusted_library, (tmp_path / "lib").resolve()
+    monkeypatch.setattr(hdl_guard, "_trusted_library", lambda path: path.parent == lib or trusted(path))
+    ws = tmp_path / "ws"
+    for d in ("ws/rtl", "ws/tb", "ws/inc", "lib"):
+        (tmp_path / d).mkdir(parents=True)
+    (ws / "rtl/top.sv").write_text("module top; Lib0 u(); endmodule\n")
+    (tmp_path / "lib/Lib0.v").write_text("module Lib0; endmodule\n")
+
+    def check():
+        return asyncio.run(check_design(ws, ws / "tb", [ws / "rtl/top.sv"], [tmp_path / "lib"], [ws / "inc"]))
+
+    assert check() == []
+    (ws / own).write_text("module Lib0; endmodule\n")
+    (problem,) = check()
+    assert problem.startswith(f"{own} has the name of a module of the library") and problem.endswith("rename it.")
+
+
+def test_problems_in_text_name_the_line():
+    text = (b'`line 1 "a.sv" 1\nmodule a;\n initial $dumpfile("x.vcd");\n\n`line 9 "b.svh" 0\n\n'
+            b'import "DPI-C" function int f();\ninitial $dumpfile("/x");\n')
+    assert [p[:18] for p in hdl_guard.problems_in_text(text)] == ["b.svh:10: DPI impo", "b.svh:11: $dumpfil"]
+
+
+def test_problems_in_text_are_found_fast_and_the_search_can_be_stopped():
+    line = b'$display("' + b"$dumpfile " * 20_000 + b'");'
+    text = b'`line 1 "a.sv" 1\n' + b";" * 30_000_000 + line + b'\n`line 7 "b.sv" 1\n' + line
+    start = time.monotonic()
+    problems = hdl_guard.problems_in_text(text)
+    assert time.monotonic() - start < 5
+    assert [p[:18] for p in problems] == ["a.sv:1: $dumpfile "]
+    stop = threading.Event()
+    stop.set()
+    with pytest.raises(InterruptedError):
+        hdl_guard.problems_in_text(text, stop)
+
+
+@needs_verilator
+def test_the_characters_that_verilator_leaves_out_are_known(tmp_path):
+    """If a new Verilator leaves out another one, policy._LEFT_OUT needs it too."""
+    others = [bytes([b]) for b in range(256) if not chr(b).isalnum() or b > 127]
+    others += [c.encode() for c in "\u200b\u2028\u00a0\u00ad\u2060\ufefa\uffbf"]
+    known = [b"\0", b"\r", b"\x1a", b"\xef", b"\xbb", b"\xbf"]
+    lines = [b"aa%dq%szz" % (i, b) for i, b in enumerate(others) if b not in (b"\n", b'"', b"`")]
+    (tmp_path / "x.sv").write_bytes(b"\n".join(lines) + b"\n")
+    out = subprocess.run(["verilator", "-E", "-P", str(tmp_path / "x.sv")], capture_output=True, check=False).stdout
+    joined = [others[int(m)] for m in re.findall(rb"aa(\d+)qzz", out)]
+    assert len(re.findall(rb"aa\d+q", out)) == len(lines)
+    assert set(joined) <= set(known), joined
+
+
 @needs_verilator
 @pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
 def test_check_design_refuses_a_design_that_does_not_parse(tmp_path):
@@ -204,21 +323,27 @@ def test_problems_in_xml_reads_a_file_node_by_its_first_argument_only():
 
 # Stands in for Verilator: writes the XML of a design that reads the files given to it.
 FAKE_VERILATOR = """
-import sys
+import re, sys
 args = sys.argv[1:]
 mdir, sources = args[args.index("--Mdir") + 1], [a for a in args if a.endswith((".sv", ".v"))]
+if "-E" in args:
+    for s in sources:
+        print(f'`line 1 "{s}" 1')
+    sys.exit()
+sources += re.findall('"(.*)"', open(sources[0]).read())
 with open(f"{mdir}/Vtop.xml", "w") as f:
     f.write("<verilator_xml><files>")
     f.writelines(f'<file id="{i}" filename="{s}"/>' for i, s in enumerate(sources))
     f.write("</files><netlist>" + '<assign loc="0,1,1,1,2"><const name="8&apos;h1"/></assign>' * NODES)
-    f.write("<systemt loc='0,9,1,9,2'/></netlist></verilator_xml>")
+    f.write("<systemt loc='1,9,1,9,2'/></netlist></verilator_xml>")
 """
 
 
 def _with_fake_verilator(monkeypatch, tmp_path, code):
     script = tmp_path / "fake_verilator.py"
     script.write_text(code)
-    monkeypatch.setattr(hdl_guard, "without_network", lambda cmd: [sys.executable, str(script), *cmd[1:]])
+    monkeypatch.setattr(hdl_guard, "without_network", lambda cmd: [
+        *cmd[:cmd.index("verilator")], sys.executable, str(script), *cmd[cmd.index("verilator") + 1:]])
     (tmp_path / "rtl").mkdir()
     (tmp_path / "tb").mkdir()
 
@@ -270,15 +395,19 @@ def test_a_cancelled_check_leaves_nothing_running(monkeypatch, tmp_path):
     (tmp_path / "fake_verilator.py").write_text(FAKE_VERILATOR.replace("NODES", "5000"))
     state = []
 
-    def slow_check(xml, stop):
+    def slow_check(what, stop):
         state.append("started")
         stopped = stop.wait(20)
-        state.append((stopped, Path(xml.name).exists()))  # its directory is still there
+        state.append((stopped, not isinstance(what, bytes) and Path(what.name).exists()))  # its directory is still there
         raise InterruptedError
 
     monkeypatch.setattr(hdl_guard, "problems_in_xml", slow_check)
     asyncio.run(cancel_when(lambda: state))
     assert state == ["started", (True, True)]
+    state.clear()
+    monkeypatch.setattr(hdl_guard, "problems_in_text", slow_check)
+    asyncio.run(cancel_when(lambda: state))
+    assert state == ["started", (True, False)]
 
 
 def test_a_check_told_to_stop_stops():
@@ -290,7 +419,7 @@ def test_a_check_told_to_stop_stops():
 
 def test_a_file_read_under_two_names_counts_once(monkeypatch, tmp_path):
     _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "0").replace(
-        'if a.endswith((".sv", ".v"))]', 'if a.endswith((".sv", ".v"))] + ["../rtl/m.sv"]'))
+        "open(sources[0]).read())", "open(sources[0]).read()) + ['../rtl/m.sv']"))
     monkeypatch.setattr(hdl_guard, "MAX_DESIGN_BYTES", 1000)
     (tmp_path / "rtl/m.sv").write_text("// " + "x" * 700)
     (problem,) = _check(tmp_path, tmp_path / "tb")
@@ -308,7 +437,7 @@ def test_a_design_that_is_too_large_is_refused_before_it_is_parsed(monkeypatch, 
 
 def test_includes_count_for_the_size_of_a_design(monkeypatch, tmp_path):
     _with_fake_verilator(monkeypatch, tmp_path, FAKE_VERILATOR.replace("NODES", "0").replace(
-        'if a.endswith((".sv", ".v"))]', 'if a.endswith((".sv", ".v"))] + ["../big.svh"]'))
+        "open(sources[0]).read())", "open(sources[0]).read()) + ['../big.svh']"))
     monkeypatch.setattr(hdl_guard, "MAX_DESIGN_BYTES", 1000)
     (tmp_path / "rtl/m.sv").write_text("module m; endmodule")
     (tmp_path / "big.svh").write_text("// " + "x" * 990)
@@ -319,11 +448,13 @@ def test_includes_count_for_the_size_of_a_design(monkeypatch, tmp_path):
 @pytest.mark.parametrize("code,why", [
     ("import sys; sys.stderr.write('%Error: ' + 'x' * 3_000_000 + '\\nlast line\\n'); sys.exit(1)", "last line"),
     (FAKE_VERILATOR.replace("NODES", "0").replace("</netlist>", ""), "cannot be read"),
-    (FAKE_VERILATOR.replace("NODES", "40"), "too large to check"),
+    (FAKE_VERILATOR.replace("NODES", "40"), "its parsed form has more than"),
+    ("print('x' * 3_000_000)", "macros put in, it has more than"),
 ])
 def test_a_parse_without_a_usable_answer_refuses_the_design(monkeypatch, tmp_path, code, why):
     _with_fake_verilator(monkeypatch, tmp_path, code)
     monkeypatch.setattr(hdl_guard, "MAX_XML_BYTES", 2000)
+    monkeypatch.setattr(hdl_guard, "MAX_TEXT_BYTES", 2000)
     (tmp_path / "rtl/m.sv").write_text("module m; endmodule")
     (problem,) = _check(tmp_path, tmp_path / "tb")
     assert why in problem and len(problem) < 9000

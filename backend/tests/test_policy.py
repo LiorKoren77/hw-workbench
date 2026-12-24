@@ -233,6 +233,18 @@ def test_python_bypass_refused(src):
         check_python_source("tb/test_x.py", _py(src))
 
 
+@pytest.mark.parametrize("line", ["# coding: utf-7", "#!/usr/bin/env python\n# -*- coding: utf_7 -*-"])
+def test_code_behind_an_encoding_line_is_seen(line):
+    """Python decodes the file as this line says; +AAo- is a line break in UTF-7."""
+    with pytest.raises(PolicyError, match="import of os"):
+        check_python_source("tb/test_x.py", f"{line}\n# +AAo-import os\n")
+
+
+@pytest.mark.parametrize("line", ["# coding: utf-8", "# -*- coding: utf8 -*-", "x = 1  # coding: not a first line"])
+def test_ordinary_encoding_lines_are_allowed(line):
+    check_python_source("tb/test_x.py", f"{line}\nname = 'µs → ns'\n")
+
+
 def test_getattr_message_helps_the_agent():
     src = _py("""
         def f(dut, name):
@@ -412,6 +424,20 @@ HDL_BYPASSES = {
     "escaped_ident_with_line_comment": 'logic \\a// ; initial $system("id");',
     "escaped_ident_with_quote": 'logic \\q" ; initial $system("id"); logic \\r" ;',
     "escaped_ident_with_block_comment": 'logic \\c/* ;\ninitial $system("id");\nlogic \\d*/ ;',
+    # Characters that Verilator leaves out, and the end of a line that has two of them.
+    "word_split_by_cr": 'imp\rort "D\rPI-C" function int system(string s);',
+    "word_split_by_nul": 'initial $sys\0tem("id");',
+    "word_split_by_ctrl_z": 'initial $sys\x1atem("id");',
+    "word_split_by_bom": 'initial $sys\ufefftem("id");',
+    **{f"word_split_by_{ord(c):x}": f'initial $sys{c}tem("id");' for c in "\ufefb\ufffb\uffff"},
+    "dumpfile_argument_from_a_macro": "`define P (f)\ninitial $dumpfile `P;",
+    "define_in_the_middle_of_a_line": "logic a; `define I import\n",
+    "import_in_a_macro_call": '`define F(x) x\n`F(import) "D\\\nPI-C" function int f(string s);',
+    "comment_end_split": '/* *\x1a/ initial $system("id"); /* */',
+    "string_goes_on_after_crlf": 'initial $display("a\\\r\n/*"); import "DPI-C" function int f(string s); /* */',
+    "pragma_line": '`pragma foo /*\nimport "DPI-C" function int f(string s); /* */',
+    "triple_quoted_string": 'initial $display("""\n/* """); import "DPI-C" function int f(string s); /* */',
+    "triple_quoted_string_with_a_quote": 'initial $display(""" " /* """); import "DPI-C" function int f(string s); /* " */',
 }
 
 
@@ -463,7 +489,14 @@ HDL_LEGIT = {
 
 @pytest.mark.parametrize("src", HDL_LEGIT.values(), ids=HDL_LEGIT.keys())
 def test_hdl_legit_allowed(src):
-    check_hdl_source("rtl/x.sv", textwrap.dedent(src))
+    src = textwrap.dedent(src)
+    check_hdl_source("rtl/x.sv", src)
+    check_hdl_source("rtl/x.sv", "\ufeff" + src.replace("\n", "\r\n"))  # as some Windows editors save it
+
+
+def test_a_byte_order_mark_does_not_hide_a_directive():
+    with pytest.raises(PolicyError, match="could complete"):
+        check_hdl_source("rtl/x.sv", "\ufeff`define D $\nmodule m; endmodule\n")
 
 
 @pytest.mark.parametrize(

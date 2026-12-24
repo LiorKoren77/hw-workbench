@@ -1,15 +1,20 @@
-"""Check a design as Verilator parses it, before it is compiled and run.
+"""Check a design as Verilator reads it, before it is compiled and run.
 
 Verilator turns RTL into C++ and runs it natively, so ``$system``, ``$c`` and file I/O in
 RTL run on this machine. The agent's write check (``app.agent.policy.check_hdl_source``)
-scans source text, and a text scan can disagree with the real parser. This guard does not
-read the text: it asks Verilator for the parsed design (``--xml-only``: nothing is
-compiled or run) and refuses the run if the design calls something unsafe. It runs before
+scans source text, and a text scan can disagree with the real parser. This guard runs before
 every simulation, whoever wrote the files: the agent, the SoC generator, or anyone else
-sharing the workspace.
+sharing the workspace. It has two steps, and nothing is compiled or run in them:
 
-DPI imports do not show in the XML, so every file the parse read (sources and includes)
-also goes through the source check, which refuses ``import "DPI-C"``.
+1. ``verilator -E``, run as the build is, prints the text that the build compiles: with the
+   includes and macros put in, and without comments. A DPI import and the name of a
+   ``$dumpfile`` are looked for there: the second step does not show them.
+2. ``verilator --xml-only`` parses that text, and only it: it cannot look for more modules in
+   the workspace, so what is parsed is what was printed. The run is refused if the design
+   calls something unsafe.
+
+The files that this text comes from (sources and includes) also go through the source
+check, which names the file and the reason in more cases.
 
 ``--xml-only`` works in Verilator 5.020 and 5.036 (5.036 warns it is deprecated in favour
 of ``--json-only``, which 5.020 lacks). If a future Verilator drops it, the parse fails
@@ -17,6 +22,7 @@ and every simulation is refused: the guard fails closed, it never silently skips
 """
 
 import asyncio
+import os
 import re
 import shutil
 import tempfile
@@ -25,7 +31,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path, PurePosixPath
 from typing import TextIO
 
-from app.agent.policy import PolicyError, check_hdl_source
+from app.agent.policy import SAFE_PATH, PolicyError, check_hdl_source
 from app.services.sandbox import kill_process_group, spawn_contained, without_network
 from app.services.tool_jail import read_beneath, to_thread_to_the_end
 
@@ -33,6 +39,7 @@ PARSE_TIMEOUT_S = 60.0
 # The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
 MAX_DESIGN_BYTES = 16 * 1024 * 1024
 MAX_XML_BYTES = 256 * 1024 * 1024
+MAX_TEXT_BYTES = 64 * 1024 * 1024  # with the includes and macros put in
 _MAX_PROBLEMS = 100  # collected; one is enough to refuse the design
 _FEED_CHARS = 64 * 1024
 _ERR_TAIL_BYTES = 8 * 1024
@@ -92,6 +99,45 @@ def _const_text(name: str) -> str | None:
     if len(digits) % 2:
         digits = "0" + digits
     return bytes.fromhex(digits).lstrip(b"\0").decode("latin-1")
+
+
+# In the text that Verilator compiles, as -E prints it. It is what the parser gets except for a
+# `pragma line, which only the parser skips to its end (V3PreLex.l of 5.036), so none may be
+# there. Strings are not told apart: a message that holds one of these is refused too.
+# (what each starts with, all of it, why)
+_CUT = rb"(?:\\\n)*"  # a string can go on in the next line
+_FORBIDDEN_TEXT = [
+    (b"`pragma", re.compile(rb"`pragma\b"), "`pragma lines are not allowed"),
+    (b'"', re.compile(b'"' + _CUT + _CUT.join([b"D", b"P", b"I"]) + rb"(?:" + _CUT + _CUT.join([b"-", b"C"])
+                      + b")?" + _CUT + b'"'), "DPI imports/exports run native code"),
+    (b"$dumpfile", re.compile(rb"\$dumpfile\b(?!\s*\(\s*" + SAFE_PATH.encode() + rb"\s*\))"),
+     "$dumpfile needs one relative \"path\" literal inside the workspace"),
+]
+_LINE_DIRECTIVE = re.compile(rb'\n?`line (\d+) "([^"\n]*)"')
+
+
+def problems_in_text(text: bytes, stop: threading.Event | None = None) -> list[str]:
+    """What is unsafe in the output of ``verilator -E``. Setting stop ends it with an InterruptedError."""
+    found: list[tuple[int, str]] = []
+    for start, pattern, why in _FORBIDDEN_TEXT:
+        # find() is fast; a search with the pattern would hold Python's lock to its end.
+        at, left = text.find(start), _MAX_PROBLEMS
+        while at >= 0 and left:
+            if stop is not None and stop.is_set():
+                raise InterruptedError
+            if pattern.match(text, at):
+                found.append((at, why))
+                left -= 1
+            at = text.find(start, at + 1)
+    problems: dict[str, None] = {}
+    seen, file, line = 0, "?", 0
+    for at, why in sorted(found):  # each part of the text is counted once
+        if directive := _LINE_DIRECTIVE.match(text, max(seen, text.rfind(b"\n`line ", seen, at))):
+            file, line, seen = directive[2].decode("utf-8", errors="replace"), int(directive[1]) - 1, directive.end()
+        line += text.count(b"\n", seen, at)
+        seen = at
+        problems[f"{file}:{line}: {why}"] = None
+    return list(problems)
 
 
 def _safe_relative(path: str) -> bool:
@@ -170,10 +216,10 @@ async def check_design(
     workspace: Path, tb_dir: Path, sources: list[Path], lib_dirs: list[Path] | None = None,
     include_dirs: list[Path] | None = None,
 ) -> list[str]:
-    """Parse sources the way the testbench build does (same directory, same language flags,
+    """Read sources the way the testbench build does (same directory, same language flags,
     same include and ``-y`` library directories, assertions on) and return what makes the
-    design unsafe to run; [] means it may run. A module found in a library directory is
-    read like any other file: outside the workspace, it must be a trusted library file.
+    design unsafe to run; [] means it may run. Every module must be in sources or in a
+    library directory; outside the workspace, it must be a trusted library file.
     No sources is a problem too: there is nothing to check, so nothing to run."""
     if not sources:
         return ["No RTL source files (*.sv or *.v under rtl/, *.v in rtl_gen/)"]
@@ -181,41 +227,70 @@ async def check_design(
     if size > MAX_DESIGN_BYTES:
         return [(f"The RTL is too large to check: {size / 2**20:.1f} MiB in {len(sources)} files, more than "
                  f"{MAX_DESIGN_BYTES // 2**20} MiB. Remove what this design does not use from rtl/ and rtl_gen/.")]
-    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as mdir:
-        libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
-        cmd = [
-            "verilator", "--xml-only", "--sv", "--timing",
-            # Without these two the parse drops assertions and covers, with any $system in
-            # them, that the build compiles (a cover needs both). Always on: a run without
-            # coverage only compiles less than what is checked here.
-            "--assert", "--coverage",
-            "-Wno-fatal", "-Wno-lint", "-Wno-style",
-            "--Mdir", mdir, *[f"+incdir+{d}" for d in include_dirs or []], *libs, *[str(p) for p in sources],
-        ]
-        proc = await spawn_contained(
-            without_network(cmd),
-            cwd=str(tb_dir),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        try:
-            async with asyncio.timeout(PARSE_TIMEOUT_S):
-                err = await _tail(proc.stderr)
-                await proc.wait()
-        except TimeoutError:
-            return [f"Verilator did not finish parsing the design within {PARSE_TIMEOUT_S:.0f}s."]
-        finally:
-            if proc.returncode is None:  # too slow, or this run was cancelled
-                await asyncio.shield(kill_process_group(proc))
-        xml_files = list(Path(mdir).glob("*.xml"))
-        if proc.returncode != 0 or not xml_files:
-            tail = "\n".join(err.decode(errors="replace").strip().splitlines()[-8:])
-            return [f"The design does not parse, so it was not run:\n{tail}"]
-        # In a thread: for a large design this takes seconds.
+    libs = [arg for d in lib_dirs or [] for arg in ("-y", str(d))]
+    includes = [f"+incdir+{d}" for d in include_dirs or []]
+    flags = [
+        "--sv", "--timing",
+        # Without these two the parse drops assertions and covers, with any $system in
+        # them, that the build compiles (a cover needs both). Always on: a run without
+        # coverage only compiles less than what is checked here.
+        "--assert", "--coverage",
+        "-Wno-fatal", "-Wno-lint", "-Wno-style",
+    ]
+    with tempfile.TemporaryDirectory(prefix="hdl-guard-") as tmp:
+        text_file, empty, mdir = Path(tmp) / "design.sv", Path(tmp) / "empty", Path(tmp) / "out"
+        empty.mkdir()
+        mdir.mkdir()
+        if problems := await _run_verilator(
+                ["-E", *flags, "--Mdir", str(mdir), *includes, *libs, *[str(p) for p in sources]],
+                tb_dir, MAX_TEXT_BYTES, text_file):
+            return problems
+        # In threads: for a large design these take seconds.
         stop = threading.Event()
+        if problems := await to_thread_to_the_end(
+                lambda: problems_in_text(text_file.read_bytes(), stop), on_cancel=stop.set):
+            return problems
+        if problems := await _run_verilator(
+                ["--xml-only", *flags, "--Mdir", str(mdir), *libs, str(text_file)], empty, MAX_XML_BYTES):
+            return problems
+        xml_files = list(mdir.glob("*.xml"))
+        if not xml_files:
+            return ["Verilator wrote no description of the design, so it was not run."]
         return await to_thread_to_the_end(
-            _problems, workspace.resolve(), tb_dir, xml_files[0], stop, on_cancel=stop.set
-        )
+            _problems, workspace.resolve(), tb_dir, xml_files[0], text_file, sources,
+            [tb_dir, *(include_dirs or [])], stop, on_cancel=stop.set)
+
+
+async def _run_verilator(args: list[str], cwd: Path, max_bytes: int, stdout: Path | None = None) -> list[str]:
+    """Run it in cwd, with at most max_bytes for each file it writes; why the design cannot be
+    checked, or []."""
+    cmd = without_network(["prlimit", f"--fsize={max_bytes}", "--", "verilator", *args])
+    with (stdout or Path(os.devnull)).open("wb") as out:
+        proc = await spawn_contained(cmd, cwd=str(cwd), stdout=out, stderr=asyncio.subprocess.PIPE)
+    try:
+        async with asyncio.timeout(PARSE_TIMEOUT_S):
+            err = await _tail(proc.stderr)
+            await proc.wait()
+    except TimeoutError:
+        return [f"Verilator did not finish parsing the design within {PARSE_TIMEOUT_S:.0f}s."]
+    finally:
+        if proc.returncode is None:  # too slow, or this run was cancelled
+            await asyncio.shield(kill_process_group(proc))
+    written = [stdout] if stdout else Path(args[args.index("--Mdir") + 1]).glob("*.xml")
+    if any(f.stat().st_size >= max_bytes for f in written):
+        what = "with its includes and macros put in, it" if stdout else "its parsed form"
+        return [f"The design is too large to check: {what} has more than {max_bytes / 2**20:.0f} MiB."]
+    if proc.returncode != 0:
+        # From the first error, without the list of all the files it looked for (far indented, and
+        # no source text) and without notes about the text that was put together here.
+        lines = [ln for ln in err.decode(errors="replace").strip().splitlines()
+                 if (ln[:12].strip() or "|" in ln) and "note: In file included" not in ln]
+        first = next((i for i, ln in enumerate(lines) if ln.startswith("%Error")), max(len(lines) - 8, 0))
+        tail = "\n".join(lines[first:first + 8])
+        # tb/ is not searched: see step 2 above.
+        hint = "\nThe modules of a design must be in rtl/ or rtl_gen/." if b"containing module" in err else ""
+        return [f"The design does not parse, so it was not run:\n{tail}{hint}"]
+    return []
 
 
 async def _tail(stream: asyncio.StreamReader) -> bytes:
@@ -227,17 +302,17 @@ async def _tail(stream: asyncio.StreamReader) -> bytes:
     return tail
 
 
-def _problems(root: Path, tb_dir: Path, xml_file: Path, stop: threading.Event) -> list[str]:
-    """What is unsafe in the parsed design, and in the text of every file the parse read."""
-    if xml_file.stat().st_size > MAX_XML_BYTES:
-        return [("The design is too large to check: Verilator's description of it is over "
-                 f"{MAX_XML_BYTES // 2**20} MiB.")]
+def _problems(root: Path, tb_dir: Path, xml_file: Path, text_file: Path, sources: list[Path],
+              searched: list[Path], stop: threading.Event) -> list[str]:
+    """What is unsafe in the parsed text_file, and in the text of every file it comes from.
+    searched: where the build looks for a module before it looks in the libraries."""
     try:
         with xml_file.open(encoding="utf-8", errors="replace") as xml:
             problems, read = problems_in_xml(xml, stop)
     except ET.ParseError as exc:
         return [f"Verilator's description of the design cannot be read ({exc}), so it was not run."]
     left = MAX_DESIGN_BYTES
+    read = [*map(str, sources), *(name for name in read if name != str(text_file))]
     # By path: one file can be read under several names (a source, and an `include of it).
     for path, name in {(tb_dir / name).resolve(): name for name in read}.items():
         if stop.is_set():
@@ -247,6 +322,9 @@ def _problems(root: Path, tb_dir: Path, xml_file: Path, stop: threading.Event) -
         except ValueError:
             if not _trusted_library(path):
                 problems.append(f"The design reads a file outside the workspace: {name}")
+            problems += [f"{own.relative_to(root)} has the name of a module of the library ({name}): rename it."
+                         for d in searched for end in ("", ".v", ".sv")
+                         if os.path.lexists(own := d.resolve() / (path.stem + end)) and own.is_relative_to(root)]
             continue
         if not path.is_file():  # a name from a `line directive
             continue
@@ -258,7 +336,8 @@ def _problems(root: Path, tb_dir: Path, xml_file: Path, stop: threading.Event) -
             continue
         left -= len(source)
         try:
-            check_hdl_source(rel, source.decode("utf-8", errors="replace"))
+            # surrogateescape: a byte that is no UTF-8 stays visible. Verilator leaves some out.
+            check_hdl_source(rel, source.decode("utf-8", errors="surrogateescape"))
         except PolicyError as exc:
             problems.append(str(exc))
     return problems
