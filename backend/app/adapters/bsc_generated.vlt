@@ -1,5 +1,6 @@
 `verilator_config
-// Read by Verilator before the sources of every simulation (verilator_sim).
+// Read by Verilator before the sources of every simulation (verilator_sim) and every lint
+// (verilator_lint).
 //
 // The testbench Makefile builds with -Wall, where any warning stops the build. That is
 // meant for hand-written RTL. Nobody can fix a warning in bsc's output (rtl_gen/) or in
@@ -8,11 +9,18 @@
 // such file stopped the simulations of other designs too. Errors still stop the build, and
 // so does every warning in a file of rtl/. (A * also matches a /: in a workspace that itself
 // lies under a directory called rtl_gen or lib/Verilog, rtl/ gets no warnings either.)
-lint_off -file "*/rtl_gen/*.v"
-lint_off -file "*/lib/Verilog/*.v"
+// The same goes for a lint. It names the workspace's files from the workspace, so for it
+// bsc's output is rtl_gen/<file>. The other patterns start with a /: a simulation's files and
+// the library have absolute names, and a lint of rtl/ip/rtl_gen/x.v keeps its warnings.
+lint_off -file "/*/rtl_gen/*.v"
+lint_off -file "rtl_gen/*.v"
+lint_off -file "/*/lib/Verilog/*.v"
 // Not lint to Verilator, so each needs a line of its own. INITIALDLY: the start values of
 // FIFOL1 and the probes, which hold until the reset. MULTIDRIVEN: BRAM2, a memory written
 // from two clocks; only two writes to one address at the same moment have no defined result,
 // as in hardware. UNOPTFLAT is left on: it can be a real loop, closed by hand-written RTL.
-lint_off -rule INITIALDLY -file "*/lib/Verilog/*.v"
-lint_off -rule MULTIDRIVEN -file "*/lib/Verilog/*.v"
+lint_off -rule INITIALDLY -file "/*/lib/Verilog/*.v"
+lint_off -rule MULTIDRIVEN -file "/*/lib/Verilog/*.v"
+// For a lint of several modules of one package, where none is the top of the others. A
+// simulation names its top.
+lint_off -rule MULTITOP -file "rtl_gen/*.v"

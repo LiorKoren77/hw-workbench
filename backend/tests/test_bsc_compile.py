@@ -550,13 +550,8 @@ def test_bsc_output_simulates_with_cocotb(tmp_path):
     assert "BSC_VERILOG_LIB=" in log and "VERILOG_SOURCES=" in log
 
 
-@needs_bsc
-@needs_cocotb
-def test_cocotb_sim_of_bsc_library_modules(tmp_path):
-    """Everyday library modules that Verilator warns about: a sized and a one-place FIFO, a
-    RegFile, a memory with two clocks. No warning in bsc's own code stops the build, also not
-    one in a module this testbench does not use, and the design works."""
-    _write(tmp_path, "bh/Lib.bs", """
+# Everyday library modules that Verilator warns about.
+LIB_BS = """
         package Lib where
 
         import FIFO
@@ -587,7 +582,16 @@ def test_cocotb_sim_of_bsc_library_modules(tmp_path):
         {-# verilog mkOther #-}
         mkOther :: Module (RegFile (Bit 4) (Bit 8))
         mkOther = mkRegFileFull
-    """)
+    """
+
+
+@needs_bsc
+@needs_cocotb
+def test_cocotb_sim_of_bsc_library_modules(tmp_path):
+    """Everyday library modules that Verilator warns about: a sized and a one-place FIFO, a
+    RegFile, a memory with two clocks. No warning in bsc's own code stops the build, also not
+    one in a module this testbench does not use, and the design works."""
+    _write(tmp_path, "bh/Lib.bs", LIB_BS)
     _, res = run_bsc(tmp_path, {"file": "bh/Lib.bs"})
     assert res.status == "passed", res
     text = (tmp_path / "rtl_gen/mkLib.v").read_text()
@@ -671,6 +675,65 @@ def test_cocotb_sim_of_bsc_library_modules(tmp_path):
     res, log = _simulate(tmp_path, coverage=False)
     assert res.status == "passed", (res, log)
     assert res.metadata["tests"]["passed"] == 2, (res, log)
+
+
+@needs_bsc
+def test_bsc_output_lints_as_is(tmp_path):
+    """What the prompt promises: bsc's output, and hand-written RTL that instantiates it, lint
+    without a word about bsc's own code. Hand-written RTL still gets its warnings."""
+    from app.adapters.verilator_lint import VerilatorLintAdapter
+
+    def lint(**params):
+        async def go():
+            return [x async for x in VerilatorLintAdapter().run("r2", str(tmp_path), params)]
+
+        return asyncio.run(go())[-1]
+
+    _write(tmp_path, "bh/Lib.bs", LIB_BS)
+    _write(tmp_path, "bh/Say.bs", """
+        package Say where
+
+        import FIFO
+
+        {-# verilog mkSay #-}
+        mkSay :: Module (FIFO (Bit 8))
+        mkSay = module
+            f :: FIFO (Bit 8) <- mkSizedFIFO 8
+            rules
+                "say": when f.first == 255 ==> $display "full"
+            return f
+    """)
+    for package in ("Lib", "Say"):
+        _, res = run_bsc(tmp_path, {"file": f"bh/{package}.bs"})
+        assert res.status == "passed", res
+    assert "#0;" in (tmp_path / "rtl_gen/mkSay.v").read_text()
+    for files in (["rtl_gen/mkLib.v"], ["rtl_gen/mkOther.v"], ["rtl_gen/mkSay.v"], ["rtl_gen/mkLib.v", "rtl_gen/mkSay.v"]):
+        res = lint(files=files)
+        assert res.status == "passed", (files, res)
+
+    top = """
+        module top (
+            input logic CLK, RST_N, put, get, clear,
+            input logic [7:0] d,
+            output logic [7:0] q,
+            output logic full, empty
+        );
+            logic can_put, can_get, can_clear, valid;
+            mkSay u_say (
+                .CLK, .RST_N, .enq_1(d), .EN_enq(put), .RDY_enq(can_put), .EN_deq(get), .RDY_deq(can_get),
+                .first(q), .RDY_first(valid), .EN_clear(clear), .RDY_clear(can_clear)
+            );
+            assign full = !can_put;
+            assign empty = !(can_get && valid && can_clear);
+        endmodule
+    """
+    _write(tmp_path, "rtl/top.sv", top)
+    res = lint()
+    assert res.status == "passed", res
+    _write(tmp_path, "rtl/top.sv", top.replace("logic can_put,", "logic forgotten, can_put,"))
+    res = lint()
+    assert res.status == "failed", res
+    assert [d.file for d in res.diagnostics] == ["rtl/top.sv"] and "forgotten" in res.diagnostics[0].message, res
 
 
 @needs_cocotb

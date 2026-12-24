@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from app.adapters.base import DiagnosticList, ToolAdapter
+from app.adapters.verilator_sim import BSC_WARNINGS_OFF
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services.hdl_guard import bsc_verilog_lib
 from app.services.sandbox import (
@@ -70,7 +71,10 @@ class VerilatorLintAdapter(ToolAdapter):
         lib = bsc_verilog_lib()
         if lib is not None:
             libs += ["-y", str(lib)]
-        cmd = ["verilator", "--lint-only", "-Wall", "--sv", *libs, *rel_sources]
+        # --timing, as the simulation has it: bsc writes `#0;` before every $display, and
+        # without the flag Verilator stops at the first delay. Its output and library get no
+        # warnings: nobody can fix them there.
+        cmd = ["verilator", "--lint-only", "-Wall", "--sv", "--timing", *libs, str(BSC_WARNINGS_OFF), *rel_sources]
         yield f"[verilator-lint] Running: {' '.join(cmd)}"
 
         try:
@@ -146,7 +150,9 @@ class VerilatorLintAdapter(ToolAdapter):
         rtl_dir = resolve_in_workspace(root, cfg.rtl_dir)
         if not rtl_dir.is_dir():
             return [], []
-        return sorted(p for p in rtl_dir.rglob("*") if p.suffix in {".sv", ".v"}), []
+        # Links resolved, as for `files`: the name decides which warnings are bsc's.
+        found = (p.relative_to(root) for p in rtl_dir.rglob("*") if p.suffix in {".sv", ".v"})
+        return sorted({resolve_in_workspace(root, str(p)) for p in found}), []
 
 
 def _rel(root: Path, path: str | Path) -> str:

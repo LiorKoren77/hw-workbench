@@ -73,8 +73,8 @@ SIM_SOURCE_GLOBS = (("rtl", "*.sv"), ("rtl", "*.v"), ("rtl_gen", "*.v"))
 # compare file times, so they would reuse a build made from other files or with other flags.
 SIM_BUILD = "sim_build"
 # Switches Verilator's warnings off for bsc's output and library, and nothing else. It goes
-# before the sources in VERILOG_SOURCES, so it works with any testbench's Makefile. The guard
-# does not need it: its parse is not stopped by warnings.
+# before the sources in VERILOG_SOURCES, so it works with any testbench's Makefile.
+# verilator_lint uses it too. The guard does not need it: warnings do not stop its parse.
 BSC_WARNINGS_OFF = Path(__file__).resolve().with_name("bsc_generated.vlt")
 # A path make passes on without splitting or expanding it: no space, $, quote, #, ...
 _MAKE_SAFE_PATH = re.compile(r"[A-Za-z0-9_./+-]+")

@@ -1,6 +1,6 @@
-"""Known problems of bsc_compile, formal_check and the lint of bsc's output, found by a review
-of these tools (A4-2 to A4-12): each test states the correct behaviour and is skipped until
-its problem is fixed. needs_tools marks the ones that need the real tools, so the image."""
+"""Known problems of bsc_compile and formal_check, found by a review of these tools (A4-4 to
+A4-12): each test states the correct behaviour and is skipped until its problem is fixed.
+needs_tools marks the ones that need the real tools, so the image."""
 
 import asyncio
 import os
@@ -14,7 +14,6 @@ import pytest
 from app.adapters import bsc_compile, formal_check
 from app.adapters.bsc_compile import BscCompileAdapter
 from app.adapters.formal_check import FormalCheckAdapter
-from app.adapters.verilator_lint import VerilatorLintAdapter
 from app.models import ToolRunResult
 
 needs_tools = pytest.mark.skipif(
@@ -36,29 +35,6 @@ def _write(ws: Path, rel: str, text: str) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
     return p
-
-
-# ---------------- bsc's output in the other tools ----------------
-
-@pytest.mark.skip(reason="A4-2: not fixed yet")
-@needs_tools
-def test_a4_2_bsc_output_with_display_lints(tmp_path):
-    """The prompt says bsc's output, and RTL that instantiates it, lints as is."""
-    _write(tmp_path, "bh/S.bs", """
-        package S where
-
-        {-# verilog mkS #-}
-        mkS :: Module (Reg (Bit 8))
-        mkS = module
-            r :: Reg (Bit 8) <- mkReg 0
-            rules
-                "full": when r == 255 ==> $display "full"
-            return r
-    """)
-    res, _ = _run(BscCompileAdapter, tmp_path, {"file": "bh/S.bs"})
-    assert res.status == "passed", res.summary
-    res, _ = _run(VerilatorLintAdapter, tmp_path, {"files": ["rtl_gen/mkS.v"]})
-    assert res.status == "passed", f"{res.summary} {res.diagnostics[0].message}"
 
 
 # ---------------- the run directory and rtl_gen/ ----------------

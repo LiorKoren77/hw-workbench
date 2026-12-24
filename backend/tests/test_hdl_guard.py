@@ -439,7 +439,8 @@ def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     assert "VERILOG_SOURCES=" + " ".join([str(BSC_WARNINGS_OFF), *seen["sources"]]) in seen["cmd"]
     rules = [ln for ln in BSC_WARNINGS_OFF.read_text().splitlines() if ln and not ln.startswith("//")]
     assert rules[0] == "`verilator_config"
-    assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "\*/(rtl_gen|lib/Verilog)/\*\.v"', ln) for ln in rules[1:])
+    assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "(/\*/|(?=rtl_gen))(rtl_gen|lib/Verilog)/\*\.v"', ln)
+               for ln in rules[1:])
     assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
     assert "SIM_BUILD=sim_build" in seen["cmd"]  # the directory that was emptied
 
@@ -501,14 +502,16 @@ def _lint_cmd(tmp_path, monkeypatch, params):
 
 
 def test_lint_searches_rtl_gen_and_bsc_library(tmp_path, monkeypatch):
+    from app.adapters.verilator_sim import BSC_WARNINGS_OFF
+
     (tmp_path / "rtl").mkdir()
     (tmp_path / "rtl" / "top.sv").write_text("module top; endmodule\n")
-    lib = ["-y", "/opt/bsc/lib/Verilog"]
-    assert _lint_cmd(tmp_path, monkeypatch, {}) == ["verilator", "--lint-only", "-Wall", "--sv", *lib, "rtl/top.sv"]
+    flags = ["verilator", "--lint-only", "-Wall", "--sv", "--timing"]
+    lib = ["-y", "/opt/bsc/lib/Verilog", str(BSC_WARNINGS_OFF)]  # the warning settings before the files
+    assert _lint_cmd(tmp_path, monkeypatch, {}) == [*flags, *lib, "rtl/top.sv"]
     (tmp_path / "rtl_gen").mkdir()
     (tmp_path / "rtl_gen" / "mkQ.v").write_text("module mkQ; endmodule\n")
-    assert _lint_cmd(tmp_path, monkeypatch, {}) == [
-        "verilator", "--lint-only", "-Wall", "--sv", "-y", "rtl_gen", *lib, "rtl/top.sv"]
+    assert _lint_cmd(tmp_path, monkeypatch, {}) == [*flags, "-y", "rtl_gen", *lib, "rtl/top.sv"]
     assert _lint_cmd(tmp_path, monkeypatch, {"files": ["rtl_gen/mkQ.v"]})[-1] == "rtl_gen/mkQ.v"
 
 
@@ -520,6 +523,48 @@ def test_lint_does_not_search_a_linked_rtl_gen(tmp_path, monkeypatch):
     outside.mkdir()
     (ws / "rtl_gen").symlink_to(outside)
     assert "rtl_gen" not in _lint_cmd(ws, monkeypatch, {})
+
+
+def test_lint_of_a_directory_resolves_links_as_a_list_of_files_does(tmp_path, monkeypatch):
+    """The name decides which warnings are switched off as bsc's."""
+    ws = tmp_path / "ws"
+    for d in ("rtl", "rtl_gen"):
+        (ws / d).mkdir(parents=True)
+    (ws / "rtl/hand.v").write_text("module hand; endmodule\n")
+    (ws / "rtl_gen/mkQ.v").write_text("module mkQ; endmodule\n")
+    (ws / "rtl_gen/hand.v").symlink_to("../rtl/hand.v")
+    (ws / "rtl/mkQ.v").symlink_to("../rtl_gen/mkQ.v")
+    for rtl_dir in ("rtl", "rtl_gen", "."):  # each file once
+        cmd = _lint_cmd(ws, monkeypatch, {"rtl_dir": rtl_dir})
+        assert [a for a in cmd if a.endswith(".v")] == ["rtl/hand.v", "rtl_gen/mkQ.v"], rtl_dir
+    (tmp_path / "host.v").write_text("a file of the host\n")
+    (ws / "rtl/out.v").symlink_to(tmp_path / "host.v")
+    with pytest.raises(KeyError):  # Verilator was not started
+        _lint_cmd(ws, monkeypatch, {})
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.parametrize(("directory", "status"), [
+    ("rtl_gen", "passed"),  # bsc's output
+    ("rtl", "failed"),
+    ("rtl/ip/rtl_gen", "failed"),  # only named like bsc's
+    ("rtl/lib/Verilog", "failed"),
+    ("my_rtl_gen", "failed"),
+])
+def test_lint_switches_warnings_off_for_bsc_output_only(tmp_path, directory, status):
+    from app.adapters.verilator_lint import VerilatorLintAdapter
+
+    name = f"{directory}/a.v"
+    (tmp_path / directory).mkdir(parents=True)
+    (tmp_path / name).write_text("module a(input wire i, output wire o);\n  wire extra;\n  assign o = i;\nendmodule\n")
+
+    async def go():
+        params = {"rtl_dir": directory.split("/")[0]}
+        return [x async for x in VerilatorLintAdapter().run("r1", str(tmp_path), params)]
+
+    res = asyncio.run(go())[-1]
+    assert (res.status, [(d.file, d.line) for d in res.diagnostics]) == (status, [(name, 2)] if status == "failed" else [])
 
 
 def test_bsc_verilog_lib(tmp_path, monkeypatch):
