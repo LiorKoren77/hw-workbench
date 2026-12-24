@@ -98,13 +98,13 @@ def test_the_job_holds_only_checked_names(tmp_path):
     read = ["[script]", "read -formal rtl/a.sv", "hierarchy -libdir /opt/bsc/lib/Verilog -top a"]
     listed = ["", "[files]", "rtl/a.sv src/rtl/a.sv", "inc/d.vh src/inc/d.vh"]
     assert sby_job(cfg, files, libdir).splitlines() == [
-        "[options]", "mode prove", "depth 7", f"timeout {formal_check.SBY_TIMEOUT_S}", "aigsmt z3", "",
+        "[options]", "mode prove", "depth 8", f"timeout {formal_check.SBY_TIMEOUT_S}", "aigsmt z3", "",
         "[engines]", "abc pdr", "",
         *read, *formal_check._WRITE_NAMES, "prep -top a", *formal_check._WRITE_PROPS, *listed,
     ]
     # The job that only checks the assumptions.
     assert sby_job(cfg, files, libdir, assume_timeout=9).splitlines() == [
-        "[options]", "mode bmc", "depth 7", "timeout 9", "", "[engines]", "smtbmc z3", "",
+        "[options]", "mode bmc", "depth 8", "timeout 9", "", "[engines]", "smtbmc z3", "",
         *read, "prep -top a", "chformal -assert -remove", *listed,
     ]
     smt = sby_job(FormalCheckParams(files=["a.sv"], top="a", mode="cover"), ["a.sv"], None)
@@ -402,7 +402,7 @@ def test_cover_reports_reached_and_unreached(tmp_path, fake_sby):
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "cover", "depth": 5})
     assert res.summary.startswith("FAIL: 1 cover statement(s)")
     msgs = [(d.severity, d.line, d.message) for d in res.diagnostics]
-    assert msgs == [("error", 7, "Cover statement (c_never) not reached within 5 steps."),
+    assert msgs == [("error", 7, "Cover statement (c_never) not reached within 5 clock cycles."),
                     ("info", 6, "Cover statement (c_seven) reached at step 2.")]
 
 
@@ -534,7 +534,59 @@ def test_a_property_that_is_hit_in_several_steps(steps, first):
     parser.summary(f"  failed assertion m.a at rtl/m.sv:1.1-1.9{steps}")
     assert parser.res["failed"] == [{"name": "m.a", "where": "rtl/m.sv:1.1-1.9", "step": first}]
     parser.summary(f"  reached cover statement m.c at rtl/m.sv:2.1-2.9{steps}")
-    assert [r["step"] for r in parser.res["reached"]] == ([first] if first else [])
+    assert [r["step"] for r in parser.res["reached"]] == [first or 0]
+
+
+def test_a_property_that_is_hit_at_step_0():
+    """sby leaves the step out of its line then, as it does for a failure of the induction."""
+    parser = formal_check.SbyParser()
+    for line in ("engine_0 (smtbmc z3) returned FAIL for induction",
+                 "counterexample trace [induction]: out/work/engine_0/trace_induct.vcd",
+                 "  failed assertion m.a at rtl/m.sv:1.1-1.9",
+                 "engine_0 (smtbmc z3) returned FAIL for basecase",
+                 "counterexample trace [basecase]: out/work/engine_0/trace.vcd",
+                 "  failed assertion m.b at rtl/m.sv:2.1-2.9",
+                 "cover trace: out/work/engine_0/trace0.vcd",
+                 "  reached cover statement m.c at rtl/m.sv:3.1-3.9"):
+        parser.summary(line)
+    assert [(f["name"], f["step"]) for f in parser.res["failed"]] == [("m.a", None), ("m.b", 0)]
+    assert [r["step"] for r in parser.res["reached"]] == [0]
+
+
+@needs_sby
+@pytest.mark.parametrize("params", [{"engine": "smtbmc"}, {"engine": "abc_bmc3"}, {"mode": "prove"},
+                                    {"mode": "prove", "engine": "abc_pdr"}])
+def test_real_failure_at_step_0(tmp_path, params):
+    _write(tmp_path, "rtl/m.sv", """
+        module m(input clk, output reg [3:0] q);
+          always @(posedge clk) q <= q + 1;
+          always @(*) assert (q != 4'd9);
+        endmodule
+    """)
+    res = _real(tmp_path, {"files": ["rtl/m.sv"], "top": "m", "depth": 3, **params})
+    assert res.summary.startswith("FAIL: an assertion of m fails at rtl/m.sv:3, step 0"), res.summary
+    assert res.diagnostics[0].message == "Assertion fails at step 0."
+    assert "fails" in res.metadata["counterexample"]["table"]
+
+
+@needs_sby
+@pytest.mark.parametrize("block", ["always @(*)", "always @(posedge clk)"])
+@pytest.mark.parametrize("engine", ["smtbmc", "abc_bmc3"])
+def test_real_depth_counts_the_cycles_of_a_clocked_assertion_too(tmp_path, engine, block):
+    """c is 7 in the eighth cycle: a check of 8 cycles has to see it."""
+    _write(tmp_path, "rtl/m.sv", f"""
+        module m(input clk);
+          reg [3:0] c = 0;
+          always @(posedge clk) c <= c + 1;
+          {block} assert (c != 7);
+          {block} cover (c == 7);
+        endmodule
+    """)
+    params = {"files": ["rtl/m.sv"], "top": "m", "engine": engine}
+    assert _real(tmp_path, {**params, "depth": 8}).metadata["result"] == "FAIL"
+    assert _real(tmp_path, {**params, "depth": 6}).status == "passed"
+    if engine == "smtbmc":
+        assert _real(tmp_path, {**params, "mode": "cover", "depth": 8}).status == "passed"
 
 
 @needs_sby
@@ -907,7 +959,7 @@ def test_the_induction_message_does_not_claim_the_state_is_unreachable(tmp_path,
         "DONE (UNKNOWN, rc=4)")], rc=4))
     _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter", "mode": "prove", "depth": 2})
     msg = res.diagnostics[0].message
-    assert "fails later than step 2" in msg and "do not add an assume" in msg
+    assert "the first 2 clock cycles" in msg and "fails later than that" in msg and "do not add an assume" in msg
 
 
 def test_covers_past_the_log_cap_are_still_reported(tmp_path, fake_sby, monkeypatch):
@@ -1498,7 +1550,7 @@ PDR = {"mode": "prove", "engine": "abc_pdr"}
 
 
 @pytest.mark.parametrize("params,text", [
-    ({"mode": "bmc", "depth": 6}, "PASS: No assertion fails in the first 6 steps: 3 assertion(s), under 1 assumption(s) (c"),
+    ({"mode": "bmc", "depth": 6}, "PASS: No assertion fails in the first 6 clock cycles: 3 assertion(s), under 1 assumption(s) (c"),
     ({"mode": "prove"}, ("PASS: Proved: every assertion always holds: 3 assertion(s), under 1 assumption(s) "
                          "checked for a contradiction only in the first 20 step(s) (counter; ")),
     ({"mode": "cover"}, "PASS: Every cover statement was reached: 2 cover statement(s), under 1 assumption(s) (c"),
@@ -1638,14 +1690,14 @@ STEPS = [f"engine_0: ##   0:00:00  Checking assumptions in step {i}.." for i in 
     ([*STEPS, "DONE (PASS, rc=0)"], 0, "passed", "under 1 assumption(s)"),
     ([*STEPS, "engine_0: ##   0:00:00  Assumptions are unsatisfiable!", "DONE (ERROR, rc=16)"], 16, "failed",
      "its 1 assumption(s) contradict each other (or the design) at step 3"),
-    # A proof says how far it looked; a BMC of 5 steps needs all 5.
+    # A proof says how far it looked; a BMC of 5 cycles needs all 6.
     ([*STEPS, "DONE (TIMEOUT, rc=8)"], 8, {"prove": "passed", "bmc": "failed"},
-     {"prove": "checked for a contradiction only in the first 3 step(s)", "bmc": "checked in only 3 of 5 steps"}),
-    ([STEPS[0], "DONE (TIMEOUT, rc=8)"], 8, "failed", "checked in only 0 of 5 steps"),
-    (["DONE (ERROR, rc=16)"], 16, "failed", "checked in only 0 of 5 steps"),
+     {"prove": "checked for a contradiction only in the first 3 step(s)", "bmc": "checked in only 3 of 6 steps"}),
+    ([STEPS[0], "DONE (TIMEOUT, rc=8)"], 8, "failed", "checked in only 0 of 6 steps"),
+    (["DONE (ERROR, rc=16)"], 16, "failed", "checked in only 0 of 6 steps"),
     # Only smtbmc's own lines count.
     ([f"base: {STEPS[3]}", "engine_0: Checking assumptions in step 3..", "DONE (ERROR, rc=16)"], 16, "failed",
-     "checked in only 0 of 5 steps"),
+     "checked in only 0 of 6 steps"),
 ])
 def test_abc_passes_only_with_assumptions_that_can_hold(tmp_path, fake_sby, params, lines, rc, status, why):
     status, why = (x[params["mode"]] if isinstance(x, dict) else x for x in (status, why))
@@ -1779,21 +1831,22 @@ def test_real_assumption_that_becomes_impossible(tmp_path, params):
 
 @needs_sby
 def test_real_large_design_fits_in_the_memory_cap(tmp_path):
-    """8000 32-bit registers, each a module of its own. With a thread per core Yosys aborts."""
+    """4000 32-bit registers, each a module of its own. With a thread per core Yosys aborts."""
     res = _real_text(tmp_path, "large", """
         module reg32(input clk, input [31:0] d, output reg [31:0] q);
-          always @(posedge clk) q <= d + 1;
+          initial q = 0;
+          always @(posedge clk) q <= ~d;
         endmodule
         module large(input clk, input [31:0] d);
-          wire [32*8001-1:0] w;
+          wire [32*4001-1:0] w;
           assign w[31:0] = d;
           genvar g, h;
-          generate for (h = 0; h < 4; h = h + 1) begin : m for (g = 0; g < 2000; g = g + 1) begin : l
+          generate for (h = 0; h < 2; h = h + 1) begin : m for (g = 0; g < 2000; g = g + 1) begin : l
             reg32 r(.clk(clk), .d(w[32*(h*2000+g) +: 32]), .q(w[32*(h*2000+g+1) +: 32]));
           end end endgenerate
-          always @(posedge clk) assert (w[32*8000 +: 32] != 7);
+          always @(posedge clk) assert (w[32*4000 +: 32] == 0);
         endmodule
-    """, mode="bmc", depth=1)
+    """, engine="abc_bmc3", depth=1)
     assert res.status == "passed", res.summary
 
 

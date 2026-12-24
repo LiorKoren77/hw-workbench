@@ -63,6 +63,7 @@ from app.services.tool_jail import (
     read_beneath,
     regular_size_beneath,
     run_directory,
+    to_thread_to_the_end,
 )
 
 BUILD_DIR = "build/formal"
@@ -112,10 +113,10 @@ _ENGINE_MODES = {"smtbmc": {"bmc", "prove", "cover"}, "abc_pdr": {"prove"}, "abc
 _SBY = r"^SBY +\d+:\d+:\d+ \[" + re.escape(WORK) + r"\] "
 _DONE_RE = re.compile(_SBY + r"DONE \((PASS|FAIL|UNKNOWN|TIMEOUT|ERROR), rc=(\d+)\)$")
 _SUMMARY_RE = re.compile(_SBY + r"summary: (.*)$")
-# "step 4", or "steps 4, 9 and 3 further steps": the first one counts.
+# "step 4", or "steps 4, 9 and 3 further steps": the first one counts. sby leaves out step 0.
 _STEPS = r" steps? (\d{1,9})(?:, \d{1,9})*(?: and \d{1,9} further steps?)?"
 _FAILED_RE = re.compile(rf"\s*failed assertion (\S+) at (\S+?)(?:{_STEPS})?$")
-_REACHED_RE = re.compile(rf"\s*reached cover statement (\S+) at (\S+){_STEPS}$")
+_REACHED_RE = re.compile(rf"\s*reached cover statement (\S+) at (\S+?)(?:{_STEPS})?$")
 _UNREACHED_RE = re.compile(r"\s+(\S+) at (\S+)$")
 # In its output sby lists at most 5 traces, and 5 properties of each kind for a trace.
 _FURTHER_RE = re.compile(r"\s*and (\d{1,9}) further (trace|assertion|cover statement|propert)(?:s|y|ies)?$")
@@ -138,7 +139,7 @@ _RC = {"PASS": 0, "FAIL": 2, "UNKNOWN": 4, "TIMEOUT": 8, "ERROR": 16}
 _TRACE_RE = re.compile(r"counterexample trace(?: \[(basecase|induction)\])?: "
                        + re.escape(WORK) + r"/(engine_\d+/trace(?:_induct)?\.vcd)")
 # Any trace, a cover's too. The file with all of them has each one twice, as .vcd and as .yw.
-_ANY_TRACE_RE = re.compile(r"(?:counterexample |cover )?trace(?: \[\w+\])?: (?:" + re.escape(WORK) + r"/)?(\S+?)(?:\.\w+)?$")
+_ANY_TRACE_RE = re.compile(r"(?:counterexample |cover )?trace(?: \[(\w+)\])?: (?:" + re.escape(WORK) + r"/)?(\S+?)(?:\.\w+)?$")
 
 # Counterexample tables: the slicer runs as its own jailed process (waveform_slicer.__main__).
 MAX_TRACE_SIGNALS = 16
@@ -161,11 +162,11 @@ class FormalCheckParams(ToolParams):
     top: Ident = Field(description="The top module to check (the one with the assertions).")
     mode: Literal["bmc", "prove", "cover"] = Field(
         default="bmc",
-        description="bmc: look for a failing assertion in the first `depth` steps. prove: "
+        description="bmc: look for a failing assertion in the first `depth` clock cycles. prove: "
         "show the assertions always hold. cover: show each cover statement can be reached.",
     )
     depth: int = Field(default=20, ge=1, le=MAX_DEPTH,
-                       description="Steps (clock cycles) to check; for smtbmc prove, the induction depth. "
+                       description="Clock cycles to check; for smtbmc prove, the induction depth. "
                        "In a proof it is also how far the assumptions are checked for a contradiction.")
     engine: Literal["smtbmc", "abc_pdr", "abc_bmc3"] = Field(
         default="smtbmc",
@@ -221,6 +222,13 @@ _WRITE_PROPS = [
 ]
 
 
+def steps_for(cfg: FormalCheckParams) -> int:
+    """sby's depth. A step is the state before a clock edge, and a property in an
+    `always @(posedge clk)` is about the state one step earlier: one more step, or the last of
+    the cycles is not checked."""
+    return cfg.depth + 1
+
+
 def staged(files: list[str]) -> dict[str, str]:
     """Where sby puts the files in the directory Yosys runs in: {path there: listed path}. A
     data file under tb/ is also there as the simulation, which runs in tb/, sees it: the same
@@ -250,7 +258,7 @@ def sby_job(cfg: FormalCheckParams, files: list[str], libdir: Path | None,
     return "\n".join([
         "[options]",
         f"mode {cfg.mode if assume_timeout is None else 'bmc'}",
-        f"depth {cfg.depth}",
+        f"depth {steps_for(cfg)}",
         f"timeout {assume_timeout or SBY_TIMEOUT_S}",
         # abc's counterexample is replayed with this solver (yices is not installed); sby
         # refuses the option for an smtbmc job.
@@ -308,6 +316,7 @@ class SbyParser:
                           # lists above. What was found in an omitted trace is not counted.
                           "count": Counter(), "shortened": False, "traces": set(), "omitted_traces": 0}
         self._in_unreached = False
+        self._from_reset = False  # the trace of the lines that follow starts there
 
     def _add(self, key: str, item: dict) -> None:
         self.res["count"][key] += 1
@@ -364,12 +373,13 @@ class SbyParser:
             return
         self._in_unreached = False
         if named := _ANY_TRACE_RE.fullmatch(text):
-            res["traces"].add(named.group(1))
+            res["traces"].add(named.group(2))
+            self._from_reset = named.group(1) != "induction"
         if f := _FAILED_RE.fullmatch(text):
             self._add("failed", {"name": f.group(1), "where": f.group(2),
-                                 "step": int(f.group(3)) if f.group(3) else None})
+                                 "step": int(f.group(3)) if f.group(3) else 0 if self._from_reset else None})
         elif r := _REACHED_RE.fullmatch(text):
-            self._add("reached", {"name": r.group(1), "where": r.group(2), "step": int(r.group(3))})
+            self._add("reached", {"name": r.group(1), "where": r.group(2), "step": int(r.group(3) or 0)})
         elif more := _FURTHER_RE.fullmatch(text):
             res["shortened"] = True
             if more.group(2) == "trace":
@@ -640,8 +650,8 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
         if _induction_unknown(res) and f["step"] is None:
             diags.append(Diagnostic(severity="warning", file=file, line=line, message=(
                 f"Not proved: this assertion{_named(f['name'])} holds for the first "
-                f"{cfg.depth} steps, but the induction step failed. Either it fails later than "
-                f"step {cfg.depth}, or a state not reachable from reset breaks the induction. "
+                f"{cfg.depth} clock cycles, but the induction step failed. Either it fails later than "
+                f"that, or a state not reachable from reset breaks the induction. "
                 "Try engine abc_pdr (it decides which), a larger depth, or an extra assertion "
                 "that holds in every reachable state; do not add an assume to close it.")))
         else:
@@ -651,7 +661,7 @@ def diagnostics_for(res: dict, cfg: FormalCheckParams) -> list[Diagnostic]:
     for u in res["unreached"]:
         file, line = _loc(u["where"])
         diags.append(Diagnostic(severity="error", file=file, line=line, message=(
-            f"Cover statement{_named(u['name'])} not reached within {cfg.depth} steps.")))
+            f"Cover statement{_named(u['name'])} not reached within {cfg.depth} clock cycles.")))
     for r in res["reached"]:
         file, line = _loc(r["where"])
         diags.append(Diagnostic(severity="info", file=file, line=line,
@@ -712,7 +722,7 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool,
     if not verdict:
         return False, f"sby did not report a result for {cfg.top} (exit code {rc})."
     if status == "PASS":
-        what = {"bmc": f"No assertion fails in the first {cfg.depth} steps",
+        what = {"bmc": f"No assertion fails in the first {cfg.depth} clock cycles",
                 "prove": "Proved: every assertion always holds",
                 "cover": "Every cover statement was reached"}[cfg.mode]
         if read is None:
@@ -757,7 +767,7 @@ class FormalCheckAdapter(ToolAdapter):
         # reading, the write check and the staging run off the event loop.
         async with heavy_tool_slot:
             try:
-                sources, problems = await asyncio.to_thread(self._load, root, cfg.files)
+                sources, problems = await to_thread_to_the_end(self._load, root, cfg.files)
             except ValueError as exc:
                 yield f"[sby] ERROR: {exc}"
                 yield self._failed(run_id, str(exc))
@@ -767,7 +777,7 @@ class FormalCheckAdapter(ToolAdapter):
                     yield f"[sby] REFUSED: {p}"
                 yield self._failed(run_id, "Refused to check: " + "; ".join(problems[:8]))
                 return
-            fresh = await asyncio.to_thread(bsc_sources.check, root, cfg.files)
+            fresh = await to_thread_to_the_end(bsc_sources.check, root, cfg.files)
             if (msg := fresh.refusal()) and not cfg.allow_outdated:
                 yield f"[sby] ERROR: {msg}"
                 yield self._failed(run_id, msg).model_copy(update={"diagnostics": fresh.warnings("error")})
@@ -788,7 +798,7 @@ class FormalCheckAdapter(ToolAdapter):
 
             try:
                 async with run_directory(root, BUILD_DIR, run_id, ("src", "out/tmp", "out/home")) as run_dir:
-                    await asyncio.to_thread(self._stage, run_dir, sources, sby_job(cfg, list(sources), libdir))
+                    await to_thread_to_the_end(self._stage, run_dir, sources, sby_job(cfg, list(sources), libdir))
                     del sources
                     async with contextlib.aclosing(
                         self._check(run_id, run_dir, cfg, str(Path(sby).resolve()), prlimit, libdir)
@@ -853,7 +863,7 @@ class FormalCheckAdapter(ToolAdapter):
                     yield line
                     # As soon as Yosys has read the design: a check that proves nothing is not run.
                     if run.parser.res["read"] and read is None:
-                        read = await asyncio.to_thread(read_design, run_dir, run.parser.res, cfg)
+                        read = await to_thread_to_the_end(read_design, run_dir, run.parser.res, cfg)
                         if read.problem:
                             break
         except (FileNotFoundError, SandboxError) as exc:
@@ -863,9 +873,9 @@ class FormalCheckAdapter(ToolAdapter):
             return
         res, rc = run.parser.res, run.rc
         if res["read"] and read is None:  # its line was past the log cap
-            read = await asyncio.to_thread(read_design, run_dir, res, cfg)
+            read = await to_thread_to_the_end(read_design, run_dir, res, cfg)
         if res["shortened"]:
-            await asyncio.to_thread(complete_lists, run_dir, res)
+            await to_thread_to_the_end(complete_lists, run_dir, res)
 
         diagnostics = diagnostics_for(res, cfg)
         passed, summary = summary_for(res, cfg, rc, run.timed_out, read)
@@ -889,7 +899,7 @@ class FormalCheckAdapter(ToolAdapter):
             else:
                 yield f"[sby] {cfg.engine} passed; now checking that the assumptions do not contradict each other"
                 job = sby_job(cfg, list(dict.fromkeys(cfg.files)), libdir, assume_timeout=limit)
-                await asyncio.to_thread((run_dir / second.job).write_text, job, encoding="utf-8")
+                await to_thread_to_the_end((run_dir / second.job).write_bytes, job.encode())
                 try:
                     async with contextlib.aclosing(self._sby(second, run_dir, sby, prlimit, libdir, deadline)) as lines:
                         async for line in lines:
@@ -899,16 +909,16 @@ class FormalCheckAdapter(ToolAdapter):
                 run.last = second.last
             # Steps are counted from 0, and the last one begun has no answer.
             assume_steps = second.parser.res["assume_step"]
-            if verdict_is(second.parser.res, second.rc, "PASS"):
+            if whole := verdict_is(second.parser.res, second.rc, "PASS"):
                 assume_steps = cfg.depth
             if second.parser.res["assume_unsat"]:
                 passed, result = False, "ERROR"
                 summary, diagnostics = contradiction(cfg, read, assume_steps)
-            elif not assume_steps or (cfg.mode == "bmc" and assume_steps < cfg.depth):
+            elif not assume_steps or (cfg.mode == "bmc" and not whole):
                 passed, result = False, "UNKNOWN"
                 summary = (f"No result for {cfg.top}: {cfg.engine} passed, but whether its "
                            f"{read.count['assume']} assumption(s) contradict each other could be checked in only "
-                           f"{assume_steps} of {cfg.depth} steps, and from where they do every assertion passes. "
+                           f"{assume_steps} of {steps_for(cfg)} steps, and from where they do every assertion passes. "
                            "Lower depth, or use mode cover with a cover of what should happen.")
             else:
                 _, summary = summary_for(res, cfg, rc, run.timed_out, read, assume_steps)
@@ -1020,7 +1030,7 @@ class FormalCheckAdapter(ToolAdapter):
         toolchain, no network, an address-space cap, a timeout, capped output)."""
         work = run_dir / WORK
         try:
-            size = await asyncio.to_thread(regular_size_beneath, run_dir, f"{WORK}/{rel}")
+            size = await to_thread_to_the_end(regular_size_beneath, run_dir, f"{WORK}/{rel}")
         except (OSError, ValueError) as exc:
             return None, str(exc)
         if size > MAX_TRACE_BYTES:
