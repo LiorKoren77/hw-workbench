@@ -202,7 +202,8 @@ def test_a_build_that_cannot_be_removed_fails_the_run(tmp_path, monkeypatch):
     assert started == []
 
 
-def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, monkeypatch):
+@pytest.mark.parametrize("cancels", [1, 3])
+def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, monkeypatch, cancels):
     """The thread goes on after a cancel: it must not delete files of the next run."""
     begun, done = threading.Event(), threading.Event()
 
@@ -222,7 +223,9 @@ def test_a_cancelled_run_ends_its_cleanup_before_it_gives_up_the_slot(tmp_path, 
     async def go():
         run = asyncio.create_task(collect())
         await asyncio.to_thread(begun.wait, 5)
-        run.cancel()
+        for _ in range(cancels):
+            run.cancel()
+            await asyncio.sleep(0.01)
         with pytest.raises(asyncio.CancelledError):
             await run
         return done.is_set()

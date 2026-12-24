@@ -4,7 +4,7 @@ import os
 import re
 import shutil
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -34,6 +34,20 @@ VERILATOR_DIAG_RE = re.compile(
 # What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
 ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
 
+
+async def _to_thread_to_the_end(func: Callable, *args) -> None:
+    """asyncio.to_thread, but a cancel (or several) is passed on only once func is done. A
+    cancel does not stop the thread, and it must not delete files of the next run."""
+    task = asyncio.create_task(asyncio.to_thread(func, *args))
+    cancelled = None
+    while not task.done():
+        try:
+            await asyncio.wait([task])
+        except asyncio.CancelledError as exc:
+            cancelled = exc
+    error = task.exception()
+    if cancelled or error:
+        raise cancelled or error
 
 
 def unambiguous(workspace: Path, sources: list[Path]) -> dict[str, Path]:
@@ -169,17 +183,13 @@ class VerilatorSimAdapter(ToolAdapter):
             cmd.append(f"COCOTB_TESTCASE={cfg.testcase}")  # TESTCASE is deprecated in cocotb 2.x
         yield f"[verilator] Running: {' '.join(cmd)}"
 
-        clearing = asyncio.create_task(asyncio.to_thread(self._clear_stale_outputs, tb_dir))
         try:
-            await asyncio.shield(clearing)
+            await _to_thread_to_the_end(self._clear_stale_outputs, tb_dir)
         except OSError as exc:
             msg = f"Could not remove the previous run's files, so nothing was run: {exc}"
             yield f"[verilator] ERROR: {msg}"
             yield self._failed_result(run_id, msg)
             return
-        finally:
-            # A cancel does not stop the thread: it must not delete the next run's files.
-            await asyncio.wait([clearing])
         try:
             proc = await self._spawn_process(cmd)
         except SandboxError as exc:
@@ -207,6 +217,15 @@ class VerilatorSimAdapter(ToolAdapter):
             if proc.returncode is None:
                 await asyncio.shield(kill_process_group(proc))
 
+        tests = parse_cocotb_results(tb_dir / "results.xml")
+        if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
+            # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
+            msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
+                   "of older files. Remove SIM_BUILD from the Makefile and include cocotb's Makefile.sim.")
+            yield f"[verilator] ERROR: {msg}"
+            yield self._failed_result(run_id, msg)
+            return
+
         artifacts: dict[str, str] = {}
         waveform_table = ""
         preview = await self._preview_waveform(tb_dir)
@@ -224,14 +243,6 @@ class VerilatorSimAdapter(ToolAdapter):
                 for table_line in waveform_table.splitlines():
                     yield table_line
 
-        tests = parse_cocotb_results(tb_dir / "results.xml")
-        if tests is not None and not (tb_dir / SIM_BUILD / "Vtop.mk").is_file():
-            # An `override SIM_BUILD`, or a Makefile without cocotb's rules.
-            msg = (f"The tests ran, but on a build that is not in {tb_dir / SIM_BUILD}, so it may be "
-                   "of older files. Remove SIM_BUILD from the Makefile and include cocotb's Makefile.sim.")
-            yield f"[verilator] ERROR: {msg}"
-            yield self._failed_result(run_id, msg)
-            return
         coverage, coverage_logs = (
             await collect_verilator_coverage(tb_dir)
             if (cfg.coverage and rc == 0)
