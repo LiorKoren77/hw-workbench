@@ -1160,24 +1160,38 @@ def test_a_directory_that_cannot_be_removed_stops_no_run(tmp_path, monkeypatch, 
     assert ("could not remove" in caplog.text) == (broken == "_empty")
 
 
-def test_a_run_directory_of_any_depth_is_removed(tmp_path):
+def test_a_run_directory_of_any_depth_is_removed(tmp_path, monkeypatch):
     """A simulation can make directories deeper than Python's functions can call themselves, in a
     path that is longer than the kernel takes, and with no rights for anybody."""
-    run = tmp_path / "run"
-    (run / "sub").mkdir(parents=True)
-    fd = os.open(run / "sub", os.O_RDONLY)
-    for i in range(1500):
-        os.mkdir("directory", dir_fd=fd)
+    run, inner, outer = (tmp_path / name for name in ("run", "inner", "outer"))
+    inner.mkdir()
+    for i in range(1500):  # from the inside out: AppArmor refuses to make one with a long path
+        outer.mkdir()
         if i % 100 == 0:
-            os.close(os.open(f"file{i}", os.O_CREAT | os.O_WRONLY, dir_fd=fd))
-        below = os.open("directory", os.O_RDONLY, dir_fd=fd)
-        os.fchmod(fd, 0)
-        os.close(fd)
-        fd = below
-    os.close(fd)
+            (outer / "file").write_text("x")
+        inner.rename(outer / "directory")
+        (outer / "directory").chmod(0)
+        outer.rename(inner)
+    run.mkdir()
+    inner.rename(run / "sub")
+
+    used = []  # the full paths of what is opened, moved and removed: AppArmor looks at those
+
+    def noted(call):
+        def noting(*names, **kw):
+            for name, key in zip(names, ("src_dir_fd", "dst_dir_fd") if len(kw) == 2 else ("dir_fd",), strict=False):
+                if key in kw:
+                    used.append(f"{os.readlink(f'/proc/self/fd/{kw[key]}')}/{name}")
+            return call(*names, **kw)
+        return noting
+
     before = _open_fds()
-    tool_jail.remove_tree(run)
+    with monkeypatch.context() as m:
+        for name in ("open", "unlink", "rename", "rmdir"):
+            m.setattr(os, name, noted(getattr(os, name)))
+        tool_jail.remove_tree(run)
     assert not run.exists() and _open_fds() == before
+    assert len(used) > 4500 and max(map(len, used)) < len(str(run)) + 100
 
 
 def test_a_run_directory_with_many_files_is_removed_a_part_at_a_time(tmp_path, monkeypatch):
