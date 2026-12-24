@@ -56,7 +56,7 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 
 ## 5. Iterate
 
-1. Run the new test alone: `verilator_sim(tb_dir="tb", coverage=true, testcase="<name>")`. Fix it until it passes. Use `log_tail`, `diagnostics`, and `waveform_slice` (last ~15 timesteps of up to 12 signals) to see why a condition was not reached.
+1. Run the new test alone: `verilator_sim(tb_dir="tb", coverage=true, testcase="<name>")`. Fix it until it passes. Use `log_tail`, `diagnostics`, and `waveform_slice` (the last ~15 time steps of the test that failed, or of the simulation if none did, for up to 12 signals) to see why a condition was not reached.
 2. Run the full suite again. Confirm all tests pass, then compare `line_pct`, `branch_pct`, and the gap lists with the baseline. Confirm the targeted `file:LINE` entries are gone.
 3. Limit effort to 3 attempts per gap. After that, mark it "needs human input" with what you tried and move on.
 4. Stop when targets are met, the remaining gaps are classified as unreachable or blocked, or further gain is marginal.

@@ -15,6 +15,17 @@ MAX_TEST_NAME_CHARS = 300
 _FEED_BYTES = 64 * 1024
 
 
+# cocotb's properties of a test: the simulation time at its end. The unit is always ns.
+_TIME_PROPERTIES = ("sim_time_unit", "sim_time_stop")
+_TIME_RE = re.compile(r"\d{1,15}(\.\d{1,9})?")
+
+
+def _nanoseconds(test: dict[str, str]) -> str | None:
+    """As the report writes it, so nothing is lost: "35.001"."""
+    stop = test.get("sim_time_stop", "")
+    return stop if test.get("sim_time_unit") == "ns" and _TIME_RE.fullmatch(stop) else None
+
+
 class _ResultsCounter:
     """Counts the tests of a results.xml while it is parsed (an XMLParser target), so the
     report never becomes a tree in memory, which can take 60 times the size of the file."""
@@ -24,7 +35,7 @@ class _ResultsCounter:
         self.tests: list[dict[str, str]] = []  # the open <testcase>s, each with what was in it
         self.reading = ""  # the text of the open <failure> or <error> goes to its test
         self.total = self.failed = self.skipped = 0
-        self.failures: list[dict[str, str]] = []
+        self.failures: list[dict] = []
 
     def start(self, tag: str, attrib: dict[str, str]) -> None:
         if len(self.open) >= MAX_RESULTS_DEPTH:
@@ -35,6 +46,8 @@ class _ResultsCounter:
             if tag not in test:  # the first one of each counts
                 test[tag] = attrib.get("message", "")
                 self.reading = "" if test[tag] else tag
+        elif tag == "property" and self.tests and attrib.get("name") in _TIME_PROPERTIES:
+            self.tests[-1].setdefault(attrib["name"], attrib.get("value", ""))
         self.open.append(tag)
         if tag == "testcase":
             self.tests.append({"name": attrib.get("name", "unknown")})
@@ -61,6 +74,7 @@ class _ResultsCounter:
                 self.failures.append({
                     "test": cut(test["name"], MAX_TEST_NAME_CHARS),
                     "message": cut(message.strip(), MAX_FAILURE_CHARS),
+                    "ended_at_ns": _nanoseconds(test),
                 })
 
     def doctype(self, name: str, pubid: str | None, system: str | None) -> None:

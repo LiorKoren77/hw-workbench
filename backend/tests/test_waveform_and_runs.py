@@ -1,5 +1,6 @@
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -26,7 +27,10 @@ def test_time_steps_keeps_only_tail():
 @pytest.mark.skipif(not REAL_FST.is_file(), reason="no sample fst")
 def test_real_fst_tail():
     out = slice_waveform_tail(REAL_FST, last_n_steps=3)
-    assert len(out.splitlines()) <= 2 + 3
+    lines = out.splitlines()
+    assert lines[0] == "The last time steps of the simulation:" and lines[1].startswith("time (")
+    assert len([line for line in lines[3:] if not line.startswith("(")]) == 3
+    assert "0xc0de" in out and "more signal(s) not shown)" in lines[-1]
 
 
 def test_preview_runs_off_loop(monkeypatch, tmp_path):
@@ -37,7 +41,7 @@ async def _test_preview_runs_off_loop(monkeypatch, tmp_path):
     import time
 
     (tmp_path / "a.fst").write_bytes(b"x")
-    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p: (time.sleep(0.3), "T")[1])
+    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **_: (time.sleep(0.3), "T")[1])
     ticks = 0
 
     async def ticker():
@@ -62,7 +66,7 @@ async def _test_preview_timeout_is_error(monkeypatch, tmp_path):
 
     (tmp_path / "a.fst").write_bytes(b"x")
     monkeypatch.setattr(verilator_sim, "WAVEFORM_PREVIEW_TIMEOUT_S", 0.05)
-    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p: (time.sleep(0.3), "T")[1])
+    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **_: (time.sleep(0.3), "T")[1])
     prev = await VerilatorSimAdapter()._preview_waveform(tmp_path)
     assert "timed out" in prev.error
 
@@ -74,6 +78,7 @@ def _svc():
 class _Signal:
     def __init__(self, name, value):
         self.full_name, self.value, self.signal = name, value, self
+        self.bitwidth = value.bit_length() if isinstance(value, int) else None
 
     def value_at(self, _t):
         return self.value
@@ -81,6 +86,8 @@ class _Signal:
 
 def test_the_table_stays_small_with_any_names_and_values(monkeypatch, tmp_path):
     class Wave:
+        timescale = None
+
         def __init__(self, _path):
             pass
 
@@ -95,8 +102,72 @@ def test_the_table_stays_small_with_any_names_and_values(monkeypatch, tmp_path):
     monkeypatch.setattr(waveform_slicer, "Waveform", Wave)
     (tmp_path / "a.fst").write_bytes(b"x")
     table = slice_waveform_tail(tmp_path / "a.fst")
-    assert len(table) < 17 * 4 * 210
-    assert "0x8000" in table and "255" in table and "nnn..." in table
+    assert len(table) < 19 * 4 * 210
+    assert "0x80000000..00000000" in table and "255" in table and "nnn..." in table and "xxx..." in table
+
+
+def _wave(monkeypatch, tmp_path, factor=1, unit="ps", signals=1):
+    """A waveform with a step every 5 ns, at the end of which `t` holds the step's number."""
+    class Wave:
+        timescale = SimpleNamespace(factor=factor, unit=unit)
+
+        def __init__(self, _path):
+            pass
+
+        def stream_time_steps(self, step, _ids):
+            for i in range(200):
+                step(i * 5000 // factor, None, None)
+
+        def all_vars(self):
+            return [_Signal("$rootio.t", 0), *(_Signal(f"top.s{i}", 7) for i in range(signals))]
+
+    monkeypatch.setattr(waveform_slicer, "Waveform", Wave)
+    (tmp_path / "a.fst").write_bytes(b"x")
+    return tmp_path / "a.fst"
+
+
+def _times(table):
+    return [int(line.split("|")[0]) for line in table.splitlines()[3:] if "|" in line]
+
+
+def test_the_table_ends_where_the_test_failed(monkeypatch, tmp_path):
+    """The tests run one after the other, so the end of the file is the end of the last one."""
+    path = _wave(monkeypatch, tmp_path, signals=14)
+    table = slice_waveform_tail(path, last_n_steps=3, failed_test="test_1", until_ns="35.001")
+    assert table.startswith("The last time steps of test_1, which failed at 35.001 ns:\n")
+    assert _times(table) == [25_000, 30_000, 35_000] and "(2 more signal(s) not shown)" in table
+    # The same time in the units of another waveform.
+    table = slice_waveform_tail(_wave(monkeypatch, tmp_path, factor=10), last_n_steps=1, failed_test="t", until_ns="35")
+    assert _times(table) == [3500]
+    # Not known when it failed: the end of the file, and it says so.
+    for unit, until, factor in (("ps", None, 1), ("Unknown", "35", 1), ("ps", "35", 0)):
+        path = _wave(monkeypatch, tmp_path, unit=unit)
+        waveform_slicer.Waveform.timescale.factor = factor
+        table = slice_waveform_tail(path, failed_test="test_1", until_ns=until)
+        assert "(when test_1 failed is not known; it may have been earlier):" in table.splitlines()[0]
+        assert _times(table)[-1] == 995_000
+
+
+def test_a_waveform_that_starts_after_the_failure(monkeypatch, tmp_path):
+    path = _wave(monkeypatch, tmp_path)
+    monkeypatch.setattr(waveform_slicer.Waveform, "stream_time_steps", lambda _self, step, _ids: step(50_000, None, None))
+    assert slice_waveform_tail(path, failed_test="test_1", until_ns="35.0") == (
+        "[pywellen] Waveform contains no timestamps up to 35.0 ns, where test_1 failed.")
+
+
+@pytest.mark.parametrize("width", [None, 0, 1, 8, 16])
+def test_a_value_wider_than_its_signal_is_cut_too(width):
+    assert waveform_slicer._formal_value(2**65_535, width) == "0x80000000..00000000"
+
+
+def test_the_first_failure_is_the_one_shown(monkeypatch, tmp_path):
+    asked = []
+    monkeypatch.setattr(verilator_sim, "slice_waveform_tail", lambda p, **kw: asked.append(kw) or "T")
+    (tmp_path / "a.fst").write_bytes(b"x")
+    failures = [{"test": "b", "message": "", "ended_at_ns": "35.0"}, {"test": "c", "message": "", "ended_at_ns": "90.0"}]
+    for tests in ({"failures": failures}, {"failures": []}, None):
+        asyncio.run(VerilatorSimAdapter()._preview_waveform(tmp_path, tests))
+    assert asked == [{"failed_test": "b", "until_ns": "35.0"}] + 2 * [{"failed_test": None, "until_ns": None}]
 
 
 def test_prune_keeps_in_progress(monkeypatch):

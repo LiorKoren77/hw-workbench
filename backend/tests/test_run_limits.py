@@ -459,8 +459,19 @@ def test_what_a_report_can_hold():
       <failure message="of no test"/>
     </testsuite></testsuites>""")
     assert got == {"total": 4, "passed": 1, "failed": 3, "skipped": 1, "failures": [
-        {"test": "assert", "message": "a < b"}, {"test": "crash", "message": "Traceback"},
-        {"test": "unknown", "message": "text"}]}
+        {"test": "assert", "message": "a < b", "ended_at_ns": None},
+        {"test": "crash", "message": "Traceback", "ended_at_ns": None},
+        {"test": "unknown", "message": "text", "ended_at_ns": None}]}
+
+
+@pytest.mark.parametrize(("unit", "stop", "ended"), [
+    ("ns", "35.001", "35.001"), ("ns", "0.0", "0.0"), ("ns", "1e999999", None), ("ns", "-1", None), ("ns", "nan", None),
+    ("ns", "9" * 16, None), ("step", "35", None), (None, "35", None), ("ns", None, None)])
+def test_when_a_failed_test_ended(unit, stop, ended):
+    props = "".join(f'<property name="{n}" value="{v}"/>' for n, v in
+                    (("sim_time_unit", unit), ("sim_time_stop", stop), ("sim_time_start", "1")) if v is not None)
+    got = _parsed(f'<r><testcase name="ok"/><testcase name="a"><properties>{props}</properties><failure/></testcase></r>')
+    assert [f["ended_at_ns"] for f in got["failures"]] == [ended]
 
 
 def _parsed(text):

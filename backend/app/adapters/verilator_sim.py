@@ -56,7 +56,8 @@ class VerilatorSimParams(ToolParams):
     coverage: bool = Field(default=True, description="Enable Verilator code coverage")
     testcase: str | None = Field(
         default=None,
-        description="Run only this cocotb test function (passed to make as COCOTB_TESTCASE=). Omit to run all tests.",
+        description="Run only the cocotb test function with exactly this name, with all its parameters "
+        "if it is parametrized. Omit to run all tests.",
     )
     allow_outdated: bool = Field(
         default=False, description=bsc_sources.ALLOW_OUTDATED, json_schema_extra=USER_ONLY
@@ -100,6 +101,18 @@ def sim_sources(tb_dir: Path) -> list[Path]:
 def unsafe_for_make(paths: list[Path]) -> list[str]:
     """Paths make would split or expand, so the build would not get them as checked."""
     return [str(p) for p in paths if not _MAKE_SAFE_PATH.fullmatch(str(p))]
+
+
+def _test_selection(testcase: str | None) -> list[str]:
+    """Make variables that run only the test functions called testcase, or all tests. All of
+    cocotb's are set, so that one in the Makefile cannot make a run of all tests a partial one.
+
+    Not with COCOTB_TESTCASE: cocotb looks for it at the end of each name, so "ok" would run
+    test_ok too. A test is called module.function, or module.function/parameter=value. Quoted,
+    because cocotb's makefile puts the value in a shell command as it is; without a "$", which
+    make would expand."""
+    only = rf"'^([^/]*\.)?{testcase}(/|\Z)'" if testcase else ""
+    return ["TESTCASE=", "COCOTB_TESTCASE=", f"COCOTB_TEST_FILTER={only}"]
 
 
 class VerilatorSimAdapter(ToolAdapter):
@@ -193,8 +206,7 @@ class VerilatorSimAdapter(ToolAdapter):
         if lib is not None:
             # The Makefile adds -y $(BSC_VERILOG_LIB), so bsc's FIFO2, RegN, ... are found.
             cmd.append(f"BSC_VERILOG_LIB={lib}")
-        if cfg.testcase:
-            cmd.append(f"COCOTB_TESTCASE={cfg.testcase}")  # TESTCASE is deprecated in cocotb 2.x
+        cmd += _test_selection(cfg.testcase)
         yield f"[verilator] Running: {' '.join(cmd)}"
 
         try:
@@ -242,14 +254,14 @@ class VerilatorSimAdapter(ToolAdapter):
 
         artifacts: dict[str, str] = {}
         waveform_table = ""
-        preview = await self._preview_waveform(tb_dir)
+        preview = await self._preview_waveform(tb_dir, tests)
         if preview is not None:
             try:
                 artifacts["fst"] = preview.path.relative_to(Path(workspace_dir).resolve()).as_posix()
             except ValueError:
                 artifacts["fst"] = preview.path.name
             yield ""
-            yield f"[pywellen] Tail slice of {preview.path.name}:"
+            yield f"[pywellen] {preview.path.name}:"
             if preview.error:
                 yield f"[pywellen] Failed to slice waveform: {preview.error}"
             else:
@@ -266,7 +278,7 @@ class VerilatorSimAdapter(ToolAdapter):
             yield log_line
 
         yield fresh.mark(self._build_result(
-            run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage
+            run_id, rc, diagnostics, artifacts, waveform_table, tests, coverage, cfg.testcase
         ))
 
     def _clear_stale_outputs(self, tb_dir: Path) -> None:
@@ -335,14 +347,18 @@ class VerilatorSimAdapter(ToolAdapter):
             message=text,
         )
 
-    async def _preview_waveform(self, tb_dir: Path) -> WaveformPreview | None:
+    async def _preview_waveform(self, tb_dir: Path, tests: dict | None = None) -> WaveformPreview | None:
+        """The end of the first test that failed; without one, of the simulation."""
+        failure = tests["failures"][0] if tests and tests["failures"] else {}
         fst = next(tb_dir.rglob("*.fst"), None)
         if fst is None:
             return None
         try:
             # Off the event loop: parsing a large FST would otherwise stall all HTTP/WS traffic.
             table = await asyncio.wait_for(
-                asyncio.to_thread(slice_waveform_tail, fst), timeout=WAVEFORM_PREVIEW_TIMEOUT_S
+                asyncio.to_thread(slice_waveform_tail, fst, failed_test=failure.get("test"),
+                                  until_ns=failure.get("ended_at_ns")),
+                timeout=WAVEFORM_PREVIEW_TIMEOUT_S,
             )
             return WaveformPreview(path=fst, table=table)
         except TimeoutError:
@@ -361,18 +377,23 @@ class VerilatorSimAdapter(ToolAdapter):
         waveform_table: str,
         tests: dict | None,
         coverage: dict | None,
+        testcase: str | None = None,
     ) -> ToolRunResult:
         has_errors = diagnostics.counts["error"] > 0
         failure_reason = None
         if tests is None:
             failure_reason = "no tests ran (results.xml missing, unreadable or too large)"
         elif tests["total"] == 0:
-            failure_reason = "no tests ran (results.xml reports 0 tests)"
+            failure_reason = "no tests ran (" + (
+                f"no test function is called '{testcase}')" if testcase and not tests["skipped"]
+                else "results.xml reports 0 tests)")
         elif tests["failed"] > 0:
             failure_reason = f"{tests['failed']}/{tests['total']} tests failed"
         passed = rc == 0 and not has_errors and failure_reason is None
 
-        parts = []
+        # A run of one test says little about the rest: neither its pass nor its coverage does.
+        only = testcase if tests and tests["total"] else None
+        parts = [f"ONLY {only} was run"] if only else []
         if tests and tests["total"]:
             parts.append(f"{tests['passed']}/{tests['total']} tests passed")
         if tests and tests.get("skipped"):
@@ -384,7 +405,7 @@ class VerilatorSimAdapter(ToolAdapter):
                 (coverage["toggle"]["found"], coverage["toggle"]["pct"], "toggle"),
             ):
                 if found:
-                    parts.append(f"{pct:.1f}% {what} coverage")
+                    parts.append(f"{pct:.1f}% {what} coverage" + (" by it" if only else ""))
         detail = f" ({', '.join(parts)})" if parts else ""
         if passed:
             summary = f"Simulation passed{detail}."
@@ -402,6 +423,7 @@ class VerilatorSimAdapter(ToolAdapter):
             artifacts=artifacts,
             metadata={
                 "return_code": rc,
+                "testcase": testcase,
                 "tests": tests,
                 "coverage": coverage,
                 "waveform_slice": waveform_table

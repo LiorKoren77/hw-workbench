@@ -1,5 +1,8 @@
 import asyncio
 import os
+import re
+import shlex
+import shutil
 import sys
 import threading
 import time
@@ -9,7 +12,7 @@ import pytest
 
 from app.adapters import verilator_sim
 from app.adapters.base import DiagnosticList
-from app.adapters.verilator_sim import VerilatorSimAdapter, unambiguous
+from app.adapters.verilator_sim import VerilatorSimAdapter, _test_selection, unambiguous
 from app.agent import tools
 from app.models import Diagnostic
 from app.registry import registry
@@ -84,6 +87,34 @@ def test_build_zero_tests(tmp_path):
     res = _build(_tests(tmp_path, ""))
     assert res.status == "failed"
     assert "no tests ran" in res.summary
+
+
+def test_a_run_of_one_test_says_so(tmp_path):
+    def summary(body, testcase):
+        cov = {"lines_found": 10, "line_pct": 90.0, "branches_found": 0, "branch_pct": 0.0,
+               "toggle": {"found": 0, "pct": 0.0}}
+        res = VerilatorSimAdapter()._build_result(
+            "r", 0, DiagnosticList(), {}, "", _tests(tmp_path, body), cov, testcase)
+        assert res.metadata["testcase"] == testcase
+        return res.summary
+
+    one = '<testcase name="test_ok"/>'
+    assert summary(one, "test_ok") == (
+        "Simulation passed (ONLY test_ok was run, 1/1 tests passed, 90.0% line coverage by it).")
+    assert summary(one, None) == "Simulation passed (1/1 tests passed, 90.0% line coverage)."
+    none = summary("", "ok")
+    assert "no tests ran (no test function is called 'ok')" in none and "ONLY" not in none and "by it" not in none
+
+
+def test_which_tests_cocotb_is_told_to_run():
+    """The filter as cocotb uses it, on the full names it gives the tests."""
+    names = ["tb.test_ok", "tb.test_other_ok", "tb.test_ok_2", "sub.tb.test_ok", "tb.test_ok/n=1", "tb.x/v=test_ok",
+             "tb.x/v=a.test_ok"]
+    *off, only = _test_selection("test_ok")
+    assert off == ["TESTCASE=", "COCOTB_TESTCASE="] and "$" not in only
+    (pattern,) = shlex.split(only.removeprefix("COCOTB_TEST_FILTER="))
+    assert [n for n in names if re.search(pattern, n)] == ["tb.test_ok", "sub.tb.test_ok", "tb.test_ok/n=1"]
+    assert _test_selection(None) == [*off, "COCOTB_TEST_FILTER="]
 
 
 def test_build_failure(tmp_path):
@@ -458,3 +489,63 @@ def test_only_the_user_can_force_a_run_on_out_of_date_verilog(tmp_path):
     answer = asyncio.run(call({"allow_outdated": True}))
     assert answer["ok"] is False and "only the user can set allow_outdated" in answer["error"]
     assert "run_id" not in answer
+
+
+@pytest.mark.skipif(shutil.which("cocotb-config") is None and not os.environ.get("HWWB_REQUIRE_BSC"),
+                    reason="cocotb not installed")
+def test_the_named_test_runs_and_the_failing_one_is_shown(tmp_path):
+    """With the real tools: which tests run, and which part of the waveform the result has."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl/cnt.sv").write_text(
+        "module cnt (input logic clk, output logic [15:0] q);\n"
+        "  initial q = 16'h0;\n  always_ff @(posedge clk) q <= q + 16'h1;\nendmodule\n")
+    tb = tmp_path / "tb"
+    tb.mkdir()
+    makefile = (Path(__file__).parents[2] / "workspace/tb/Makefile").read_text()
+    # A name left in the Makefile must not make a run of all tests a partial one.
+    (tb / "Makefile").write_text("TESTCASE = test_ok\n" + makefile.replace("= soc_top", "= cnt").replace("= test_soc", "= test_cnt"))
+    (tb / "test_cnt.py").write_text("""
+import cocotb
+from cocotb.clock import Clock
+from cocotb.triggers import Timer
+
+async def go(dut, ns):
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await Timer(ns, unit="ns")
+
+@cocotb.test()
+async def test_ok(dut):
+    await go(dut, 20)
+
+@cocotb.test()
+async def test_bad(dut):
+    await go(dut, 35)
+    assert False, "wrong"
+
+@cocotb.test()
+@cocotb.parametrize(ns=[100, 200])
+async def test_also_ok(dut, ns):
+    await go(dut, ns)
+""")
+
+    def run(**params):
+        async def go():
+            return [x async for x in VerilatorSimAdapter().run("r", str(tmp_path), {"coverage": False, **params})]
+        *log, result = asyncio.run(go())
+        return result, "\n".join(map(str, log))[-3000:]
+
+    result, log = run()
+    assert "1/4 tests failed" in result.summary and "ONLY" not in result.summary, (result, log)
+    (failure,) = result.metadata["tests"]["failures"]
+    table = result.metadata["waveform_slice"].splitlines()
+    assert table[0] == f"The last time steps of test_bad, which failed at {failure['ended_at_ns']} ns:", table
+    assert table[1].split("|")[0].strip() == "time (1ps)"
+    last = [int(line.split("|")[0]) for line in table[3:] if "|" in line][-1]
+    assert 50_000 <= last <= float(failure["ended_at_ns"]) * 1000 < 60_000
+
+    result, log = run(testcase="test_ok")
+    assert result.summary == "Simulation passed (ONLY test_ok was run, 1/1 tests passed).", (result, log)
+    result, log = run(testcase="test_also_ok")
+    assert "ONLY test_also_ok was run, 2/2 tests passed" in result.summary, (result, log)
+    result, log = run(testcase="ok")
+    assert result.status == "failed" and "no test function is called 'ok'" in result.summary, (result, log)

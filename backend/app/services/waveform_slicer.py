@@ -1,4 +1,5 @@
 from collections import deque
+from decimal import Decimal
 from pathlib import Path
 
 from pywellen import Waveform
@@ -6,66 +7,79 @@ from pywellen import Waveform
 MAX_CELL_CHARS = 200  # a testbench can write a waveform with any names and values
 
 
-def _select_vars(wave: Waveform, max_signals: int) -> list:
-    """First max_signals design variables, skipping tool-internal '$' entries like $rootio."""
-    selected = []
+def _select_vars(wave: Waveform, max_signals: int) -> tuple[list, int]:
+    """The first max_signals design variables, without tool-internal '$' entries like $rootio,
+    and how many more there are."""
+    selected, more = [], 0
     for var in wave.all_vars():
         if var.full_name.startswith("$"):
             continue
-        selected.append(var)
-        if len(selected) >= max_signals:
-            break
-    return selected
+        if len(selected) < max_signals:
+            selected.append(var)
+        else:
+            more += 1
+    return selected, more
 
 
-def _time_steps(wave: Waveform, last_n: int) -> list[int]:
-    """The last last_n timestamps (waveform timescale units) where something changed.
-
-    Streams all steps but retains only the tail, so memory stays O(last_n).
+def _time_steps(wave: Waveform, last_n: int, until: int | None = None) -> list[int]:
+    """The last last_n timestamps (waveform timescale units) where something changed, up to
+    `until`. Streams all steps but retains only the tail, so memory stays O(last_n).
     """
     steps: deque[int] = deque(maxlen=max(last_n, 1))
-    wave.stream_time_steps(lambda t, _values, _ids: steps.append(t), None)
+    wave.stream_time_steps(lambda t, _values, _ids: steps.append(t) if until is None or t <= until else None, None)
     return list(steps)
 
 
 def _cell(value: object) -> str:
-    # An int of more than 4300 digits has no str(); the widest value has 65536 bits.
-    text = hex(value) if isinstance(value, int) and value.bit_length() > 4 * MAX_CELL_CHARS else str(value)
+    text = str(value)
     return text if len(text) <= MAX_CELL_CHARS else text[: MAX_CELL_CHARS - 3] + "..."
+
+
+_PER_NS = {"fs": Decimal(10) ** 6, "ps": Decimal(1000), "ns": Decimal(1), "us": Decimal("1e-3"),
+           "ms": Decimal("1e-6"), "s": Decimal("1e-9")}
+
+
+def _in_time_steps(ns: str, timescale) -> int | None:
+    """A time in ns in the units of the waveform; None if it does not say what those are."""
+    per_ns = _PER_NS.get(str(timescale.unit)) if timescale is not None and timescale.factor > 0 else None
+    return int(Decimal(ns) * per_ns / timescale.factor) if per_ns is not None else None
 
 
 def slice_waveform_tail(
     wave_path: str | Path,
     max_signals: int = 12,
     last_n_steps: int = 15,
+    failed_test: str | None = None,
+    until_ns: str | None = None,
 ) -> str:
-    """Returns a compact ASCII table of the last N timestamps in an FST/VCD file."""
+    """A compact ASCII table of the last time steps in an FST/VCD file, or of the last ones of
+    failed_test, which ended at until_ns: the tests run one after the other in one file. The
+    first line says which."""
     path = Path(wave_path)
     if not path.is_file():
         return f"[pywellen] Waveform file not found: {path}"
 
     wave = Waveform(str(path))
-    time_steps = _time_steps(wave, last_n_steps)
+    until = _in_time_steps(until_ns, wave.timescale) if until_ns is not None else None
+    time_steps = _time_steps(wave, last_n_steps, until)
     if not time_steps:
-        return "[pywellen] Waveform contains no timestamps."
+        return "[pywellen] Waveform contains no timestamps" + (
+            f" up to {until_ns} ns, where {_shown(failed_test or 'the test')} failed." if until is not None else ".")
 
-    variables = _select_vars(wave, max_signals=max_signals)
+    variables, more = _select_vars(wave, max_signals=max_signals)
     if not variables:
         return "[pywellen] No signals found in waveform."
 
-    signals = [(v.full_name, v.signal) for v in variables]
-    times = time_steps[-last_n_steps:] if last_n_steps > 0 else []
+    if until is not None:
+        title = f"The last time steps of {_shown(failed_test or 'the test')}, which failed at {until_ns} ns:"
+    else:
+        title = "The last time steps of the simulation" + (
+            f" (when {_shown(failed_test)} failed is not known; it may have been earlier):" if failed_test else ":")
 
     # Build aligned ASCII table
-    headers = ["time"] + [_cell(name) for name, _ in signals]
-    rows: list[list[str]] = []
-    for t in times:
-        row = [str(t)]
-        for _, sig in signals:
-            val = sig.value_at(t)
-            row.append("-" if val is None else _cell(val))
-        rows.append(row)
-
+    unit = wave.timescale
+    headers = ["time" if unit is None else f"time ({unit})", *(_cell(v.full_name) for v in variables)]
+    rows = [[str(t), *(_formal_value(v.signal.value_at(t), v.bitwidth) for v in variables)] for t in time_steps]
     widths = [
         max(len(headers[i]), *(len(r[i]) for r in rows))
         for i in range(len(headers))
@@ -73,10 +87,14 @@ def slice_waveform_tail(
     fmt = lambda cols: " | ".join(c.rjust(widths[i]) for i, c in enumerate(cols))
 
     lines = [
+        title,
         fmt(headers),
         "-+-".join("-" * w for w in widths),
         *(fmt(r) for r in rows),
+        "(values are unsigned: decimal up to 8 bits, hexadecimal above)",
     ]
+    if more:
+        lines.append(f"({more} more signal(s) not shown)")
     return "\n".join(lines)
 
 
@@ -102,7 +120,8 @@ def _formal_value(val, width: int | None) -> str:
     if val is None:
         return "-"
     if isinstance(val, int):
-        if width is None or width <= 8:
+        width = max(width or 0, val.bit_length())  # the file can give a width that is too small
+        if width <= 8:
             return _shown(str(val))
         digits = (width + 3) // 4
         if digits <= _MAX_HEX_DIGITS:
