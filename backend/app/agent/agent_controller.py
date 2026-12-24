@@ -7,7 +7,8 @@ from typing import Annotated, Any, Literal
 import anyio
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
+from starlette.requests import ClientDisconnect
 from starlette.types import Send
 
 from app.agent.loop import run_agent_turn
@@ -22,6 +23,8 @@ _SSE_HEADERS = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
 
 MAX_MESSAGES = 200
 MAX_MESSAGE_CHARS = 100_000
+# The browser sends the whole chat each time; only the newest part of it goes to the model.
+MAX_CHAT_BODY_BYTES = 2_000_000
 # Request size, for cost: the daily cap counts requests, so without these one request could
 # carry megabytes and cost dollars (red team 2026-12). Characters are not tokens: plain text
 # is ~4 characters a token, adversarial text can be ~1, so the limits are set for the worst case.
@@ -59,6 +62,23 @@ class ChatRequest(BaseModel):
     messages: Annotated[list[ChatMessage], Field(min_length=1, max_length=MAX_MESSAGES)]
     provider: Literal["gemini", "anthropic", "openai"] | None = None
     model: Annotated[str, Field(pattern=r"^[A-Za-z0-9._:/-]{1,100}$")] | None = None
+
+
+async def chat_request(request: Request) -> ChatRequest:
+    """The request body, read and checked in one step.
+
+    With a `req: ChatRequest` parameter FastAPI turns the JSON into Python objects first (up to 25
+    times its size) and keeps them while it does other work, so those of many requests add up.
+    """
+    try:
+        body = await request.body()
+    except ClientDisconnect:
+        raise HTTPException(400, "The request ended early") from None
+    try:
+        return ChatRequest.model_validate_json(body)
+    except ValidationError as exc:
+        detail = exc.errors(include_url=False, include_context=False, include_input=False)
+        raise HTTPException(422, detail=detail) from None
 
 
 def _sse(event: dict[str, Any]) -> str:
@@ -131,8 +151,8 @@ async def _error_events(message: str) -> AsyncIterator[str]:
     yield _sse({"type": "error", "error": message})
 
 
-@router.post("/chat")
-async def agent_chat(req: ChatRequest) -> StreamingResponse:
+@router.post("/chat", max_body_size=MAX_CHAT_BODY_BYTES)
+async def agent_chat(req: Annotated[ChatRequest, Depends(chat_request)]) -> StreamingResponse:
     newest = len(req.messages[-1].content)
     if newest > MAX_PROMPT_CHARS:
         # Checked before the daily cap, so a refused message does not use up a request.

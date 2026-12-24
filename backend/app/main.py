@@ -41,7 +41,11 @@ def mount_frontend(target_app: FastAPI, dist_dir: str | Path | None) -> bool:
     return True
 
 
-app = FastAPI(title="HW Workbench API", lifespan=lifespan)
+# The largest request body the server reads, in bytes; a longer one is answered with 413.
+# Only the chat takes more (agent_controller.MAX_CHAT_BODY_BYTES): the browser sends its history.
+MAX_BODY_BYTES = 100_000
+
+app = FastAPI(title="HW Workbench API", lifespan=lifespan, max_body_size=MAX_BODY_BYTES)
 
 app.add_middleware(
     CORSMiddleware,
