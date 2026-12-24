@@ -1,5 +1,6 @@
 import asyncio
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from app.registry import registry
 from app.services import verilator_reports
 from app.services.bsc_sources import record
 from app.services.run_service import RunService
+from app.services.tool_jail import MAX_LINE_BYTES
 from app.services.verilator_reports import (
     parse_cocotb_results,
     parse_coverage,
@@ -169,8 +171,9 @@ async def _no_problems(*args):
     return []
 
 
-def _run_with_fake_make(ws: Path, monkeypatch, make, **params):
-    """Run the adapter with make(tb_dir) in place of the real process."""
+def _run_with_fake_make(ws: Path, monkeypatch, make, prints="", **params):
+    """Run the adapter with make(tb_dir) in place of the real process, whose output is what the
+    Python expression `prints` gives. Returns the result; its log is in .metadata["log"]."""
     (ws / "rtl").mkdir(exist_ok=True)
     (ws / "rtl/top.sv").write_text("")
     (ws / "tb").mkdir(exist_ok=True)
@@ -178,7 +181,8 @@ def _run_with_fake_make(ws: Path, monkeypatch, make, **params):
 
     async def spawn(self, cmd):
         make(ws / "tb")
-        return await asyncio.create_subprocess_exec("true", stdout=asyncio.subprocess.PIPE)
+        cmd = [sys.executable, "-c", f"print({prints}, end='')"] if prints else ["true"]
+        return await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
 
     monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
     monkeypatch.setattr(VerilatorSimAdapter, "_spawn_process", spawn)
@@ -186,7 +190,38 @@ def _run_with_fake_make(ws: Path, monkeypatch, make, **params):
     async def go():
         return [x async for x in VerilatorSimAdapter().run("r", str(ws), {"coverage": False, **params})]
 
-    return asyncio.run(go())[-1]
+    *log, res = asyncio.run(go())
+    res.metadata["log"] = log
+    return res
+
+
+def _passing_build(tb: Path) -> None:
+    (tb / "sim_build").mkdir()
+    (tb / "sim_build/Vtop.mk").write_text("")
+    _xml(tb, '<testcase name="a"/>')
+
+
+@pytest.mark.parametrize("end", ["\\n%Error: rtl/top.sv:3: real\\nlast", ""])
+def test_a_very_long_line_is_cut_and_the_run_keeps_its_result(tmp_path, monkeypatch, end):
+    """A memory printed on one line, for example. What is cut off never looks like a line."""
+    res = _run_with_fake_make(
+        tmp_path, monkeypatch, _passing_build,
+        prints=f"'first\\n' + 'x' * 200_000 + '%Error: rtl/top.sv:1: not a line of its own{end}'")
+    log = res.metadata["log"]
+    after = log[log.index("first") + 1:]
+    assert after == ["x" * MAX_LINE_BYTES, *(["%Error: rtl/top.sv:3: real", "last"] if end else [])]
+    assert res.metadata["tests"]["passed"] == 1
+    assert [(d.line, d.message) for d in res.diagnostics] == ([(3, "real")] if end else [])
+    assert res.status == ("failed" if end else "passed")
+
+
+def test_a_long_line_does_not_stop_the_server():
+    """Matching is on the event loop, and a design can print any line."""
+    start = time.monotonic()
+    for line in ("%Error: " + " " * MAX_LINE_BYTES + "x", "%Warning-" + "A" * MAX_LINE_BYTES,
+                 "%Error: a:" + "1" * MAX_LINE_BYTES, "[" + " " * MAX_LINE_BYTES + "] %Error: a"):
+        assert VerilatorSimAdapter()._parse_diagnostic(line, {}) is None
+    assert time.monotonic() - start < 1  # it was 10 s
 
 
 @pytest.mark.parametrize(("build_dir", "status"), [("sim_build", "passed"), ("other", "failed")])

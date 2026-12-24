@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 heavy_tool_slot = asyncio.Semaphore(1)
 
 _READ_CHUNK = 64 * 1024
+MAX_LINE_BYTES = 64 * 1024  # of a line of Verilator's or a simulation's output
 
 
 def cut(text: str, limit: int) -> str:
@@ -273,11 +274,42 @@ def remove_tree(path: Path) -> None:
         logger.warning("could not remove run directory %s", path)
 
 
+async def read_lines(
+    stdout: asyncio.StreamReader, max_bytes: int, deadline: float | None = None
+) -> AsyncIterator[str]:
+    """Each line of a tool's output until EOF. A line (also one with no end yet) is cut at
+    max_bytes, and its rest is dropped, so it never starts a line of its own. `async for line
+    in stdout` raises ValueError instead, for a line over 64 KiB. Raises TimeoutError at the
+    deadline (time.monotonic())."""
+    def text(raw: bytes) -> str:
+        return raw[:max_bytes].decode("utf-8", errors="replace").rstrip()
+
+    pending = b""
+    dropping = False  # inside a line already cut: skip to its end
+    while True:
+        left = None if deadline is None else max(0.0, deadline - time.monotonic())
+        chunk = await asyncio.wait_for(stdout.read(_READ_CHUNK), left)
+        if not chunk:
+            break
+        if dropping:
+            end = chunk.find(b"\n")
+            if end < 0:
+                continue
+            chunk, dropping = chunk[end + 1:], False
+        *complete, pending = (pending + chunk).split(b"\n")
+        if len(pending) > max_bytes:  # a line with no end yet: cut it here
+            complete.append(pending)
+            pending, dropping = b"", True
+        for raw in complete:
+            yield text(raw)
+    if pending:
+        yield text(pending)
+
+
 class CappedOutput:
-    """A tool's output, read in chunks: lines past max_lines are counted, not kept, and
-    each line (also one with no end yet) is cut at max_chars; the rest of a cut line is
-    dropped, so it never starts a line of its own. on_line sees every line, also those
-    past max_lines, so a tool's final status is not lost when its output is long."""
+    """A tool's output, read by read_lines: lines past max_lines are counted, not kept.
+    on_line sees every line, also those, so a tool's final status is not lost when its
+    output is long."""
 
     def __init__(self, max_lines: int, max_chars: int, on_line: Callable[[str], None] | None = None):
         self.max_lines, self.max_chars = max_lines, max_chars
@@ -286,42 +318,17 @@ class CappedOutput:
         self.dropped = 0
         self.timed_out = False
 
-    def _keep(self, raw: bytes) -> str | None:
-        line = raw[:self.max_chars].decode("utf-8", errors="replace").rstrip()
-        if self.on_line is not None:
-            self.on_line(line)
-        if len(self.lines) >= self.max_lines:
-            self.dropped += 1
-            return None
-        self.lines.append(line)
-        return line
-
     async def stream(self, stdout: asyncio.StreamReader, deadline: float) -> AsyncIterator[str]:
         """Yield each kept line until EOF; on the deadline (time.monotonic()), set timed_out."""
-        pending = b""
-        dropping = False  # inside a line already cut at max_chars: skip to its end
-        while True:
-            try:
-                chunk = await asyncio.wait_for(stdout.read(_READ_CHUNK), max(0.0, deadline - time.monotonic()))
-            except TimeoutError:
-                self.timed_out = True
-                return
-            if not chunk:
-                break
-            if dropping:
-                end = chunk.find(b"\n")
-                if end < 0:
-                    continue
-                chunk, dropping = chunk[end + 1:], False
-            *complete, pending = (pending + chunk).split(b"\n")
-            if len(pending) > self.max_chars:  # a line with no end yet: cut it here
-                complete.append(pending)
-                pending, dropping = b"", True
-            for raw in complete:
-                line = self._keep(raw)
-                if line is not None:
+        try:
+            async with contextlib.aclosing(read_lines(stdout, self.max_chars, deadline)) as lines:
+                async for line in lines:
+                    if self.on_line is not None:
+                        self.on_line(line)
+                    if len(self.lines) >= self.max_lines:
+                        self.dropped += 1
+                        continue
+                    self.lines.append(line)
                     yield line
-        if pending:
-            line = self._keep(pending)
-            if line is not None:
-                yield line
+        except TimeoutError:
+            self.timed_out = True

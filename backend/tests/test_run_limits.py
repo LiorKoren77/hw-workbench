@@ -154,7 +154,7 @@ def _loud(lines):
 def test_long_lines_are_cut_and_say_so():
     run = _finished_run(RunService(_Registry(_loud(["x" * 60_000, "short"])), workspace_dir="."), "loud")
     assert len(run.logs[0]) < run_service.MAX_LINE_CHARS + 50
-    assert run.logs[0].endswith("[... 58000 more characters]")
+    assert run.logs[0].endswith("[... at least 58000 more characters]")
     assert run.logs[1] == "short"
 
 

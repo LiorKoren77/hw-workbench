@@ -23,7 +23,9 @@ from app.services.sandbox import (
     without_network,
 )
 from app.services.tool_jail import (
+    MAX_LINE_BYTES,
     heavy_tool_slot,
+    read_lines,
     remove_tree,
     to_thread_to_the_end,
 )
@@ -33,8 +35,10 @@ from app.services.verilator_reports import (
 )
 from app.services.waveform_slicer import slice_waveform_tail
 
+# A design can print any line. Matching takes time linear in its length only if the file name
+# cannot start with a space: the space before it could be divided in many ways otherwise.
 VERILATOR_DIAG_RE = re.compile(
-    r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d{1,9})(?::\d+)?:\s+(.*)$"
+    r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:\s][^:]*):(\d{1,9})(?::\d+)?:\s+(.*)$"
 )
 # What a failed RTL assertion prints during the simulation: "[time] %Error: file:line: ...".
 ASSERTION_RE = re.compile(r"^\[[^\]]*\] %(?:Error|Fatal): ([^:]+):(\d{1,9}): (Assertion failed in .*)$")
@@ -215,11 +219,11 @@ class VerilatorSimAdapter(ToolAdapter):
         diagnostics = DiagnosticList()
         assert proc.stdout is not None
         try:
-            async for raw_line in proc.stdout:
-                line = raw_line.decode("utf-8", errors="replace").rstrip()
-                yield line
-                if diag := self._parse_diagnostic(line, by_name):
-                    diagnostics.add(diag)
+            async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
+                async for line in lines:
+                    yield line
+                    if diag := self._parse_diagnostic(line, by_name):
+                        diagnostics.add(diag)
             rc = await proc.wait()
         finally:
             # On cancellation or an early close: the build and the simulation are gone

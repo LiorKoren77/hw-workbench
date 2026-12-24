@@ -1,12 +1,12 @@
 import asyncio
-import re
+import contextlib
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from app.adapters.base import DiagnosticList, ToolAdapter
-from app.adapters.verilator_sim import BSC_WARNINGS_OFF
+from app.adapters.verilator_sim import BSC_WARNINGS_OFF, VERILATOR_DIAG_RE
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
 from app.services.hdl_guard import bsc_verilog_lib
@@ -16,10 +16,8 @@ from app.services.sandbox import (
     spawn_contained,
     without_network,
 )
+from app.services.tool_jail import MAX_LINE_BYTES, read_lines
 
-VERILATOR_DIAG_RE = re.compile(
-    r"^%(Error|Warning)(?:-[A-Z0-9_]+)?:\s+([^:]+):(\d+)(?::\d+)?:\s+(.*)$"
-)
 
 class VerilatorLintParams(BaseModel):
     rtl_dir: str = Field(
@@ -94,21 +92,19 @@ class VerilatorLintAdapter(ToolAdapter):
         diagnostics = DiagnosticList()
         assert proc.stdout is not None
 
-        async for raw_line in proc.stdout:
-            line = raw_line.decode("utf-8", errors="replace").rstrip()
-            yield line
-
-            match = VERILATOR_DIAG_RE.match(line)
-            if match:
-                level, file_path, line_no, text = match.groups()
-                diagnostics.add(
-                    Diagnostic(
-                        severity="error" if level == "Error" else "warning",
-                        file=_rel(root, file_path),
-                        line=int(line_no),
-                        message=text,
+        async with contextlib.aclosing(read_lines(proc.stdout, MAX_LINE_BYTES)) as lines:
+            async for line in lines:
+                yield line
+                if match := VERILATOR_DIAG_RE.match(line):
+                    level, file_path, line_no, text = match.groups()
+                    diagnostics.add(
+                        Diagnostic(
+                            severity="error" if level == "Error" else "warning",
+                            file=_rel(root, file_path),
+                            line=int(line_no),
+                            message=text,
+                        )
                     )
-                )
 
         rc = await proc.wait()
         passed = rc == 0 and not diagnostics.total

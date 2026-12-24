@@ -9,6 +9,7 @@ from app.adapters.verilator_lint import VerilatorLintAdapter
 from app.api import workspace_controller
 from app.models import ToolRunResult
 from app.services.bsc_sources import record
+from app.services.tool_jail import MAX_LINE_BYTES
 from app.services.workspace_service import WorkspaceService
 
 
@@ -20,20 +21,15 @@ def run_lint(ws, params):
     return out, [x for x in out if isinstance(x, ToolRunResult)][-1]
 
 
-class _Out:
-    def __aiter__(self):
-        return self
-
-    async def __anext__(self):
-        raise StopAsyncIteration
-
-
 class FakeProc:
-    returncode = 0
-    stdout = _Out()
+    def __init__(self, output=b"", rc=0):
+        self.returncode = rc
+        self.stdout = asyncio.StreamReader()
+        self.stdout.feed_data(output)
+        self.stdout.feed_eof()
 
     async def wait(self):
-        return 0
+        return self.returncode
 
 
 def test_missing_listed_file_fails_without_spawning(tmp_path, monkeypatch):
@@ -66,6 +62,24 @@ def test_lint_uses_workspace_cwd_and_relative_paths(tmp_path, monkeypatch):
     assert seen["kw"]["cwd"] == str(tmp_path.resolve())
     assert res.metadata["files"] == ["rtl/a.sv"]
     assert str(tmp_path) not in " ".join(seen["cmd"])
+
+
+def test_lint_keeps_its_result_when_a_line_is_very_long(tmp_path, monkeypatch):
+    """A long line, and a line number that Python refuses to read (over 4300 digits)."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl/a.sv").write_text("module a; endmodule\n")
+    output = (b"%Warning-WIDTH: rtl/a.sv:1:2: " + b"w" * 200_000 + b"\n%Error: rtl/a.sv:" + b"1" * 5000
+              + b": x\n%Error: rtl/a.sv:7:1: real\n")
+
+    async def fake_spawn(cmd, **kw):
+        return FakeProc(output, rc=1)
+
+    monkeypatch.setattr(verilator_lint, "spawn_contained", fake_spawn)
+    out, res = run_lint(tmp_path, {})
+    assert res.status == "failed" and res.metadata["return_code"] == 1
+    assert [(d.severity, d.file, d.line) for d in res.diagnostics] == [
+        ("warning", "rtl/a.sv", 1), ("error", "rtl/a.sv", 7)]
+    assert max(len(x) for x in out if isinstance(x, str)) == MAX_LINE_BYTES
 
 
 def test_lint_only_warns_of_out_of_date_verilog(tmp_path, monkeypatch):

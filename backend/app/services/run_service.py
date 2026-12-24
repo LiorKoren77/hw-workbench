@@ -128,10 +128,10 @@ class RunService:
 
     @staticmethod
     def _append_log(run: RunState, line: str) -> None:
-        """Append a log line, cut at MAX_LINE_CHARS. Keeps the last MAX_LOG_LINES lines, or
-        fewer if they exceed MAX_LOG_BYTES, behind one marker line."""
+        """Append a log line, cut at MAX_LINE_CHARS (its tool may have cut it before). Keeps the
+        last MAX_LOG_LINES lines, or fewer if they exceed MAX_LOG_BYTES, behind one marker line."""
         if len(line) > MAX_LINE_CHARS:
-            line = f"{line[:MAX_LINE_CHARS]} [... {len(line) - MAX_LINE_CHARS} more characters]"
+            line = f"{line[:MAX_LINE_CHARS]} [... at least {len(line) - MAX_LINE_CHARS} more characters]"
         run.logs.append(line)
         run.log_bytes += sys.getsizeof(line)
         marker = 1 if run.dropped_logs else 0

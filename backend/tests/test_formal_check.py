@@ -804,18 +804,6 @@ def test_a_closed_simulation_is_killed_before_it_gives_up_the_slot(tmp_path, mon
     monkeypatch.setattr(verilator_sim.VerilatorSimAdapter, "_spawn_process", spawn)
     monkeypatch.setattr(verilator_sim, "kill_process_group", killed)
 
-    class _Lines(_FakeStdout):
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            line = await self.read(0)
-            if not line:
-                raise StopAsyncIteration
-            return line
-
-    proc.stdout = _Lines([b"compiling\n", None])
-
     async def go():
         agen = verilator_sim.VerilatorSimAdapter().run("r1", str(tmp_path), {"tb_dir": "tb"})
         async for item in agen:
