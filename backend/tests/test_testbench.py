@@ -161,7 +161,15 @@ def test_the_search_for_what_is_kept_has_an_end(stage, monkeypatch):
         for j in range(5):
             (stage.tb / f"d{i:02}/{j}.fst").write_text("x")
     kept = testbench.outputs(stage)
-    assert 0 < len(kept.waves) + kept.not_kept < 40
+    assert len(kept.waves) + kept.not_kept == 20  # the 30 directories, then 20 of the files in them
+    for i in range(100):  # one directory with many files, and the usual one among them
+        (stage.tb / f"{i}.fst").write_text("x")
+    (stage.tb / "coverage.dat").write_text("x")
+    kept = testbench.outputs(stage)
+    assert len(kept.waves) + kept.not_kept <= 50 and kept.coverage == stage.tb / "coverage.dat"
+    (stage.tb / "coverage.dat").unlink()
+    (stage.tb / "coverage.dat").symlink_to("/etc/passwd")
+    assert testbench.outputs(stage).coverage is None
 
 
 def test_the_copy_stops_when_it_is_told_to(ws, stage):

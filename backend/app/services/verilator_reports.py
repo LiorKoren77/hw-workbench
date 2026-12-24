@@ -131,13 +131,14 @@ def _line_numbers(ranges: str) -> list[range]:
     return out
 
 
-def parse_coverage(report: str, base: Path, workspace: Path) -> dict:
+def parse_coverage(report: str, base: Path, workspace: Path, copy: Path | None = None) -> dict:
     """Line, branch, toggle and expression coverage, and the cover statements reached, from
     Verilator's coverage.dat. Its own LCOV export mixes them: there a line counts as covered
     when a signal declared on it changed, and every bit of a signal is a "branch".
 
     Each point of the source counts once, and is hit if it is in any instance of its module.
-    base is where relative file names start. Raises ValueError if the report is too large."""
+    base is where relative file names start, and what a name in copy, a copy of it, stands for.
+    Raises ValueError if the report is too large."""
     counts: dict[tuple, int] = {}  # (kind, file, line, column, name) -> hits
     ranges: dict[tuple, dict[str, int]] = {}  # the lines that run with a point -> hits
     paths: dict[str, str] = {}  # as in the report -> absolute
@@ -156,7 +157,10 @@ def parse_coverage(report: str, base: Path, workspace: Path) -> dict:
             skipped += 1
             continue
         if file not in paths:
-            paths[file] = os.path.normpath(base / unquote(file))
+            path = Path(os.path.normpath(base / unquote(file)))
+            if copy is not None and path.is_relative_to(copy):
+                path = base / path.relative_to(copy)
+            paths[file] = str(path)
         point = (kind, paths[file], line, column, name)
         counts[point] = counts.get(point, 0) + int(hits)
         if "S" in fields:
@@ -230,14 +234,17 @@ def parse_coverage(report: str, base: Path, workspace: Path) -> dict:
     }
 
 
-def read_coverage(dat: Path | None, tb_dir: Path, workspace: Path) -> tuple[dict | None, list[str]]:
-    """The coverage in dat, which the simulation in tb_dir wrote, and log lines about it."""
+def read_coverage(
+    dat: Path | None, tb_dir: Path, workspace: Path, copy: Path | None = None
+) -> tuple[dict | None, list[str]]:
+    """The coverage in dat, which a simulation in tb_dir or in a copy of it wrote, and log lines
+    about it."""
     if dat is None:
         return None, ["", ("[coverage] No coverage: the simulation wrote no coverage.dat. The testbench's "
                            "Makefile must give Verilator --coverage when RTL_COVERAGE is 1.")]
     try:
         report = read_regular(str(dat), MAX_COVERAGE_BYTES).decode("utf-8", errors="replace")
-        cov = parse_coverage(report, tb_dir, workspace)
+        cov = parse_coverage(report, tb_dir, workspace, copy)
     except ValueError as exc:
         return None, ["", f"[coverage] No coverage: coverage.dat cannot be used ({exc})."]
 

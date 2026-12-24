@@ -422,13 +422,15 @@ def test_the_coverage_and_the_waveforms_are_kept_where_the_testbench_puts_them(t
         _passing_build(tb)
         for name in ("sub", "new"):
             (tb / name).mkdir(exist_ok=True)
-        point = _point("v_line", 5, "block", 1, "5-6", file=str(tmp_path / "rtl/a.sv")) + "\n"
+        point = "".join(_point("v_line", 5, "block", int("rtl" in file), "5-6", file=file) + "\n"
+                        for file in (str(tmp_path / "rtl/a.sv"), str(tb / "own.svh"), "rel.svh"))
         for name in ("sub/coverage.dat", "sub/a.vcd", "sub/b.fst", "new/c.fst", "line\nend.fst", ".hidden.fst"):
             (tb / name).write_text(point)
 
     (tmp_path / "tb/sub").mkdir(parents=True)
     res = _run_with_fake_make(tmp_path, monkeypatch, make, repr(A_PASSED), coverage=True)
-    assert "100.0% line coverage" in res.summary, res
+    assert "33.3% line coverage" in res.summary, res
+    assert res.metadata["coverage"]["uncovered"] == ["tb/own.svh:5", "tb/own.svh:6", "tb/rel.svh:5", "tb/rel.svh:6"]
     kept = sorted(p.relative_to(tmp_path / "tb").as_posix() for p in (tmp_path / "tb").rglob("*") if p.is_file())
     assert kept == ["Makefile", "c.fst", "results.xml", "sub/a.vcd", "sub/b.fst", "sub/coverage.dat"]
     assert res.artifacts["fst"] == "tb/c.fst" and "2 more waveform(s)" in "\n".join(res.metadata["log"])
@@ -503,6 +505,11 @@ def test_coverage_names_files_from_the_workspace():
     cov = _coverage(*(_point("v_line", 9, "block", 0, "9", file=f)
                       for f in ("/ws/rtl/a.sv", "/ws/rtl/sub/a.sv", "../rtl/b.sv", "/opt/bsc/lib/Verilog/FIFO2.v")))
     assert cov["uncovered"] == ["/opt/bsc/lib/Verilog/FIFO2.v:9", "rtl/a.sv:9", "rtl/b.sv:9", "rtl/sub/a.sv:9"]
+    # A run works on a copy of the testbench, which is gone afterwards.
+    report = "\n".join(_point("v_line", 9, "block", 0, "9", file=f)
+                       for f in ("/ws/build/sim/r1/tb/a.svh", "b.svh", "/ws/build/sim/r1/design/x.sv", "/ws/tb/c.svh"))
+    cov = parse_coverage(report, Path("/ws/tb"), Path("/ws"), Path("/ws/build/sim/r1/tb"))
+    assert cov["uncovered"] == ["build/sim/r1/design/x.sv:9", "tb/a.svh:9", "tb/b.svh:9", "tb/c.svh:9"]
     # One header, included by two paths.
     cov = _coverage(_point("v_line", 9, "block", 0, "9", file="defs.svh"),
                     _point("v_line", 9, "block", 4, "9", file="/ws/tb/defs.svh"))

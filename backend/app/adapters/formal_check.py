@@ -125,7 +125,7 @@ _FURTHER_RE = re.compile(r"\s*and (\d{1,9}) further (trace|assertion|cover state
 _FURTHER = {"assertion": "failed", "cover statement": "reached", "propert": "unreached"}
 _ERROR_RE = re.compile(_SBY + r"(?:[\w.]+: )?(?:(\S+?):(\d+): )?ERROR: ?(.*)$")
 _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
-_OUT_OF_MEMORY = ("std::bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
+_OUT_OF_MEMORY = ("std::bad_alloc", "St9bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
 # Yosys goes on after these: with a free 1-bit wire, with part of the bits, or with the
 # drivers of one signal taken as equal (two `assign`s to z "prove" that both sources match).
 _IMPLICIT_RE = re.compile(_SBY + r"base: (?:(\S+?):(\d+): )?Warning: Identifier `(\S+)")

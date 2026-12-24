@@ -845,6 +845,16 @@ def _lint_cmd(tmp_path, monkeypatch, params):
     return seen["cmd"]
 
 
+@pytest.mark.parametrize("line, no_memory", [
+    ("terminate called after throwing an instance of 'std::bad_alloc'", True),
+    ("terminate called after throwing an instance of 'St9bad_alloc'", True),  # no memory even for the name
+    ("%Error: Verilator threw signal 9. Suggest trying --debug --gdbbt", True),
+    ("%Error: Verilator aborted. Suggest trying --debug --gdbbt", False),  # any other end
+    ("    1 | // terminate called after throwing an instance of 'std::bad_alloc'", False)])
+def test_how_verilator_says_that_it_has_no_memory(line, no_memory):
+    assert bool(hdl_guard.NO_MEMORY_RE.search(f"%Warning-X: a\n{line}\n")) is no_memory
+
+
 @needs_verilator
 @pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
 def test_a_design_that_takes_too_much_memory_is_said_to(tmp_path, monkeypatch):

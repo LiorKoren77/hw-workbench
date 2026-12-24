@@ -15,10 +15,13 @@ What is left of a run in the workspace is moved there by the server (publish).
 
 import contextlib
 import importlib.machinery
+import itertools
 import os
 import re
 import stat
 import threading
+from collections import deque
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -194,24 +197,36 @@ def clear_outputs(root: Path, rel: str) -> None:
 
 def outputs(stage: Stage) -> Outputs:
     """The coverage and the waveforms that the simulation wrote; of several, those in the testbench's
-    own directory first. It can have written anything, so the search has an end."""
+    own directory first. It can have written anything, so the search has an end, also within one
+    directory."""
     found: list[Path] = []
-    seen = strange = 0
-    for here, dirs, names in os.walk(stage.tb):  # which does not follow links, nor call itself
-        for name in names:
-            if name == "coverage.dat" or name.endswith((".fst", ".vcd")):
-                path = Path(here) / name
-                if _KEPT_RE.fullmatch(path.relative_to(stage.tb).as_posix()) and not path.is_symlink() and path.is_file():
-                    found.append(path)
-                else:
-                    strange += 1
-        seen += len(dirs) + len(names)
-        if seen > MAX_WALKED:
-            break
+    strange = 0
+    for entry in itertools.islice(_entries(stage.tb), MAX_WALKED):
+        if entry.name != "coverage.dat" and not entry.name.endswith((".fst", ".vcd")):
+            continue
+        path = Path(entry.path)
+        if entry.is_file(follow_symlinks=False) and _KEPT_RE.fullmatch(path.relative_to(stage.tb).as_posix()):
+            found.append(path)
+        elif not entry.is_dir(follow_symlinks=False):
+            strange += 1
     found.sort(key=lambda p: (p.suffix == ".vcd", len(p.parts), p.as_posix()))
     waves = [p for p in found if p.name != "coverage.dat"]
-    return Outputs(next((p for p in found if p.name == "coverage.dat"), None), waves[:MAX_WAVES],
-                   strange + len(waves[MAX_WAVES:]))
+    usual = stage.tb / "coverage.dat"  # found among any number of other files
+    if usual.is_symlink() or not usual.is_file():
+        usual = next((p for p in found if p.name == "coverage.dat"), None)
+    return Outputs(usual, waves[:MAX_WAVES], strange + len(waves[MAX_WAVES:]))
+
+
+def _entries(top: Path) -> Iterator[os.DirEntry]:
+    """What is in top, one entry at a time and without the directories, the nearest first. Links are
+    not followed, and a directory that cannot be read is passed over."""
+    left = deque([str(top)])
+    while left:
+        with contextlib.suppress(OSError), os.scandir(left.popleft()) as entries:
+            for entry in entries:
+                if entry.is_dir(follow_symlinks=False):
+                    left.append(entry.path)
+                yield entry
 
 
 def publish(stage: Stage, source: Path, root: Path, rel: str) -> None:

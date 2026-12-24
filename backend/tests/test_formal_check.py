@@ -1180,6 +1180,37 @@ def test_a_run_directory_of_any_depth_is_removed(tmp_path):
     assert not run.exists() and _open_fds() == before
 
 
+def test_a_run_directory_with_many_files_is_removed_a_part_at_a_time(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool_jail, "_LISTED", 7)
+    run = tmp_path / "run"
+    for i in range(20):
+        (run / f"a/b{i}/c").mkdir(parents=True)
+        for j in range(20):
+            (run / f"a/b{i}/{j}").write_text("x")
+            (run / f"{i}-{j}").symlink_to("/etc")
+    before = _open_fds()
+    tool_jail.remove_tree(run)
+    assert not run.exists() and os.path.isdir("/etc") and _open_fds() == before
+
+
+def test_a_run_directory_that_cannot_be_emptied_is_left_and_told_of(tmp_path, monkeypatch, caplog):
+    run = tmp_path / "run"
+    (run / "a/b").mkdir(parents=True)
+    for name in ("stays", "a/stays", "a/b/stays", "goes", "a/b/goes"):
+        (run / name).write_text("x")
+    unlink = os.unlink
+
+    def refuse(path, **kw):
+        if path == "stays":
+            raise PermissionError(path)
+        unlink(path, **kw)
+
+    monkeypatch.setattr(os, "unlink", refuse)
+    tool_jail.remove_tree(run)  # which ends
+    assert [p.name for p in run.rglob("*") if p.is_file()] == ["stays"] * 3
+    assert "could not remove run directory" in caplog.text
+
+
 def test_new_run_dir_refuses_a_link_anywhere_on_the_path(tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()

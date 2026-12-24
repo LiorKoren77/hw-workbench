@@ -50,8 +50,9 @@ PARSE_TIMEOUT_S = 60.0
 # Address space of each Verilator process here. A design of 1 MB takes up to 820 MB as XML; this has
 # the heavy tool slot, so nothing else large runs in the container's 1500 MB.
 PARSE_MEMORY_BYTES = 1024 * 1024 * 1024
-# What Verilator prints when it has no memory left, or the kernel has none and ends it.
-NO_MEMORY_RE = re.compile(r"^(?:terminate called after throwing an instance of 'std::bad_alloc'"
+# What Verilator prints when it has no memory left (not always enough for the readable name), or
+# when the kernel has none and ends it.
+NO_MEMORY_RE = re.compile(r"^(?:terminate called after throwing an instance of '(?:std::|St9)bad_alloc'"
                           r"|%Error: Verilator threw signal 9)", re.MULTILINE)
 # The files of one design together, sources and includes. A bsc compile adds at most 8 MiB.
 MAX_DESIGN_BYTES = 16 * 1024 * 1024

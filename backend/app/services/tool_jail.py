@@ -18,7 +18,7 @@ import secrets
 import stat
 import sys
 import time
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
 from app.services import landlock_exec
@@ -32,6 +32,7 @@ heavy_tool_slot = asyncio.Semaphore(1)
 
 _READ_CHUNK = 64 * 1024
 MAX_LINE_BYTES = 64 * 1024  # of a line of Verilator's or a simulation's output
+_LISTED = 10_000  # entries of a directory that are held in memory at a time, when it is removed
 
 
 def cut(text: str, limit: int) -> str:
@@ -307,36 +308,35 @@ def _open_dir(parent_fd: int, name: str) -> int | None:
         os.close(pfd)
 
 
-def _empty(top: int) -> None:
-    """Remove all that is in the directory top. A directory further down is first moved up into
-    top: what a run made can be nested deeper than a function can call itself, or a path be long."""
-    tag, moved = secrets.token_hex(8), itertools.count()
-    todo: list[str | None] = [None]  # top, then the directories in it
-    while todo:
-        name = todo.pop()
-        fd = top if name is None else _open_dir(top, name)
-        if fd is None:
-            continue
-        try:
-            with os.scandir(fd) as entries:
-                found = [(e.name, e.is_dir(follow_symlinks=False)) for e in entries]
-            for child, is_dir in found:
-                with contextlib.suppress(OSError):  # it stays, and is told of at the end
-                    if not is_dir:
-                        os.unlink(child, dir_fd=fd)
-                    elif fd == top:
-                        todo.append(child)
-                    elif (child_fd := _open_dir(fd, child)) is not None:  # one that is read-only cannot be moved
-                        os.close(child_fd)
-                        up = f"{tag}-{next(moved)}"
-                        os.rename(child, up, src_dir_fd=fd, dst_dir_fd=top)
-                        todo.append(up)
-        finally:
-            if name is not None:
-                os.close(fd)
-        if name is not None:
-            with contextlib.suppress(OSError):
-                os.rmdir(name, dir_fd=top)
+def _empty(fd: int, top: int, names: Iterator[str]) -> bool:
+    """Remove all that is in the directory fd, which is top or in it; False if there was nothing to
+    do. A directory further down is moved up into top, under one of names: what a run made can be
+    nested deeper than a function can call itself, or a path be long. And it can be more than fits
+    in memory, so only a part is listed at a time."""
+    changed, again = False, True
+    while again:
+        again = False
+        with os.scandir(fd) as entries:
+            found = [(e.name, e.is_dir(follow_symlinks=False)) for e in itertools.islice(entries, _LISTED)]
+        for name, is_dir in found:
+            with contextlib.suppress(OSError):  # it stays, and is told of at the end
+                if not is_dir:
+                    os.unlink(name, dir_fd=fd)
+                elif (child := _open_dir(fd, name)) is None:
+                    continue
+                else:  # it is open, so it was made writable: another cannot be moved
+                    try:
+                        if fd == top:
+                            again |= _empty(child, top, names)
+                    finally:
+                        os.close(child)
+                    if fd == top:
+                        os.rmdir(name, dir_fd=top)
+                    else:
+                        os.rename(name, next(names), src_dir_fd=fd, dst_dir_fd=top)
+                again = True
+        changed |= again
+    return changed
 
 
 def remove_tree(path: Path) -> None:
@@ -347,7 +347,8 @@ def remove_tree(path: Path) -> None:
         try:
             if (top := _open_dir(parent, path.name)) is not None:
                 try:
-                    _empty(top)
+                    tag = secrets.token_hex(8)
+                    _empty(top, top, (f"{tag}-{i}" for i in itertools.count()))
                 finally:
                     os.close(top)
                 os.rmdir(path.name, dir_fd=parent)

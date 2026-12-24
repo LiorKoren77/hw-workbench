@@ -387,7 +387,7 @@ class VerilatorSimAdapter(ToolAdapter):
                     yield table_line
 
         coverage, coverage_logs = (
-            await to_thread_to_the_end(read_coverage, kept.coverage, stage.tb, root)
+            await to_thread_to_the_end(read_coverage, kept.coverage, tb_dir, root, stage.tb)
             if (cfg.coverage and rc == 0)
             else (None, [])
         )
