@@ -215,15 +215,24 @@ def test_detached_process_dies_when_tool_exits():
 
 @pytest.mark.skipif(not _unshare_available(), reason="`unshare` with user/net/pid namespaces not usable here")
 def test_tool_cannot_signal_processes_outside():
+    """Inside, the number of the process outside may be one of the tool's own (1, when the tests are
+    the first process of a container), so what counts is that the process outside goes on."""
+    outside = subprocess.Popen(["sleep", "60"])
+
     async def main() -> bytes:
         proc = await sandbox.spawn_contained(
-            sandbox.without_network(["sh", "-c", f"kill -0 {os.getpid()} && echo REACHED || echo blocked"]),
+            sandbox.without_network(["sh", "-c", f"kill -KILL {outside.pid}; echo tried"]),
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
-        out, _ = await proc.communicate()
-        return out
+        return (await proc.communicate())[0]
 
-    assert asyncio.run(main()).strip() == b"blocked"
+    try:
+        assert asyncio.run(main()).strip() == b"tried"
+        with pytest.raises(subprocess.TimeoutExpired):
+            outside.wait(timeout=0.5)
+    finally:
+        outside.kill()
+        outside.wait()
 
 
 @pytest.mark.skipif(not _unshare_available() or not Path("/proc/sysvipc/shm").exists(),

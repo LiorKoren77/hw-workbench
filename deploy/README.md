@@ -48,21 +48,24 @@ docker compose pull && docker compose up -d --no-build
 
 ## Automatic deploy
 
-`.github/workflows/build-image.yml` builds and pushes `ghcr.io/liorkoren77/hw-workbench` on every
-merge to `main`, then its `deploy` job logs in to Azure with OIDC (no stored password) and runs
-`remote-deploy.sh` on the VM with `az vm run-command`. The script fetches this folder's files at
-the merged commit, pulls the image, restarts the stack and checks `/api/health`. No inbound port
-is opened for it.
+`.github/workflows/build-image.yml` builds `ghcr.io/liorkoren77/hw-workbench` on every merge to
+`main`, tests it (`scripts/smoke-server.sh` starts it with this folder's `compose.yml` and
+`Caddyfile`; then the whole backend suite runs inside it) and pushes it. Then its `deploy` job logs
+in to Azure with OIDC (no stored password) and runs `remote-deploy.sh` on the VM with
+`az vm run-command`. No inbound port is opened for it.
 
 The script:
 
+- fetches this folder's files at the merged commit and writes that commit's image into `compose.yml`,
+  in place of `:latest`, which a later build may have moved already;
 - checks the new `Caddyfile` with `caddy validate` before using it, so a broken config is refused with
   nothing changed on the VM;
 - recreates Caddy when the `Caddyfile` changed, and the app when the seccomp profile changed, because a
   running container keeps the old copy of a replaced mounted file. It compares each file with the
   version last applied, recorded in `.applied-*.sha256` after success, so a retried deploy still
   applies it;
-- prints `DEPLOY-OK` only after `/healthz` answers through Caddy on the VM (TLS, Caddy and the app).
+- prints `DEPLOY-OK` only after `/healthz` answers through Caddy on the VM (TLS, Caddy and the app) and
+  the container runs that commit's image. Then it deletes the images of the versions before.
 
 ## Spend guards and uptime
 

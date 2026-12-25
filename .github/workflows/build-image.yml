@@ -1,29 +1,52 @@
 name: Build and deploy
 
+# What is not part of the image starts no build. The Markdown files are named one by one, because
+# others are part of it: the agent's prompt and its skills (backend/app/**/*.md).
 on:
   push:
     branches:
       - main
     paths-ignore:
       - "docs/**"
-      - "**.md"
-  # Pull requests build and smoke-test the image but do not push or deploy it.
+      - "security/**"
+      - "README.md"
+      - "deploy/README.md"
+      - "frontend/README.md"
+  # Pull requests build and test the image but do not push or deploy it.
   pull_request:
     paths-ignore:
       - "docs/**"
-      - "**.md"
+      - "security/**"
+      - "README.md"
+      - "deploy/README.md"
+      - "frontend/README.md"
   workflow_dispatch:
+
+# The runs of main go one after the other, each with its deploy, so the newest commit is deployed
+# last. Only one run can wait, a later one takes its place. So a run that somebody starts again waits
+# elsewhere: an old one, which scripts/refuse-old-run.sh stops, must not take the newest one's place.
+concurrency:
+  group: build-and-deploy-${{ github.ref }}${{ github.run_attempt > 1 && '-again' || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
-  build:
+  # Code of other people runs here (npm packages, a browser), so this job has no right to publish,
+  # and the build job takes nothing from it, no cache either.
+  checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Lint the backend
+        working-directory: backend
+        run: pipx run uv==0.13.13 run --frozen --only-group dev ruff check .
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -32,23 +55,42 @@ jobs:
           cache: npm
           cache-dependency-path: frontend/package-lock.json
 
-      # The built page in a real browser, against a fake server (frontend/tests/browser). First,
-      # because it takes about a minute and the image takes longer.
+      # The built page in a real browser, against a fake server (frontend/tests/browser).
       - name: Browser tests of the page
         timeout-minutes: 8
         working-directory: frontend
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npx playwright-core install --with-deps --only-shell chromium
           npm run build
           npm run test:browser
 
+  build:
+    needs: checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+      actions: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Refuse an old run that is started again
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/refuse-old-run.sh
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      # Only main pushes images: a manual run on another branch must not replace :latest.
+      # Only main publishes: a manual run on another branch must not replace :latest.
       - name: Log in to GitHub Container Registry
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main'
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -56,15 +98,15 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
 
       # Build into the local Docker store first and test it there, so a broken image is never pushed.
+      # The cache is in the registry and not in GitHub's cache: every job on main can write to that one.
       - name: Build image (local)
         uses: docker/build-push-action@v6
         with:
           context: .
           load: true
           tags: hw-workbench:ci
-          cache-from: type=gha
-          # Only main writes the cache: other branches read it, and cannot evict it.
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,mode=max' || '' }}
+          cache-from: type=registry,ref=ghcr.io/liorkoren77/hw-workbench:buildcache
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=registry,ref=ghcr.io/liorkoren77/hw-workbench:buildcache,mode=max,ignore-error=true' || '' }}
 
       - name: Smoke-test the formal toolchain (bsc, yosys, z3, sby)
         # Under production's limits (deploy/compose.yml). The exit code alone is not enough:
@@ -76,24 +118,34 @@ jobs:
             hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
           grep -qx SMOKE-OK smoke.log
 
-      # The tests that need the real bsc and sby (bsc's libraries, the allowed .bs samples
-      # compiling, real formal checks). HWWB_REQUIRE_BSC makes a missing tool fail them
-      # instead of skipping. Under production's limits: the sandbox (unshare, Landlock,
-      # prlimit) of bsc_compile, formal_check and verilator_sim must work there.
-      - name: Tests that need the real tools and the sandbox, inside the image
+      - name: Smoke-test the server (start, login, page, tools, a run)
+        timeout-minutes: 5
+        run: scripts/smoke-server.sh hw-workbench:ci
+
+      # The whole suite, with the real tools (bsc, sby, Verilator, cocotb) and under production's
+      # limits: the sandbox (unshare, Landlock, prlimit) must work there. HWWB_REQUIRE_BSC makes a
+      # missing tool fail its tests instead of skipping them, and no other test may be skipped but
+      # the one that needs a waveform file, which is only on a developer's computer.
+      - name: Backend tests, inside the image
+        timeout-minutes: 30
         run: |
+          set -o pipefail
           docker run --rm --memory 1500m --memory-swap 1500m --pids-limit 512 \
             --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
-            hw-workbench:ci python -m pytest -q -p no:cacheprovider tests/test_bsc_compile.py \
-            tests/test_formal_check.py tests/test_policy.py tests/test_hdl_guard.py tests/test_equivalence.py \
-            tests/test_simulation_jail.py tests/test_testbench.py tests/test_cocotb_answers.py \
-            -k "test_bsc_ or bh_legit_compiles or test_bsc_compile.py or test_formal_check.py or test_hdl_guard.py or test_equivalence.py or test_simulation_jail.py or test_testbench.py or test_cocotb_answers.py"
+            hw-workbench:ci python -m pytest -q -rs -p no:cacheprovider tests | tee tests.log
+          if grep '^SKIPPED' tests.log | grep -v 'no sample fst$'; then
+            echo "::error::These tests did not run."; exit 1
+          fi
 
-      # Push the very image that passed the smoke test; no second build that could differ from it.
+      # Push the very image that passed the tests; no second build that could differ from it.
+      # Asked again before it: a newer run may have pushed while this one was built.
       - name: Push image
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          scripts/refuse-old-run.sh
           for tag in latest "${GITHUB_SHA}"; do
             docker tag hw-workbench:ci "ghcr.io/liorkoren77/hw-workbench:${tag}"
             docker push "ghcr.io/liorkoren77/hw-workbench:${tag}"
@@ -105,9 +157,11 @@ jobs:
     needs: build
     if: github.ref == 'refs/heads/main' && vars.AZURE_CLIENT_ID != ''
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     permissions:
       contents: read
       id-token: write
+      actions: read
     concurrency:
       group: deploy-azure-vm
       cancel-in-progress: false
@@ -117,6 +171,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Here too: "Re-run failed jobs" starts only this job again.
+      - name: Refuse an old run that is started again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/refuse-old-run.sh
 
       - name: Log in to Azure (OIDC)
         uses: azure/login@v2
@@ -125,6 +187,8 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # The marker must be a whole line: after a failure the script prints the server's log, and a
+      # visitor can write words of their own into that.
       - name: Deploy on the VM
         run: |
           script="$(sed "s/__SHA__/${GITHUB_SHA}/" deploy/remote-deploy.sh)"
@@ -133,4 +197,4 @@ jobs:
             --command-id RunShellScript --scripts "$script" \
             --query "value[0].message" -o tsv)"
           echo "$output"
-          grep -q "DEPLOY-OK" <<<"$output"
+          grep -qx "DEPLOY-OK" <<<"$output" && ! grep -qx "DEPLOY-FAILED" <<<"$output"

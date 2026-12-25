@@ -5,7 +5,8 @@ FROM node:22-bookworm-slim AS frontend-builder
 WORKDIR /frontend
 
 COPY frontend/package.json frontend/package-lock.json ./
-RUN npm ci
+# No package needs its install script, and that is where a hijacked one usually has its code.
+RUN npm ci --ignore-scripts
 
 COPY frontend/ ./
 RUN npm run lint && npm test && npm run build

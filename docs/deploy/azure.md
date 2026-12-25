@@ -63,12 +63,17 @@ All in subscription "Azure subscription 1" (free trial), resource group **`rg-hw
 
 ## Deploy, update and roll back
 
-- **Automatic:** merging to `main` runs `.github/workflows/build-image.yml`. The `build` job pushes
-  `ghcr.io/liorkoren77/hw-workbench:latest` and `:<sha>`. The `deploy` job logs in to Azure with OIDC,
-  then runs `deploy/remote-deploy.sh` on the VM through `az vm run-command`. The script fetches the deploy
-  files at that commit, pulls the image, restarts and checks `/api/health`. Changes to docs or Markdown
-  only don't trigger it. "Run workflow" on `main` redeploys by hand.
-- **By hand on the VM:** `cd ~/hw-workbench/deploy && docker compose pull && docker compose up -d --no-build`.
+- **Automatic:** merging to `main` runs `.github/workflows/build-image.yml`: the page's browser tests, then
+  the image, which is started and tested before it is pushed as `ghcr.io/liorkoren77/hw-workbench:<sha>` and
+  `:latest`. The `deploy` job logs in to Azure with OIDC, then runs `deploy/remote-deploy.sh` on the VM
+  through `az vm run-command`. The script fetches the deploy files at that commit, writes that commit's image
+  into `compose.yml`, pulls it, restarts and checks `/api/health`.
+  - Changes to `docs/`, `security/` and the README files only don't trigger it. The agent's prompt and its
+    skills are Markdown too, but part of the image, so they do.
+  - Runs on `main` wait for each other. An old run that is started again is refused once there is a newer one.
+  - "Run workflow" on `main` builds and deploys the newest commit by hand.
+- **By hand on the VM:** `cd ~/hw-workbench/deploy && docker compose pull && docker compose up -d --no-build`
+  starts the version that was deployed last (`compose.yml` there names its commit).
 - **Roll back:** on the VM, set `image: ghcr.io/liorkoren77/hw-workbench:<previous sha>` in `compose.yml`
   and run `docker compose up -d --no-build`, or revert the commit on `main` and let it deploy.
 - **The workspace is inside the image,** so every deploy or restart resets visitors' edits.

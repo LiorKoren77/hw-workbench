@@ -9,34 +9,43 @@ DEPLOY_USER="azureuser"
 DIR="/home/${DEPLOY_USER}/hw-workbench/deploy"
 BASE="https://raw.githubusercontent.com/LiorKoren77/hw-workbench/${SHA}/deploy"
 CADDY_ENV="/etc/hw-workbench-caddy.env"
+IMAGE="ghcr.io/liorkoren77/hw-workbench"
 
 as_user() { sudo -u "$DEPLOY_USER" -H bash -euo pipefail -c "$1"; }
 compose() { as_user "cd '$DIR' && docker compose $1"; }
 fail() { echo "$1"; echo "DEPLOY-FAILED"; exit 1; }
+# For the steps before anything is replaced.
+refuse() { as_user "rm -f '$DIR'/*.new '$DIR/compose.check.yml'"; fail "$1 Nothing was changed on the VM."; }
 
 echo "Deploying commit ${SHA}"
 
+# The downloads have time limits, together shorter than the job's: a job that ends first would leave
+# this script running here, and the next deploy could not start.
 # 1. Fetch the deploy files at the merged commit into *.new (env files on the VM are never touched).
 as_user "
   mkdir -p '$DIR' && cd '$DIR'
   for f in compose.yml Caddyfile seccomp-hw-workbench.json; do
-    curl -fsSL -o \"\$f.new\" '$BASE/'\"\$f\"
+    curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 -o \"\$f.new\" '$BASE/'\"\$f\"
   done
 "
+# The image of this very commit: another build may have moved :latest since. It stays in the
+# compose.yml on the VM, so a start by hand brings the same version.
+as_user "cd '$DIR' && sed -i 's#image: ${IMAGE}:latest\$#image: ${IMAGE}:${SHA}#' compose.yml.new && grep -q 'image: ${IMAGE}:${SHA}\$' compose.yml.new" \
+  || refuse "compose.yml does not name ${IMAGE}:latest."
 
-# 2. Check the new Caddyfile with Caddy itself before using it, so a broken config never replaces a
-#    working one. Uses the new compose file so the env file is read the same way as in production.
+# 2. Pull the images, and check the new Caddyfile with the Caddy that will run it, so a broken config
+#    never replaces a working one. Uses the new compose file so the env file is read the same way as in production.
 #    The check copy of compose.yml mounts Caddyfile.new in place of Caddyfile.
+as_user "cd '$DIR' && timeout 600 docker compose -f compose.yml.new pull --quiet" \
+  || refuse "The images of this commit could not be pulled."
 as_user "cd '$DIR' && sed 's#\./Caddyfile:#./Caddyfile.new:#' compose.yml.new > compose.check.yml"
 if ! compose "-f compose.check.yml run --rm --no-deps -T caddy \
       caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile"; then
-  as_user "rm -f '$DIR'/*.new '$DIR/compose.check.yml'"
-  fail "The new Caddyfile is invalid; nothing was changed on the VM."
+  refuse "The new Caddyfile is invalid."
 fi
-as_user "cd '$DIR' && rm -f compose.check.yml && for f in compose.yml Caddyfile seccomp-hw-workbench.json; do mv \"\$f.new\" \"\$f\"; done"
 
-# 3. Pull the new image and restart what changed.
-compose "pull --quiet"
+# 3. Put the new files in place and restart what changed.
+as_user "cd '$DIR' && rm -f compose.check.yml && for f in compose.yml Caddyfile seccomp-hw-workbench.json; do mv \"\$f.new\" \"\$f\"; done"
 compose "up -d --no-build --remove-orphans"
 
 # Compose only tracks compose.yml and images, not the files a service mounts or reads: a running
@@ -62,7 +71,11 @@ SITE="$(sed -n 's/^SITE_ADDRESS=//p' "$CADDY_ENV" | tr -d "'\" ")"
 for _ in $(seq 1 30); do
   if body="$(curl -fsS --max-time 5 --resolve "$SITE:443:127.0.0.1" "https://$SITE/healthz" 2>/dev/null)" \
       && [[ "$body" == *'"ok"'* ]]; then
+    running="$(docker inspect --format '{{.Config.Image}}' "$(compose "ps -q app")")"
+    [ "$running" = "${IMAGE}:${SHA}" ] || fail "The site answers, but with ${running}."
     compose "ps --format '{{.Service}}: {{.Status}}'"
+    # The images of the versions before have a tag each, so prune alone would leave them all.
+    docker images --format '{{.Repository}}:{{.Tag}}' "$IMAGE" | grep -vxF "${IMAGE}:${SHA}" | xargs -r docker rmi >/dev/null || true
     docker image prune -f >/dev/null || true
     echo "DEPLOY-OK"
     exit 0
