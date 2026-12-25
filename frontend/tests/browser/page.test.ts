@@ -499,6 +499,126 @@ test("scrolled up, the log and the chat stay where they are when more arrives", 
   assert.ok(await becomes(() => atEnd(messages), 1000), "the user's own message is not in view");
 });
 
+for (const [what, text] of [["changes", "x"], ["gets lower", "x\ny\nz"], ["gets lower without a render", ""]]) {
+  test(`the chat does not jump back when it ${what} in the moment after the user scrolled up`, async (t) => {
+    const { page, ask, messages } = await open(t);
+    const chat = await ask("explain");
+    chat.send({ type: "thinking", step: 1, text: "a line\n".repeat(200) });
+    await page.getByText("a line").first().waitFor();
+    await sleep(300);
+    // Both in one frame: the browser tells of the scrolling only with the next one.
+    const [before, after] = await messages.evaluate((el: HTMLElement, text) => {
+      const from = el.scrollTop;
+      requestAnimationFrame(() => {
+        el.scrollTop = 0;
+        const input = document.querySelector<HTMLTextAreaElement>(".chat-input-row textarea")!;
+        if (!text) return (input.style.minHeight = "200px");
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return new Promise<number[]>((done) => setTimeout(() => done([from, el.scrollTop]), 200));
+    }, text);
+    assert.ok(before > 1000, "the chat was not at its end before");
+    assert.equal(after, 0, "the chat jumped to its end");
+  });
+}
+
+test("the user's own message is shown when they send it in the moment after they scrolled up", async (t) => {
+  const { fake, ask, messages, replyEnded, chatInput } = await open(t);
+  const chat = await ask("explain");
+  chat.end({ type: "message", text: "a line\n".repeat(200) });
+  await replyEnded();
+  await chatInput.fill("and now?");
+  await sleep(300);
+  const fromEnd = await messages.evaluate((el: HTMLElement) => {
+    el.scrollTop = 0;
+    const input = document.querySelector<HTMLTextAreaElement>(".chat-input-row textarea")!;
+    input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    return new Promise<number>((done) => setTimeout(() => done(el.scrollHeight - el.scrollTop - el.clientHeight), 200));
+  });
+  await fake.nextChat();
+  assert.ok(fromEnd < 2, `the message is ${fromEnd} px below what the user sees`);
+});
+
+/** How far the end of what is in the element is below what the user sees. */
+const below = (what: Locator) => what.evaluate((el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight);
+
+test("turning a phone leaves the chat at its end, and it goes on following", async (t) => {
+  const { page, ask, messages, replyEnded } = await open(t, { context: { viewport: { width: 390, height: 844 } } });
+  // Its lines wrap in other places when the phone is turned, above what the user sees.
+  (await ask("first")).end({ type: "message", text: "words that fill more than a line on a phone ".repeat(150) });
+  await replyEnded();
+  const chat = await ask("explain");
+  chat.send({ type: "thinking", step: 1, text: "short\n".repeat(80) });
+  await page.getByText("short").first().waitFor();
+  for (const [width, height] of [[844, 390], [390, 844]]) {
+    await page.setViewportSize({ width, height });
+    await sleep(200);
+    assert.ok((await below(messages)) < 2, `not at its end at ${width} x ${height}`);
+    chat.send({ type: "thinking", step: 2, text: `wide ${width}\n`.repeat(20) });
+    await page.getByText(`wide ${width}`).first().waitFor();
+    assert.ok((await below(messages)) < 2, `does not follow at ${width} x ${height}`);
+  }
+});
+
+test("content that gets shorter, and longer again, is still followed", async (t) => {
+  const { page, ask, messages } = await open(t);
+  const chat = await ask("explain");
+  chat.send({ type: "thinking", step: 1, text: "a line\n".repeat(200) });
+  await page.getByText("a line").first().waitFor();
+  await sleep(200);
+  // All before the browser's next frame, so before any scroll event.
+  await messages.evaluate(async (el: HTMLElement) => {
+    const input = document.querySelector<HTMLTextAreaElement>(".chat-input-row textarea")!;
+    const render = async (text: string) => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(input, text);
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      await Promise.resolve();
+    };
+    const [question, reply] = [...el.children].slice(-2) as HTMLElement[];
+    question.style.height = "2000px";
+    await render("x");
+    reply.style.height = "1000px";
+    reply.style.overflow = "hidden";
+    await render("xy");
+    reply.style.height = "";
+    await render("xyz");
+  });
+  assert.ok((await below(messages)) < 2, "it stopped following");
+});
+
+test("Safari's elastic scrolling past an edge does not count as scrolling up", async (t) => {
+  const { fake, page, ask, messages, replyEnded, chatInput } = await open(t);
+  const chat = await ask("explain");
+  chat.send({ type: "thinking", step: 1, text: "a line\n".repeat(200) });
+  await page.getByText("a line").first().waitFor();
+  await sleep(200);
+  // There, scrollTop goes beyond the edges for a moment. Chromium's does not: it is made to say so.
+  const beyond = (...px: number[]) =>
+    messages.evaluate((el: HTMLElement, px) => {
+      const real = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      let extra = 0;
+      Object.defineProperty(el, "scrollTop", {
+        configurable: true,
+        get: () => real.get!.call(el) + extra,
+        set: (top) => ((extra = 0), real.set!.call(el, top)),
+      });
+      for (extra of px.slice(0, -1)) el.dispatchEvent(new Event("scroll"));
+      extra = px.at(-1)!;
+    }, px);
+  await beyond(60, 20); // on its way back, and the event for 20 is still to come
+  chat.end({ type: "message", text: "more\n".repeat(20) });
+  await replyEnded();
+  assert.ok((await below(messages)) < 2, "it stopped following after the end");
+  await chatInput.fill("and now?");
+  await messages.evaluate((el: HTMLElement) => (el.scrollTop = 0));
+  await sleep(200);
+  await beyond(-40);
+  await chatInput.press("Enter");
+  await fake.nextChat();
+  assert.ok((await below(messages)) < 2, "the user's own message is not in view");
+});
+
 for (const phone of [false, true]) {
   test(`scrolled up, the log stays where it is when its first lines are dropped${phone ? ", on a phone held sideways" : ""}`, async (t) => {
     const { fake, tool, runButton, page, tools } = await open(t, {
