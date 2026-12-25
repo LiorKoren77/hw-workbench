@@ -499,25 +499,62 @@ test("scrolled up, the log and the chat stay where they are when more arrives", 
   assert.ok(await becomes(() => atEnd(messages), 1000), "the user's own message is not in view");
 });
 
-test("scrolled up, the log stays where it is when its first lines are dropped", async (t) => {
-  const { fake, tool, runButton, page } = await open(t);
-  await tool("Verilator Lint").click();
-  await runButton.click();
-  const run = await fake.nextRun();
-  run.log(...Array.from({ length: 6000 }, (_, i) => `line ${i}.`));
-  await page.getByText("line 5999.").waitFor();
-  const line = page.getByText("line 3000.");
-  await line.evaluate((el: HTMLElement) => el.scrollIntoView({ block: "start" }));
-  await sleep(200);
-  const before = (await line.boundingBox())?.y;
-  for (const part of [1, 2]) {
-    run.log(...Array.from({ length: 700 }, (_, i) => `part ${part}, ${i}.`));
-    await page.getByText(`[... ${part * 700} earlier lines`).waitFor({ state: "attached" });
-    await sleep(100);
-    const now = (await line.boundingBox())?.y;
-    assert.ok(Math.abs((now ?? NaN) - (before ?? NaN)) < 2, `the line moved from ${before} to ${now}`);
-  }
-});
+for (const phone of [false, true]) {
+  test(`scrolled up, the log stays where it is when its first lines are dropped${phone ? ", on a phone held sideways" : ""}`, async (t) => {
+    const { fake, tool, runButton, page, tools } = await open(t, {
+      context: phone ? { viewport: { width: 568, height: 320 }, isMobile: true, hasTouch: true } : {},
+    });
+    if (phone) await page.getByRole("button", { name: "Files and tools" }).click();
+    await tool("Verilator Lint").click();
+    await runButton.click();
+    const run = await fake.nextRun();
+    run.log(...Array.from({ length: 6000 }, (_, i) => `line ${i}.`));
+    await page.getByText("line 5999.").waitFor();
+    const line = page.getByText("line 3000.");
+    const log = page.locator(".log-output");
+    await log.evaluate((el: HTMLElement) => (el.scrollTop = el.children[3000].getBoundingClientRect().top - el.children[0].getBoundingClientRect().top));
+    // On the phone, the pane too is scrolled: the upper edge of the log is not in view.
+    await tools.evaluate((el: HTMLElement) => (el.scrollTop = el.scrollHeight));
+    await sleep(200);
+    const edgeInView = await log.evaluate((el: HTMLElement) => {
+      const { left, top } = el.getBoundingClientRect();
+      return el.contains(document.elementFromPoint(left + 12, top + 12));
+    });
+    assert.equal(edgeInView, !phone);
+    // Setting the place where it already is would end a flick on a phone.
+    await log.evaluate((el: HTMLElement) => {
+      const { get, set } = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+      el.dataset.set = "0";
+      Object.defineProperty(el, "scrollTop", {
+        get,
+        set(value) {
+          this.dataset.set = String(Number(this.dataset.set) + 1);
+          set!.call(this, value);
+        },
+      });
+    });
+    let before = (await line.boundingBox())?.y ?? NaN;
+    for (const part of [1, 2, 3]) {
+      if (part === 3) {
+        // The user scrolls up by 30 px, and lines are dropped before the page hears of it.
+        await log.evaluate((el: HTMLElement) => {
+          window.addEventListener("scroll", (e) => e.stopImmediatePropagation(), { capture: true });
+          el.scrollTop -= 30;
+        });
+        before += 30;
+      }
+      run.log(...Array.from({ length: 700 }, (_, i) => `part ${part}, ${i}.`));
+      await page.getByText(`[... ${part * 700} earlier lines`).waitFor({ state: "attached" });
+      await sleep(200);
+      const now = (await line.boundingBox())?.y;
+      assert.ok(Math.abs((now ?? NaN) - before) < 2, `the line moved from ${before} to ${now}`);
+    }
+    const times = await log.getAttribute("data-set");
+    run.finish("passed", "ok"); // renders, but moves nothing in the log
+    await tools.getByText("PASSED:").waitFor();
+    assert.equal(await log.getAttribute("data-set"), times);
+  });
+}
 
 test("the schema view shows only the blocks of the spec, also after two had the same id", async (t) => {
   const block = (id: string, type: string) => ({ id, type, clock: "clk", role: "slave", bus: "axi", base_addr: null, size: null });

@@ -8,7 +8,7 @@ import { useFollowEnd } from "../../hooks/useFollowEnd";
 const QUOTE = /^ *\d* \|/;
 
 export function LogConsole({ run }: { run?: RunView }) {
-  const { ref, onScroll } = useFollowEnd<HTMLDivElement>();
+  const { ref, onScroll } = useFollowEnd<HTMLDivElement>(true);
   const result = run?.result;
 
   return (
