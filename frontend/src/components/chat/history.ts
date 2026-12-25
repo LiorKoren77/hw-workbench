@@ -14,19 +14,19 @@ export type ToolStep = {
 };
 
 /** A reply as the agent gets it back with the next message. One that did not reach its end says so,
- * and which tools it had called: otherwise the model takes what it announced for done, or does it
- * a second time. */
+ * and which tool calls the page saw: otherwise the model takes what it announced for done, or does
+ * it a second time. (When the connection is lost, a tool may have run without the page knowing.) */
 export function replyForAgent(reply: { text: string; ending?: Ending; steps?: ToolStep[] }): string {
   const { text, ending, steps = [] } = reply;
   if (ending !== "stopped" && ending !== "failed") return text;
   const calls = steps.map(({ tool, args, status }) => {
-    const path = typeof args.path === "string" ? ` ${args.path.slice(0, 200)}` : "";
+    const path = typeof args.path === "string" ? ` ${JSON.stringify(args.path.slice(0, 200))}` : "";
     return `${tool}${path} (${status === "passed" ? "done" : status})`;
   });
   const note = [
     `[Note from the page: ${ending === "stopped" ? "the user stopped this reply" : "this reply failed"} before its end.`,
-    calls.length ? `Tools it had called: ${calls.join(", ")}.` : "It had called no tool.",
-    "Nothing else that it announced was done.]",
+    calls.length ? `The page saw these tool calls: ${calls.join(", ")}.` : "The page saw no tool call.",
+    "Do not take anything else that it announced for done.]",
   ].join(" ");
   return text ? `${text}\n\n${note}` : note;
 }

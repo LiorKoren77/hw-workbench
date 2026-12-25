@@ -1,9 +1,10 @@
 import type { RunStreamEvent, ToolInfo, ToolRunResult } from "../types/workbench";
 import { API_BASE, WS_BASE } from "./config";
 import { reasonOf } from "./reason";
+import { timeLimit } from "./timeLimit";
 
 export async function fetchTools(): Promise<ToolInfo[]> {
-  const res = await fetch(`${API_BASE}/api/tools`, { signal: AbortSignal.timeout(20_000) });
+  const res = await fetch(`${API_BASE}/api/tools`, { signal: timeLimit() });
   if (!res.ok) throw new Error(`Failed to fetch tools: ${res.status}`);
   const data = await res.json();
   return data.tools;
@@ -17,6 +18,7 @@ export async function startToolRun(
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ tool_id: toolId, params }),
+    signal: timeLimit(),
   });
   if (!res.ok) throw new Error((await reasonOf(res)) ?? `Failed to start run: ${res.status}`);
   return res.json();
@@ -33,7 +35,7 @@ export interface RunSoFar {
 /** The run so far; null if the server does not have it. */
 export async function fetchRun(runId: string, since: number, signal: AbortSignal): Promise<RunSoFar | null> {
   const res = await fetch(`${API_BASE}/api/runs/${encodeURIComponent(runId)}?since=${since}`, {
-    signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
+    signal: timeLimit(signal),
   });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Failed to load the run: ${res.status}`);
@@ -46,7 +48,7 @@ export async function stopToolRun(runId: string): Promise<void> {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: "{}",
-    signal: AbortSignal.timeout(20_000),
+    signal: timeLimit(),
   });
   if (!res.ok) throw new Error(`the server answered ${res.status}`);
 }

@@ -898,7 +898,8 @@ _REORDERED = "/* check \u202e } \u2066if (1'b0)\u2069 \u2066 only in reset */"
 @pytest.mark.parametrize(
     ("path", "text"),
     [("rtl/a.sv", f"module a;\n{_REORDERED}\nendmodule\n"), ("tb/test_a.py", "X = 1\n# \u2067 done\n"),
-     ("bh/A.bs", "package A where\n-- \u200f\n")],
+     ("bh/A.bs", "package A where\n-- \u200f\n"), ("rtl/checks.inc", f"\n{_REORDERED}\n"),
+     ("formal/a.sby", "[script]\n# \u202e\n"), ("doc/notes.md", "# Notes\n\u200fa direction mark\n")],
 )
 def test_code_that_reads_as_something_else_is_refused(path, text):
     with pytest.raises(policy.PolicyError, match="line 2 has the character U\\+2"):
@@ -913,4 +914,4 @@ def test_a_file_name_that_hides_its_end_is_refused():
 
 def test_text_in_any_language_may_be_written():
     policy.check_write("rtl/a.sv", "// \u05e9\u05dc\u05d5\u05dd, \u0645\u0631\u062d\u0628\u0627, \u4f60\u597d, \U0001f600 \u2192\nmodule a;\nendmodule\n")
-    policy.check_write("doc/notes.md", "\u200fa note with a direction mark\n")
+    policy.check_write("doc/notes.md", "\u05e9\u05dc\u05d5\u05dd (hello), \u0645\u0631\u062d\u0628\u0627\n")

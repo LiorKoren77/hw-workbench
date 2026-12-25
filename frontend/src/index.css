@@ -35,7 +35,8 @@ button.top-bar-link { background: none; font: inherit; font-size: 13px; cursor: 
 .run-btn:disabled { opacity: 0.5; cursor: not-allowed; }
 
 .log-console { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden; }
-.log-output { flex: 1; min-height: 0; padding: 10px; font-family: monospace; font-size: 13px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.log-output { flex: 1; min-height: 0; padding: 10px; font-family: monospace; font-size: 13px; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; overflow-anchor: none; /* useFollowEnd does it, also in Safari */ }
+.log-quote { white-space: pre; }
 .run-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 10px; border-bottom: 1px solid #2d333b; }
 .run-bar .tab { font-size: 12px; }
 .run-bar .stop-run { margin-left: auto; color: #f85149; }

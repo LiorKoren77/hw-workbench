@@ -28,7 +28,7 @@ function buildTypedParams(
 
 export interface ToolsPaneProps {
   externalRun?: ExternalRunTrigger | null;
-  /** A run that the user started is over: it may have written files. */
+  /** A run is over: it may have written files. */
   onRunEnded?: () => void;
 }
 
@@ -45,6 +45,8 @@ export function ToolsPane({ externalRun, onRunEnded }: ToolsPaneProps = {}) {
   // The agent has started a run, or the user clicked the #runId badge of one: follow it, and show
   // its tool. But a run of the agent does not take the tool away from a user who is at work in
   // this pane: the rest of what they type would go to the other tool. Its tab has a mark (●).
+  // (tabIndex on the pane: Safari does not give the focus to a button or a list that is clicked,
+  // but to the element around it that can have it.)
   useEffect(() => {
     if (!externalRun) return;
     const { toolId, runId, asked } = externalRun;
@@ -74,7 +76,7 @@ export function ToolsPane({ externalRun, onRunEnded }: ToolsPaneProps = {}) {
   };
 
   return (
-    <section className="pane-section" ref={paneRef}>
+    <section className="pane-section" ref={paneRef} tabIndex={-1}>
       <div className="tab-bar">
         <div className="tabs">
           {tools.map((t) => {

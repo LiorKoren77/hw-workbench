@@ -58,8 +58,8 @@ test("the agent is told that an earlier reply was stopped or failed", async (t) 
   assert.equal(await replyAfter("finished"), plan);
   const stopped = await replyAfter("stopped");
   assert.ok(stopped.startsWith(plan) && /user stopped this reply/.test(stopped), stopped);
-  assert.match(await replyAfter("failed"), /this reply failed before its end\. It had called no tool/);
-  assert.match(await replyAfter("failed after an edit"), /write_file rtl\/a\.sv \(done\)/);
+  assert.match(await replyAfter("failed"), /this reply failed before its end\. The page saw no tool call\./);
+  assert.match(await replyAfter("failed after an edit"), /write_file "rtl\/a\.sv" \(done\)/);
 });
 
 test("a reply whose connection ends without an answer is not shown as a finished one", async (t) => {
@@ -75,6 +75,10 @@ test("a reply whose connection ends without an answer is not shown as a finished
     assert.match(reply, /Error: /, how);
     assert.match(reply, /read_file\s*— not finished/, how);
   }
+  const { messages: sent } = (await ask("Go on.")).body;
+  const replies = sent.filter((m) => m.role === "assistant").map((m) => m.content);
+  assert.equal(replies.length, 2);
+  for (const reply of replies) assert.match(reply, /this reply failed before its end.*read_file \(unfinished\)/);
 });
 
 test("a stopped reply says so, and none of its steps goes on running", async (t) => {
@@ -105,6 +109,21 @@ test("a run in the Tools pane that writes a file updates the open file", async (
   await tools.getByText("Generated rtl/soc_top.sv").waitFor();
 
   assert.ok(await becomes(async () => (await explorer.innerText()).includes("// two RAMs"), 3000), "the explorer still shows the old file");
+});
+
+test("a run of the agent that ends after the reply was stopped updates the explorer", async (t) => {
+  const { fake, ask, stopReply, replyEnded, explorer, folder, file } = await open(t);
+  await folder("rtl").click();
+  const run = fake.addRun("agent1", "verilator_lint");
+  (await ask("lint it")).send(...lintStarted(run.id));
+  await becomes(async () => run.viewerCount > 0, 2000);
+  await stopReply();
+  await replyEnded();
+  await sleep(500); // the page has asked for the files, before the server has ended the run
+  fake.files["rtl/left.sv"] = "// written at the end\n";
+  assert.equal(await file("left.sv").count(), 0);
+  run.finish("failed", "Run cancelled");
+  await explorer.getByText("left.sv").waitFor({ timeout: 3000 });
 });
 
 test("a refused run says which parameter is wrong", async (t) => {
@@ -189,13 +208,14 @@ test("text that reorders the characters around it cannot pass as code in the exp
   // Without the marks it reads: /* check only in reset */ if (1'b0) {. In the file it is one long comment.
   const line = "/* check \u202e } \u2066if (1'b0)\u2069 \u2066 only in reset */";
   const { folder, file, explorer, page } = await open(t, {
-    setup: (f) => Object.assign(f.files, { "rtl/a.sv": `${line}\n  assert (ok);\n`, "rtl/c\u202evs.txt": "plain\n" }),
+    setup: (f) => Object.assign(f.files, { "rtl/a.sv": `${line}\n  assert (ok);\n// \u200e\u200f\u061c\n`, "rtl/c\u202evs.txt": "plain\n" }),
   });
   await folder("rtl").click();
   await file("a.sv").click();
   await explorer.getByText("assert (ok);").waitFor();
   const shown = (await page.locator(".code-text").textContent()) ?? "";
   assert.ok(shown.startsWith("/* check ⟨U+202E⟩ } ⟨U+2066⟩if (1'b0)⟨U+2069⟩ ⟨U+2066⟩ only in reset */"), shown);
+  assert.ok(shown.includes("// ⟨U+200E⟩⟨U+200F⟩⟨U+061C⟩"), shown);
   await explorer.getByText("hidden characters").waitFor();
   await file("c⟨U+202E⟩vs.txt").click(); // the server still gets its real name
   await explorer.getByText("plain").waitFor();
@@ -239,11 +259,14 @@ test("Shift+Enter starts a new line, and the first line keeps its indentation", 
 test("the log keeps the spaces of a line, so that marks stand below what they mark", async (t) => {
   const { fake, page, tool, runButton, tools } = await open(t);
   const [source, mark] = ["    7 |   assign q = d;", "      |          ^"];
+  // Wider than the pane.
+  const long = `    9 |   assign p = ${"d + ".repeat(80)}r;`;
+  const below = `      |${"~".padStart(long.indexOf("r;") - 6)}`;
   await tool("Verilator Lint").click();
   await runButton.click();
-  (await fake.nextRun()).log("%Warning-WIDTHTRUNC: rtl/a.sv:7:12: ...", source, mark);
-  await tools.getByText("^").waitFor();
-  const [q, caret] = await page.evaluate(() => {
+  (await fake.nextRun()).log("%Warning-WIDTHTRUNC: rtl/a.sv:7:12: ...", source, mark, long, below);
+  await tools.getByText("~").waitFor();
+  const [q, caret, r, tilde] = await page.evaluate(() => {
     /** Where on the screen the first `char` of the log's line with `having` is. */
     const xOf = (char: string, having: string) => {
       const walk = document.createTreeWalker(document.querySelector(".log-console")!, NodeFilter.SHOW_TEXT);
@@ -257,10 +280,14 @@ test("the log keeps the spaces of a line, so that marks stand below what they ma
       }
       return -1;
     };
-    return [xOf("q", "assign q"), xOf("^", "^")];
+    return [xOf("q", "assign q"), xOf("^", "^"), xOf("r", "r;"), xOf("~", "~")];
   });
   assert.equal(source.indexOf("q"), mark.indexOf("^"));
   assert.equal(caret, q, "the ^ is not below the q");
+  assert.equal(long.indexOf("r;"), below.indexOf("~"));
+  assert.equal(tilde, r, "in a line wider than the pane, the ~ is not below the r");
+  const message = tools.locator(".log-output > div").first();
+  assert.ok(await message.evaluate((el: HTMLElement) => getComputedStyle(el).whiteSpace !== "pre"), "a message wraps");
 });
 
 test("a run that prints 60,000 lines shows its result soon after it ended", async (t) => {
@@ -365,9 +392,11 @@ test("the page survives a translation by the browser", async (t) => {
 test("Enter that ends an IME composition does not send the message", async (t) => {
   const { fake, chatInput } = await open(t);
   await chatInput.fill("カウンタ");
-  await chatInput.evaluate((el: HTMLElement) =>
-    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", isComposing: true, bubbles: true, cancelable: true })),
-  );
+  await chatInput.evaluate((el: HTMLElement) => {
+    const enter = { key: "Enter", bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent("keydown", { ...enter, isComposing: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { ...enter, keyCode: 229 })); // Safari, after the composition
+  });
   await sleep(300);
   assert.equal(fake.unreadChats, 0, "the message was sent while it was being composed");
   assert.equal(await chatInput.inputValue(), "カウンタ");
@@ -470,6 +499,26 @@ test("scrolled up, the log and the chat stay where they are when more arrives", 
   assert.ok(await becomes(() => atEnd(messages), 1000), "the user's own message is not in view");
 });
 
+test("scrolled up, the log stays where it is when its first lines are dropped", async (t) => {
+  const { fake, tool, runButton, page } = await open(t);
+  await tool("Verilator Lint").click();
+  await runButton.click();
+  const run = await fake.nextRun();
+  run.log(...Array.from({ length: 6000 }, (_, i) => `line ${i}.`));
+  await page.getByText("line 5999.").waitFor();
+  const line = page.getByText("line 3000.");
+  await line.evaluate((el: HTMLElement) => el.scrollIntoView({ block: "start" }));
+  await sleep(200);
+  const before = (await line.boundingBox())?.y;
+  for (const part of [1, 2]) {
+    run.log(...Array.from({ length: 700 }, (_, i) => `part ${part}, ${i}.`));
+    await page.getByText(`[... ${part * 700} earlier lines`).waitFor({ state: "attached" });
+    await sleep(100);
+    const now = (await line.boundingBox())?.y;
+    assert.ok(Math.abs((now ?? NaN) - (before ?? NaN)) < 2, `the line moved from ${before} to ${now}`);
+  }
+});
+
 test("the schema view shows only the blocks of the spec, also after two had the same id", async (t) => {
   const block = (id: string, type: string) => ({ id, type, clock: "clk", role: "slave", bus: "axi", base_addr: null, size: null });
   const spec = (...blocks: object[]) => ({ status: 200, body: { name: "soc", clocks: [], blocks, connections: [] } });
@@ -519,11 +568,17 @@ test("the keyboard stays in the Help dialog, and then goes back to where it was"
 });
 
 test("after a reply, the user can type the next message at once", async (t) => {
-  const { page, ask, chatInput, replyEnded } = await open(t);
+  const { fake, page, ask, chatInput, replyEnded } = await open(t);
   (await ask("first")).end({ type: "message", text: "done" });
   await replyEnded();
   await page.keyboard.type("second");
   assert.equal(await chatInput.inputValue(), "second");
+  // The button that has the focus after a click on it is gone while the reply runs.
+  await page.getByRole("button", { name: "Send" }).click();
+  (await fake.nextChat()).end({ type: "message", text: "done" });
+  await replyEnded();
+  await page.keyboard.type("third");
+  assert.equal(await chatInput.inputValue(), "third");
 });
 
 test("the next message can be written while a reply runs, and Enter does not send or lose it", async (t) => {
@@ -551,4 +606,5 @@ test("the Tools pane recovers from one failed request for the list of tools", as
   const again = tools.getByRole("button", { name: /retry|reload|try again/i });
   if (await again.isVisible()) await again.click();
   assert.ok(await becomes(async () => /2 errors/.test(await tools.innerText()), 8000), `after 8 s: ${(await tools.innerText()).split("\n").at(-1)}`);
+  await tools.getByRole("button", { name: "Verilator Lint" }).waitFor({ timeout: 8000 });
 });

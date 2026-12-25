@@ -553,11 +553,11 @@ _CONTENT_CHECKS = {
 _REORDERING = re.compile("[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 
 
-def _check_reads_as_it_is(rel_path: str, code: str) -> None:
+def _check_reads_as_it_is(rel_path: str, content: str) -> None:
     if found := _REORDERING.search(rel_path):
         where = "its name"
-    elif found := _REORDERING.search(code):
-        where = f"line {code.count(chr(10), 0, found.start()) + 1}"
+    elif found := _REORDERING.search(content):
+        where = f"line {content.count(chr(10), 0, found.start()) + 1}"
     else:
         return
     raise PolicyError(
@@ -571,6 +571,7 @@ def check_write(rel_path: str, content: str) -> None:
     """Raise PolicyError if the agent may not write content to rel_path."""
     check_readable(rel_path)
     check = _CONTENT_CHECKS.get(PurePosixPath(rel_path).suffix.lower())
-    _check_reads_as_it_is(rel_path, content if check else "")
+    # Whatever the file is called: a design can `include any name, and a proof has a .sby file.
+    _check_reads_as_it_is(rel_path, content)
     if check:
         check(rel_path, content)

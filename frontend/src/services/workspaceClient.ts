@@ -1,6 +1,7 @@
 import type { FileNode, SoCSpec } from "../types/workspace";
 import { API_BASE } from "./config";
 import { reasonOf } from "./reason";
+import { timeLimit } from "./timeLimit";
 
 /** A non-2xx answer, with its status. */
 export class HttpError extends Error {
@@ -30,7 +31,7 @@ export function isDefinitive(err: unknown): boolean {
 }
 
 export async function fetchWorkspaceTree(): Promise<FileNode> {
-  const res = await fetch(`${API_BASE}/api/workspace/tree`);
+  const res = await fetch(`${API_BASE}/api/workspace/tree`, { signal: timeLimit() });
   if (!res.ok) throw await failure(res, "the workspace tree");
   return res.json();
 }
@@ -45,7 +46,7 @@ export async function fetchWorkspaceFile(path: string): Promise<string> {
 }
 
 export async function fetchSocSchema(): Promise<SoCSpec> {
-  const res = await fetch(`${API_BASE}/api/workspace/schema`);
+  const res = await fetch(`${API_BASE}/api/workspace/schema`, { signal: timeLimit() });
   if (!res.ok) throw await failure(res, "spec/soc_spec.json");
   return res.json();
 }

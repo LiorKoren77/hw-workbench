@@ -53,7 +53,8 @@ def test_a_new_build_is_seen_at_the_next_visit(tmp_path):
             assert client.get(path).headers["cache-control"] == "no-cache", path
         assert "immutable" in client.get("/assets/app-1a2b.js").headers["cache-control"]
         # A script of the build before: the page must not come in its place, with status 200.
-        assert client.get("/assets/app-0000.js").status_code == 404
+        for path in ("/assets/app-0000.js", "//assets/app-0000.js", "//api/nonexistent", "/%00", "/assets/%00.js"):
+            assert client.get(f"http://testserver{path}").status_code == 404, path
 
 
 def test_no_answer_can_be_shown_in_a_frame_of_another_site():

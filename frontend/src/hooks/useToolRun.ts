@@ -15,9 +15,9 @@ export interface ToolSession {
 const EMPTY_SESSION: ToolSession = { shown: "user" };
 const NEW_RUN: RunView = { runId: null, logs: [], dropped: 0, result: null, state: "running", note: null };
 
-/** onUserRunEnded: a run of the user is over, and may have written files. (The chat says so itself
- * for those of the agent.) */
-export function useToolRun(onUserRunEnded?: () => void) {
+/** onRunEnded: a run is over, and may have written files. Also one of the agent: when the user stops
+ * the reply, the run ends a little later, and the chat no longer hears of it. */
+export function useToolRun(onRunEnded?: () => void) {
   const [sessions, setSessions] = useState<Record<string, ToolSession>>({});
   // What fills each place. Aborted when another run takes the place: its late answers are ignored.
   const feedsRef = useRef<Record<string, { runId: string | null; controller: AbortController }>>({});
@@ -61,11 +61,13 @@ export function useToolRun(onUserRunEnded?: () => void) {
       const feed = feedsRef.current[`agent ${toolId}`];
       if (feed?.runId !== runId || feed.controller.signal.aborted) {
         const { signal, update } = takePlace(toolId, "agent", runId);
-        void followRun(runId, update, signal);
+        void followRun(runId, update, signal).then(() => {
+          if (!signal.aborted) onRunEnded?.();
+        });
       }
       updateSession(toolId, (s) => (asked || !s.user || s.user.state === "ended" ? { ...s, shown: "agent" } : s));
     },
-    [takePlace, updateSession],
+    [takePlace, updateSession, onRunEnded],
   );
 
   const runTool = useCallback(
@@ -76,12 +78,12 @@ export function useToolRun(onUserRunEnded?: () => void) {
         const { run_id } = await startToolRun(toolId, params);
         update((run) => ({ ...run, runId: run_id }));
         if (!signal.aborted) await followRun(run_id, update, signal);
-        if (!signal.aborted) onUserRunEnded?.();
+        if (!signal.aborted) onRunEnded?.();
       } catch (err) {
         update((run) => ({ ...run, logs: [`[error] ${(err as Error).message}`], state: "ended" }));
       }
     },
-    [takePlace, showRun, onUserRunEnded],
+    [takePlace, showRun, onRunEnded],
   );
 
   /** Ask the server to stop the run shown. The run says itself when it has ended. */

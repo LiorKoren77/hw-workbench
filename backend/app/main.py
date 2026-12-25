@@ -59,7 +59,8 @@ def mount_frontend(target_app: FastAPI, dist_dir: str | Path | None) -> bool:
 
     @target_app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        if full_path in {"api", "ws"} or full_path.startswith(("api/", "ws/")):
+        full_path = full_path.lstrip("/")  # "//assets/x" too is below root, not a path of this machine
+        if "\0" in full_path or full_path in {"api", "ws"} or full_path.startswith(("api/", "ws/")):
             raise HTTPException(status_code=404, detail="Not Found")
         if full_path:
             candidate = (root / full_path).resolve()
