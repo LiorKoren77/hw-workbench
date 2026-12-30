@@ -13,7 +13,9 @@ RUN npm run lint && npm test && npm run build
 
 # --- Stage B: Build Verilator (>= 5.036 required by cocotb 2.1) ---
 FROM debian:bookworm-slim AS verilator-builder
+# A tag can move, so the build also compares its commit.
 ARG VERILATOR_VERSION=v5.036
+ARG VERILATOR_COMMIT=eca2b4c9603554a6a4596befd485c3dd4f550769
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     autoconf \
@@ -34,11 +36,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN git clone --depth 1 --branch "${VERILATOR_VERSION}" https://github.com/verilator/verilator.git /src/verilator \
     && cd /src/verilator \
+    && test "$(git rev-parse HEAD)" = "${VERILATOR_COMMIT}" \
     && autoconf \
     && ./configure --prefix=/usr/local \
     && make -j"$(nproc)" \
     && make DESTDIR=/opt/verilator-stage install \
-    && strip /opt/verilator-stage/usr/local/bin/verilator_bin* /opt/verilator-stage/usr/local/bin/verilator_coverage_bin* || true \
+    && { strip /opt/verilator-stage/usr/local/bin/verilator_bin* /opt/verilator-stage/usr/local/bin/verilator_coverage_bin* || true; } \
     && rm -rf /opt/verilator-stage/usr/local/share/man
 
 # --- Stage C: Build Yosys (pinned) and SymbiYosys for formal checks ---
@@ -122,6 +125,9 @@ RUN test "$(uname -m)" = x86_64 || { echo "bsc: only x86_64 is supported"; exit 
     && ! grep -nE '[$]dumpfile *[(] *[^" ]' lib/Verilog/*.v \
     && ! grep -nE '[$]dumpfile *[(] *"[/~.]' lib/Verilog/*.v
 
+# --- uv installs the Python packages; the app does not need it, so it is not in the image ---
+FROM ghcr.io/astral-sh/uv:0.13.13 AS uv
+
 # --- Final runtime image ---
 FROM python:3.12-slim-bookworm AS runtime
 
@@ -144,14 +150,13 @@ COPY --from=yosys-builder /opt/yosys-stage/usr/local /usr/local
 
 # bsc finds its own libraries relative to /opt/bsc/bin, so that directory goes on PATH (a symlink breaks it).
 COPY --from=bsc-fetcher /opt/bsc /opt/bsc
-COPY --from=ghcr.io/astral-sh/uv:latest /uv /usr/local/bin/uv
 
 RUN useradd --create-home --uid 10001 --shell /bin/bash workbench
 
 WORKDIR /app/backend
 
 COPY backend/pyproject.toml backend/uv.lock ./
-RUN uv sync --frozen --no-dev
+RUN --mount=from=uv,source=/uv,target=/usr/local/bin/uv uv sync --frozen --no-dev --no-cache
 
 COPY backend/app ./app
 # Root-owned: the app only reads it, and code running in a simulation cannot change it.
@@ -167,4 +172,5 @@ ENV PATH="/app/backend/.venv/bin:/usr/local/bin:/opt/bsc/bin:${PATH}" \
 USER workbench
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# An open chat or log would keep the old version running until Docker ends it, after 10 seconds.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-graceful-shutdown", "3"]

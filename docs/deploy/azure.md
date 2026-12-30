@@ -67,15 +67,23 @@ All in subscription "Azure subscription 1" (free trial), resource group **`rg-hw
   the image, which is started and tested before it is pushed as `ghcr.io/liorkoren77/hw-workbench:<sha>` and
   `:latest`. The `deploy` job logs in to Azure with OIDC, then runs `deploy/remote-deploy.sh` on the VM
   through `az vm run-command`. The script fetches the deploy files at that commit, writes that commit's image
-  into `compose.yml`, pulls it, restarts and checks `/api/health`.
+  into `compose.yml`, pulls it, restarts and checks `/api/health`. If the new version does not answer, it
+  starts the one before again, and the run fails.
   - Changes to `docs/`, `security/` and the README files only don't trigger it. The agent's prompt and its
     skills are Markdown too, but part of the image, so they do.
   - Runs on `main` wait for each other. An old run that is started again is refused once there is a newer one.
   - "Run workflow" on `main` builds and deploys the newest commit by hand.
 - **By hand on the VM:** `cd ~/hw-workbench/deploy && docker compose pull && docker compose up -d --no-build`
   starts the version that was deployed last (`compose.yml` there names its commit).
-- **Roll back:** on the VM, set `image: ghcr.io/liorkoren77/hw-workbench:<previous sha>` in `compose.yml`
-  and run `docker compose up -d --no-build`, or revert the commit on `main` and let it deploy.
+- **Roll back:** Actions → "Build and deploy" → "Run workflow" on `main`, with the whole id of the commit to
+  go back to. It deploys that commit's image and deploy files (Caddy's too) without a build. The next push to
+  `main` deploys the newest commit again, so revert the bad one there too. Without GitHub: on the VM, set
+  `image: ghcr.io/liorkoren77/hw-workbench:<previous sha>` in `compose.yml` and run
+  `docker compose up -d --no-build`.
+- **Pinned versions:** Caddy (by digest) and the GitHub Actions (by commit) change only by commit. Dependabot
+  opens a pull request for newer ones every week; CI tests it, and merging it deploys it.
+- **During a deploy** visitors' requests wait a few seconds for the new version. An open chat reply or log ends
+  after 3 seconds.
 - **The workspace is inside the image,** so every deploy or restart resets visitors' edits.
 
 ## Costs

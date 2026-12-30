@@ -1,3 +1,10 @@
+# Without a limit, Docker keeps every line that a container ever printed.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "3"
+
 services:
   app:
     image: ghcr.io/liorkoren77/hw-workbench:latest
@@ -9,8 +16,11 @@ services:
     # Caps processes and threads in the container: a fork bomb in a simulation cannot take
     # the VM down.
     pids_limit: 512
+    logging: *logging
+    cap_drop: [ALL]
     security_opt:
       - seccomp=./seccomp-hw-workbench.json
+      - no-new-privileges
     env_file:
       - path: ${APP_ENV_FILE:-/etc/hw-workbench.env}
         required: true
@@ -24,8 +34,14 @@ services:
       AGENT_MAX_SIM_RUNS: "6"
 
   caddy:
-    image: caddy:2-alpine
+    # The very version that CI has tested. Dependabot proposes the newer ones (.github/dependabot.yml).
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
     restart: unless-stopped
+    logging: *logging
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt:
+      - no-new-privileges
     depends_on:
       - app
     ports:

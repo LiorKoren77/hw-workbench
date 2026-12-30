@@ -1,0 +1,16 @@
+# Proposes newer versions of what is pinned by commit or digest, as a pull request, which CI builds and
+# tests. Nothing is merged by itself.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ["*"]
+  # Caddy, in deploy/compose.yml.
+  - package-ecosystem: docker-compose
+    directory: /deploy
+    schedule:
+      interval: weekly

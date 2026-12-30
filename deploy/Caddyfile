@@ -1,7 +1,12 @@
 {$SITE_ADDRESS} {
-	# Public health check for uptime monitoring: reaches the app's /api/health, nothing else.
-	handle /healthz {
-		rewrite * /api/health
+	# Public health check for uptime monitoring: reaches the app's /api/health, nothing else, and
+	# without the query: what a visitor without the login sends is not written to the app's log.
+	@health {
+		method GET
+		path /healthz
+	}
+	handle @health {
+		rewrite * /api/health?
 		reverse_proxy app:8000
 	}
 
@@ -10,7 +15,17 @@
 		basic_auth {
 			{$BASIC_AUTH_USER} {$BASIC_AUTH_HASH}
 		}
-		reverse_proxy app:8000
+		# During a deploy a request waits for the new app instead of failing.
+		reverse_proxy app:8000 {
+			lb_try_duration 15s
+		}
+	}
+
+	# The app does not answer. Plain text, because the page shows it in the chat and the log too.
+	handle_errors 502 503 504 {
+		header Content-Type "text/plain; charset=utf-8"
+		header Cache-Control "no-store"
+		respond "HW Workbench is being restarted, usually for a new version. Try again in a minute." {err.status_code}
 	}
 
 	# A 401 used to have an empty body. Browsers that cannot show the login dialog (LinkedIn's

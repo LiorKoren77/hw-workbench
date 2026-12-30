@@ -124,7 +124,8 @@ seccomp profile from the repo's `main`:
    it prints a bcrypt hash.
 3. Caddy env file, created the same way: `SITE_ADDRESS`, `BASIC_AUTH_USER`, and the hash **in single
    quotes**: `BASIC_AUTH_HASH='$2a$14$...'`.
-4. `docker compose config | grep -cE "OPENAI_API_KEY|BASIC_AUTH_HASH|SITE_ADDRESS"` must print 3.
+4. `docker compose config -q` must print nothing, here and after every later change of an env file. A deploy
+   refuses files that it complains about. Then `docker compose config | grep -cE "OPENAI_API_KEY|BASIC_AUTH_HASH|SITE_ADDRESS"` must print 3.
 5. `docker compose pull && docker compose up -d --no-build`, then check that
    `docker compose logs caddy` shows "certificate obtained successfully".
 

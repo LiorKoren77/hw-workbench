@@ -56,16 +56,19 @@ in to Azure with OIDC (no stored password) and runs `remote-deploy.sh` on the VM
 
 The script:
 
-- fetches this folder's files at the merged commit and writes that commit's image into `compose.yml`,
+- fetches this folder's files at the commit it deploys and writes that commit's image into `compose.yml`,
   in place of `:latest`, which a later build may have moved already;
+- stops with nothing changed if Compose has anything to say about the env files on the VM. It does not
+  print what, because the message can hold a secret: run `docker compose config -q` there;
 - checks the new `Caddyfile` with `caddy validate` before using it, so a broken config is refused with
   nothing changed on the VM;
-- recreates Caddy when the `Caddyfile` changed, and the app when the seccomp profile changed, because a
-  running container keeps the old copy of a replaced mounted file. It compares each file with the
-  version last applied, recorded in `.applied-*.sha256` after success, so a retried deploy still
-  applies it;
+- keeps the files of the version that runs in `.before/`, always recreates the app, and recreates Caddy
+  only when its version or the `Caddyfile` changed (a running container keeps the old copy of a replaced
+  mounted file). Otherwise Caddy goes on running, and visitors' requests wait there for the new app;
 - prints `DEPLOY-OK` only after `/healthz` answers through Caddy on the VM (TLS, Caddy and the app) and
-  the container runs that commit's image. Then it deletes the images of the versions before.
+  the container runs that commit's image. Then it deletes the images of the versions before;
+- if that does not happen within 60 seconds, prints the logs, puts the files of `.before/` back and starts
+  that version again. The deploy still ends with `DEPLOY-FAILED`.
 
 ## Spend guards and uptime
 

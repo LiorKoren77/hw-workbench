@@ -21,6 +21,13 @@ on:
       - "deploy/README.md"
       - "frontend/README.md"
   workflow_dispatch:
+    inputs:
+      commit:
+        description: "To go back: deploy this commit of main again, without a build (all 40 characters). Empty: build and deploy the newest."
+        required: false
+
+# The actions are named by commit, because a tag can be moved to other code. Dependabot proposes the
+# newer versions (.github/dependabot.yml).
 
 # The runs of main go one after the other, each with its deploy, so the newest commit is deployed
 # last. Only one run can wait, a later one takes its place. So a run that somebody starts again waits
@@ -36,11 +43,12 @@ jobs:
   # Code of other people runs here (npm packages, a browser), so this job has no right to publish,
   # and the build job takes nothing from it, no cache either.
   checks:
+    if: ${{ !inputs.commit }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -49,7 +57,7 @@ jobs:
         run: pipx run uv==0.13.13 run --frozen --only-group dev ruff check .
 
       - name: Set up Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
@@ -75,7 +83,7 @@ jobs:
       actions: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -86,12 +94,12 @@ jobs:
         run: scripts/refuse-old-run.sh
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       # Only main publishes: a manual run on another branch must not replace :latest.
       - name: Log in to GitHub Container Registry
         if: github.ref == 'refs/heads/main'
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -100,7 +108,7 @@ jobs:
       # Build into the local Docker store first and test it there, so a broken image is never pushed.
       # The cache is in the registry and not in GitHub's cache: every job on main can write to that one.
       - name: Build image (local)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           load: true
@@ -114,7 +122,7 @@ jobs:
         run: |
           set -o pipefail
           docker run --rm -i --memory 1500m --memory-swap 1500m --pids-limit 512 \
-            --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
+            --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
           grep -qx SMOKE-OK smoke.log
 
@@ -131,7 +139,7 @@ jobs:
         run: |
           set -o pipefail
           docker run --rm --memory 1500m --memory-swap 1500m --pids-limit 512 \
-            --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
+            --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -rs -p no:cacheprovider tests | tee tests.log
           if grep '^SKIPPED' tests.log | grep -v 'no sample fst$'; then
@@ -153,9 +161,12 @@ jobs:
 
   # Deploys to the Azure VM with `az vm run-command`: Azure login is OIDC (no stored password),
   # and nothing inbound is opened on the VM. Skipped until the AZURE_* repository variables exist.
+  # A skipped build is right only when an earlier commit was asked for: its image exists already.
   deploy:
     needs: build
-    if: github.ref == 'refs/heads/main' && vars.AZURE_CLIENT_ID != ''
+    if: >-
+      ${{ !cancelled() && github.ref == 'refs/heads/main' && vars.AZURE_CLIENT_ID != ''
+      && (needs.build.result == 'success' || (inputs.commit && needs.build.result == 'skipped')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -170,7 +181,7 @@ jobs:
       AZURE_VM: vm-hwwb-demo
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
 
@@ -180,8 +191,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: scripts/refuse-old-run.sh
 
+      # Only a commit of main: GitHub also hands out the files of commits that are in a fork.
+      - name: Choose the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ inputs.commit || github.sha }}
+        run: |
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Not a whole commit id."; exit 1; }
+          state="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${COMMIT}...main" --jq .status)"
+          [[ "$state" =~ ^(ahead|identical)$ ]] || { echo "::error::$COMMIT is not a commit of main ($state)."; exit 1; }
+          echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
+
       - name: Log in to Azure (OIDC)
-        uses: azure/login@v2
+        uses: azure/login@514eba5804f0f7e4d1ff10eb33856fe14bc5f3f2 # v2.3.2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
@@ -191,7 +213,7 @@ jobs:
       # visitor can write words of their own into that.
       - name: Deploy on the VM
         run: |
-          script="$(sed "s/__SHA__/${GITHUB_SHA}/" deploy/remote-deploy.sh)"
+          script="$(sed "s/__SHA__/${COMMIT}/" deploy/remote-deploy.sh)"
           output="$(az vm run-command invoke \
             --resource-group "$AZURE_RG" --name "$AZURE_VM" \
             --command-id RunShellScript --scripts "$script" \
