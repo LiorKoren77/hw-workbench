@@ -106,6 +106,14 @@ def test_a_run_of_one_test_says_so(tmp_path):
     assert "no tests ran (no test function is called 'ok')" in none and "ONLY" not in none and "by it" not in none
 
 
+def test_the_summary_names_all_three_coverages(tmp_path):
+    cov = {"lines_found": 10, "line_pct": 90.0, "branches_found": 4, "branch_pct": 75.0,
+           "toggle": {"found": 8, "pct": 62.5}}
+    res = VerilatorSimAdapter()._build_result(
+        "r", 0, DiagnosticList(), {}, "", _tests(tmp_path, '<testcase name="test_ok"/>'), cov, None)
+    assert "90.0% line coverage, 75.0% branch coverage, 62.5% toggle coverage" in res.summary
+
+
 def test_which_tests_cocotb_is_told_to_run():
     """The filter as cocotb uses it, on the full names it gives the tests."""
     names = ["tb.test_ok", "tb.test_other_ok", "tb.test_ok_2", "sub.tb.test_ok", "tb.test_ok/n=1", "tb.x/v=test_ok",

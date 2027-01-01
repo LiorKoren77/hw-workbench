@@ -26,7 +26,7 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 
 1. Run `verilator_sim(tb_dir="tb", coverage=true)` (full suite).
 2. If `status` is "failed" or any test failed, stop. Diagnose with `log_tail`, `diagnostics`, and `waveform_slice` as in normal debugging. Do not add tests until the suite is green.
-3. Record `line_pct`, `branch_pct`, `uncovered`, `uncovered_branches`, and the totals (`uncovered_total`, `uncovered_branches_total`). `toggle`, `expression` and `cover_statements` have the same for signal bits, for the ways a condition can be decided, and for `cover` statements (`found`, `hit`, `pct`, `missed`, `missed_total`). Lists are capped at 200 (50 for these three); if a total exceeds the list length, work through the visible gaps first and re-run to reveal more.
+3. Record `line_pct`, `branch_pct`, `toggle.pct`, `uncovered`, `uncovered_branches`, and the totals (`uncovered_total`, `uncovered_branches_total`). `toggle`, `expression` and `cover_statements` have the same for signal bits, for the ways a condition can be decided, and for `cover` statements (`found`, `hit`, `pct`, `missed`, `missed_total`). Lists are capped at 200 (50 for these three); if a total exceeds the list length, work through the visible gaps first and re-run to reveal more.
 
 ## 3. Gap triage
 
@@ -57,14 +57,14 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 ## 5. Iterate
 
 1. Run the new test alone: `verilator_sim(tb_dir="tb", coverage=true, testcase="<name>")`. Fix it until it passes. Use `log_tail`, `diagnostics`, and `waveform_slice` (the last ~15 time steps of the test that failed, or of the simulation if none did, for up to 12 signals) to see why a condition was not reached.
-2. Run the full suite again. Confirm all tests pass, then compare `line_pct`, `branch_pct`, and the gap lists with the baseline. Confirm the targeted `file:LINE` entries are gone.
+2. Run the full suite again. Confirm all tests pass, then compare `line_pct`, `branch_pct`, `toggle.pct`, and the gap lists with the baseline. Confirm the targeted `file:LINE` entries are gone.
 3. Limit effort to 3 attempts per gap. After that, mark it "needs human input" with what you tried and move on.
 4. Stop when targets are met, the remaining gaps are classified as unreachable or blocked, or further gain is marginal.
 
 ## 6. Final report
 
 Report concisely:
-1. Coverage before and after, for line and branch, and toggle if it was a target (percent and hit/found counts), from the final full-suite run.
+1. Coverage before and after, for line, branch and toggle (percent and hit/found counts), from the final full-suite run.
 2. Tests added, with the scenario and the gaps each one closes.
 3. Remaining gaps, each with `file:line` and its classification (stimulus gap not yet closed, testbench limitation, structurally unreachable, not counted by the tool, needs human input).
 4. Waiver candidates with `file:line` and a justification. Suggest Verilator `coverage_off` / `coverage_on` pragmas or rules in a `.vlt` file, for example `coverage_off -file "rtl/foo.sv" -lines 120-124`. Do not create waiver files unless asked.

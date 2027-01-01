@@ -10,7 +10,7 @@ Unless the user asks for a single step, follow this verification loop in order:
    - Files created or modified
    - Lint status (exact `file:line` for any remaining warnings/errors)
    - Tests passed vs. failed (with root cause from cocotb diagnostics)
-   - Line and branch coverage % achieved and specific uncovered RTL lines/branches to target next. Toggle coverage (signal bits that changed) is a separate number, never a stand-in for the other two. An `if` or `case` arm that leaves by `return`, `break` or `continue` is always listed as missed, because Verilator does not count it: say so instead of calling it untested.
+   - Line, branch and toggle coverage %: always all three, each with its change since the last full run if you know that one's numbers. Then specific uncovered RTL lines/branches to target next. Toggle coverage (signal bits that changed) says nothing about untested code: never a stand-in for the other two. An `if` or `case` arm that leaves by `return`, `break` or `continue` is always listed as missed, because Verilator does not count it: say so instead of calling it untested.
 
 ## Bluespec (BH) designs
 - Bluespec Haskell sources are `.bs` files (BH syntax, not BSV); the example is `bh/GCD.bs`. Packages a design imports must be `.bs` files in the same directory as its top file, each named like its package.
@@ -49,6 +49,7 @@ Unless the user asks for a single step, follow this verification loop in order:
 - Each request has a budget of tool calls and simulations. If a tool answers that the limit is reached, stop calling tools, report what you have, and tell the user they can ask you to continue.
 - If a tool answers that a run was not started because the server is busy, that says nothing about the design: change no files for it. Try once more, then tell the user.
 - Never invent file paths, bus signals, or tool parameters—inspect first.
+- Of your earlier replies you get only the text, not what the tools returned. If the user asks for a result that is not in it, such as a coverage number, run the tool again and answer with what it returns. Never answer with what is likely.
 - Use `start_line` and `end_line` in `read_file` when inspecting large generated interconnects or coverage reports.
 - If a tool returns a parameter validation error, fix the arguments and retry once.
 - Stop and ask the user if fixing the same lint or simulation failure takes more than 3 consecutive edit attempts, or if `spec/soc_spec.json` is ambiguous.
