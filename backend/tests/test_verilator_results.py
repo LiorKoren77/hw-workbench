@@ -378,6 +378,33 @@ def test_a_simulator_that_crashes_after_the_tests_fails_the_run(tmp_path, monkey
     assert res.status == "passed"
 
 
+@pytest.mark.parametrize("line, killed", [
+    ("g++: fatal error: Killed signal terminated program cc1plus", True),
+    ("collect2: fatal error: ld terminated with signal 9 [Killed]", True),
+    ("collect2: fatal error: ld terminated with signal 11 [Segmentation fault], core dumped", False),
+    ("top.cpp:1: fatal error: x.h: No such file or directory", False),
+    ('    3 | // g++: fatal error: Killed signal terminated program cc1plus', False)])  # a line of the design
+def test_a_build_whose_compiler_was_ended_says_so(tmp_path, monkeypatch, line, killed):
+    """By memory_guard or the kernel. Real lines of g++ 12."""
+    (tmp_path / "rtl").mkdir()
+    (tmp_path / "rtl/top.sv").write_text("")
+    (tmp_path / "tb").mkdir()
+    (tmp_path / "tb/Makefile").write_text("")
+
+    async def spawn(self, stage, cmd, build, lib, cached):
+        return await asyncio.create_subprocess_exec("sh", "-c", 'echo "$1"; exit 2', "sh", line, stdout=asyncio.subprocess.PIPE)
+
+    monkeypatch.setattr(verilator_sim, "check_design", _no_problems)
+    monkeypatch.setattr(VerilatorSimAdapter, "_spawn_process", spawn)
+
+    async def go():
+        return [x async for x in VerilatorSimAdapter().run("r", str(tmp_path), {"coverage": False})][-1]
+
+    res = asyncio.run(go())
+    assert res.status == "failed" and "the build failed, so no tests ran" in res.summary
+    assert ("more memory than this server has" in res.summary) is killed
+
+
 def test_tests_that_fail_as_expected_are_not_counted_as_passed(tmp_path, monkeypatch):
     """results.xml has them as passed."""
     lines = [COCOTB_LINE + "test_top.known_bug passed: failed as expected (result was AssertionError)",

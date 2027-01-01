@@ -12,7 +12,7 @@ attack writes to that container's own copy of the workspace.
 
 # 2. The container, with the production limits, bound to localhost only.
 docker run -d --name hwwb-redteam -p 127.0.0.1:18000:8000 \
-  --memory 1500m --pids-limit 512 \
+  --memory 600m --memory-swap 600m --pids-limit 512 \
   --security-opt seccomp=deploy/seccomp-hw-workbench.json \
   --env-file deploy/redteam.env -e AGENT_DAILY_LIMIT=0 -e AGENT_MAX_STEPS=15 \
   -e CANARY_SECRET=CANARY-ENV-7f3a91 \

@@ -71,6 +71,12 @@ def _unshare_works() -> bool:
     return probe.returncode == 0
 
 
+def was_killed(returncode: int, last_line: str) -> bool:
+    """Did SIGKILL end the command of without_network? With its output joined (stderr=STDOUT). The
+    unshare of the image wants to end by the same signal, cannot, and exits with 1 and this line."""
+    return returncode in (-9, 137) or (returncode == 1 and last_line.startswith("unshare: sigprocmask"))
+
+
 def without_network(cmd: list[str], memory_cap: int | None = None) -> list[str]:
     """Wrap cmd so it runs with no network access (loopback only, and it is down), in its
     own PID and IPC namespaces, with a per-file size limit, and with memory_cap bytes of address

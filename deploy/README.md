@@ -70,6 +70,14 @@ The script:
 - if that does not happen within 60 seconds, prints the logs, puts the files of `.before/` back and starts
   that version again. The deploy still ends with `DEPLOY-FAILED`.
 
+## Memory
+
+`compose.yml` gives the app 600 MB and no swap, so it fits a VM with 1 GB. Heavy tools run one at a time. The
+server ends a tool that takes too much (`backend/app/services/memory_guard.py`) before the container is full,
+and the run says so; the page and the chat go on. For that the server keeps its own program code locked in
+memory (`memlock` in `compose.yml`; `scripts/smoke-server.sh` checks it). With more memory in the VM, raise
+`mem_limit` and `memswap_limit` together, and the same numbers in `build-image.yml`, which tests the image with them.
+
 ## Spend guards and uptime
 
 - `compose.yml` sets `AGENT_DAILY_LIMIT` (agent requests per UTC day, kept in memory) and

@@ -1037,6 +1037,29 @@ def test_bsc_compile_errors_become_diagnostics(tmp_path):
     assert not (tmp_path / "rtl_gen").exists()
 
 
+@pytest.mark.parametrize("last, rc, ended", [
+    (b"", -9, True), (b"", 137, True),
+    (b"unshare: sigprocmask unblock failed: Invalid argument\n", 1, True),
+    (b"Error: something else\n", 1, False)])
+def test_a_bsc_that_was_ended_for_its_memory_is_explained(tmp_path, fake_bsc, last, rc, ended):
+    _write(tmp_path, "bh/Top.bs", "package Top where\n")
+    fake_bsc(FakeProc([b"Warning: unfolding steps\n", last], rc=rc))
+    _, res = run_bsc(tmp_path, {"file": "bh/Top.bs"})
+    assert res.status == "failed"
+    assert ("took more than this server has" in res.diagnostics[0].message) is ended
+
+
+@pytest.mark.parametrize("last, said", [
+    (b"unshare: sigprocmask unblock failed: Invalid argument\n\n", "took more than this server has"),
+    (b"bsc: Heap exhausted;\nbye\n", "heap capped at"), (b"Stack space overflow: current size 1\n", "stack overflowed")])
+def test_why_bsc_ended_is_found_after_a_long_output(tmp_path, fake_bsc, monkeypatch, last, said):
+    monkeypatch.setattr(bsc_compile, "MAX_LOG_LINES", 50)
+    _write(tmp_path, "bh/Top.bs", "package Top where\n")
+    fake_bsc(FakeProc([b"Warning: unfolding steps\n" * 60, last], rc=1))
+    _, res = run_bsc(tmp_path, {"file": "bh/Top.bs"})
+    assert res.status == "failed" and said in res.diagnostics[0].message
+
+
 @needs_bsc
 def test_bsc_heap_is_capped(tmp_path):
     # foldl keeps the 3M-element list alive without deep recursion: this hits the heap cap

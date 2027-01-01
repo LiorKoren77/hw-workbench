@@ -74,6 +74,9 @@ RUNTIME_RES = [("error", re.compile(r"^\[.*?\] %(?:Error|Fatal): (.*)$")),
 PLACE_RE = re.compile(r"([^:\s][^:]*):(\d{1,9}): (.*)$")
 # cocotb's rule ignores how the simulator ended, and make then says it.
 SIM_EXIT_RE = re.compile(r"^make(?:\[\d+\])?: \[(?:[^\]]*[ /])?results\.xml\] (.+) \(ignored\)$")
+# g++, or its linker, whose compiler was ended.
+BUILD_KILLED_RE = re.compile(r"[^:\s]+: fatal error: (?:Killed signal terminated program |\S+ terminated with signal 9\b)")
+TOO_MUCH = "(probably because it took more memory than this server has)"
 # results.xml has a test that failed as its author said it would (expect_fail, expect_error, xfail)
 # as passed; only the log tells. It has a line for every test that passed.
 PASSED_RE = re.compile(
@@ -192,7 +195,7 @@ class VerilatorSimAdapter(ToolAdapter):
     ) -> AsyncIterator[str | ToolRunResult]:
         cfg = VerilatorSimParams.model_validate(params)
         # One heavy tool at a time: Verilator's C++ build can take hundreds of MB, and so can
-        # bsc and the formal solvers, in a 1500 MB container shared with uvicorn.
+        # bsc and the formal solvers, in a container shared with uvicorn (see memory_guard).
         async with heavy_tool_slot:
             root = Path(workspace_dir).resolve()
             try:
@@ -326,7 +329,7 @@ class VerilatorSimAdapter(ToolAdapter):
             diagnostics.add(Diagnostic(severity="warning", file=path, message=f"Left out of the simulation: {why}"))
         expected = named = 0
         expected_names: list[str] = []
-        rc, built = 0, False
+        rc, built, killed = 0, False, False
         try:
             # Two steps, so that the simulation can change neither its program nor the compiler's
             # cache, from which other runs take theirs. -o: the second one takes the program as it
@@ -344,6 +347,8 @@ class VerilatorSimAdapter(ToolAdapter):
                         yield line
                         if diag := self._parse_diagnostic(line, by_name) or (build and self._no_target(line)):
                             diagnostics.add(diag)
+                        elif build:
+                            killed = killed or bool(BUILD_KILLED_RE.match(line))
                         elif match := PASSED_RE.match(line):
                             named += 1
                             expected += bool(match.group(2))
@@ -357,6 +362,9 @@ class VerilatorSimAdapter(ToolAdapter):
                 if build:
                     built = rc == 0 and await to_thread_to_the_end(finish_build, stage)
                 if not built:
+                    if killed:  # ccache can have tried again, so only now
+                        diagnostics.add(Diagnostic(severity="error", message=(
+                            f"The C++ compiler did not end normally: Killed {TOO_MUCH}")))
                     break
         except SandboxError as exc:
             yield f"[verilator] ERROR: {exc}"
@@ -524,7 +532,7 @@ class VerilatorSimAdapter(ToolAdapter):
             return Diagnostic(severity="error", file=match.group(1), message=(
                 "$readmem file not found (its name is relative to the testbench's directory)"))
         if match := SIM_EXIT_RE.match(line):
-            why = " (probably because it took more memory than this server has)" if match.group(1) == "Killed" else ""
+            why = f" {TOO_MUCH}" if match.group(1) == "Killed" else ""
             return Diagnostic(severity="error", message=f"The simulator did not end normally: {match.group(1)}{why}")
         match = VERILATOR_DIAG_RE.match(line)
         if not match:

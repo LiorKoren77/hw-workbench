@@ -673,6 +673,25 @@ def test_out_of_memory_is_explained(tmp_path, fake_sby):
     assert res.status == "failed" and "ran out of memory" in res.summary and "768 MB" in res.summary
 
 
+GONE = "engine_0.induction: ##   0:00:04  Unexpected EOF response from solver."
+
+
+@pytest.mark.parametrize("lines, why", [
+    (["aig: finished (returncode=-9)"], "ran out of memory (it took more than this server has)"),
+    ([GONE], "has no result: its solver ended early, most likely because it took more memory than this server has"),
+    # A solver that came to its own cap says so, and sby then misses it too.
+    (["engine_0.induction: std::bad_alloc", GONE], "ran out of memory (capped at 768 MB per process)"),
+    (["aig: finished (returncode=1)"], None),
+    (["prep: note: aig: finished (returncode=-9)"], None)])  # what the design prints
+def test_a_step_that_was_ended_for_its_memory_is_explained(tmp_path, fake_sby, lines, why):
+    """By memory_guard or the kernel, before it came to its own cap."""
+    _counter(tmp_path)
+    fake_sby(FakeProc([_sby(*lines, "DONE (ERROR, rc=16)")], rc=16))
+    _, res = run_formal(tmp_path, {"files": ["rtl/counter.sv"], "top": "counter"})
+    assert res.status == "failed"
+    assert res.summary.startswith(f"Formal check of counter {why} (") if why else "memory" not in res.summary
+
+
 def test_a_time_limit_while_the_design_is_read_is_explained(tmp_path, fake_sby):
     """sby then ends with an error of its own."""
     _counter(tmp_path)

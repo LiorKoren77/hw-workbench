@@ -27,7 +27,7 @@ from app.services.sandbox import to_the_end
 logger = logging.getLogger(__name__)
 
 # One heavy tool run at a time (a bsc compile, a formal check or a simulation): each may
-# use most of its memory cap, and the app container has 1500 MB, shared with uvicorn.
+# use most of the app container's memory, which it shares with uvicorn (see memory_guard).
 heavy_tool_slot = asyncio.Semaphore(1)
 
 _READ_CHUNK = 64 * 1024

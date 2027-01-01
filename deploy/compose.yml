@@ -10,9 +10,13 @@ services:
     image: ghcr.io/liorkoren77/hw-workbench:latest
     build: ..
     restart: unless-stopped
-    mem_limit: 1500m
-    # The same, so none of it is swap: a tool that needs more is ended, and does not make the VM slow.
-    memswap_limit: 1500m
+    # Fits a VM with 1 GB. The server ends a tool that takes too much (app/services/memory_guard.py).
+    mem_limit: 600m
+    # The same, so none of it is swap: that would make the VM slow.
+    memswap_limit: 600m
+    # So that the server can lock its own code in memory (memory_guard.py). The tools cannot.
+    ulimits:
+      memlock: -1
     # Caps processes and threads in the container: a fork bomb in a simulation cannot take
     # the VM down.
     pids_limit: 512

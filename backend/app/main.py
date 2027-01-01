@@ -1,3 +1,5 @@
+import asyncio
+import contextlib
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -13,12 +15,17 @@ from app.api.controller import router as runs_router
 from app.api.workspace_controller import router as workspace_router
 from app.dependencies import ALLOWED_ORIGINS
 from app.registry import registry
+from app.services import memory_guard
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     registry.discover_and_sync()
+    guard = asyncio.create_task(memory_guard.watch())
     yield
+    guard.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await guard
 
 
 class NoFraming:

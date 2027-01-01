@@ -121,7 +121,7 @@ jobs:
         # the step also needs the script's last line.
         run: |
           set -o pipefail
-          docker run --rm -i --memory 1500m --memory-swap 1500m --pids-limit 512 \
+          docker run --rm -i --memory 600m --memory-swap 600m --pids-limit 512 \
             --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             hw-workbench:ci bash -s < scripts/smoke-formal.sh | tee smoke.log
           grep -qx SMOKE-OK smoke.log
@@ -138,7 +138,7 @@ jobs:
         timeout-minutes: 30
         run: |
           set -o pipefail
-          docker run --rm --memory 1500m --memory-swap 1500m --pids-limit 512 \
+          docker run --rm --memory 600m --memory-swap 600m --ulimit memlock=-1 --pids-limit 512 \
             --cap-drop ALL --security-opt no-new-privileges --security-opt "seccomp=${PWD}/deploy/seccomp-hw-workbench.json" \
             -v "${PWD}/backend/tests:/app/backend/tests:ro" -e HWWB_REQUIRE_BSC=1 \
             hw-workbench:ci python -m pytest -q -rs -p no:cacheprovider tests | tee tests.log

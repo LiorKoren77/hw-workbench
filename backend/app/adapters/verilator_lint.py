@@ -14,7 +14,7 @@ from app.adapters.verilator_sim import (
 )
 from app.models import Diagnostic, ToolCapability, ToolRunResult
 from app.services import bsc_sources
-from app.services.hdl_guard import NO_MEMORY_RE, bsc_verilog_lib, verilator_jail
+from app.services.hdl_guard import NO_MEMORY_RE, bsc_verilog_lib, than, verilator_jail
 from app.services.rtl_files import include_dirs, project_of, verilog_files
 from app.services.sandbox import (
     SandboxError,
@@ -121,7 +121,7 @@ class VerilatorLintAdapter(ToolAdapter):
                         )
                     )
                 elif NO_MEMORY_RE.match(line):
-                    no_memory = (f"Lint did not finish: the design needs more than {MEMORY_CAP_BYTES // 2**20} MB. "
+                    no_memory = (f"Lint did not finish: the design needs more {than(line, MEMORY_CAP_BYTES)}. "
                                  "Look for a generate loop, an array or a parameter that is larger than you want.")
                     diagnostics.add(Diagnostic(severity="error", message=no_memory))
                 elif error := error_without_place(line):

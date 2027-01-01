@@ -50,6 +50,7 @@ from app.services.sandbox import (
     spawn_contained,
     to_the_end,
     tool_env,
+    was_killed,
     without_network,
 )
 from app.services.tool_jail import (
@@ -67,8 +68,8 @@ logger = logging.getLogger(__name__)
 
 BUILD_DIR = "build/bsc"
 OUT_DIR = "rtl_gen"
-# bsc raises any -M below its own suggested heap (-H256m) to 256 MB. 512 MB leaves room in
-# the app container's 1500 MB for uvicorn and one simulation.
+# bsc raises any -M below its own suggested heap (-H256m) to 256 MB. Where the container has less
+# than this to spare (compose.yml: mem_limit), memory_guard ends bsc earlier.
 HEAP_CAP = "512m"
 COMPILE_TIMEOUT_S = 120.0
 MAX_DIAGNOSTICS = 50
@@ -79,6 +80,7 @@ MAX_VERILOG_FILES = 64
 MAX_VERILOG_TOTAL = 8 * 1024 * 1024   # all generated .v files of one run
 MAX_LOG_LINES = 2000                  # bsc output kept and streamed; the rest is counted
 MAX_LINE_CHARS = 2000
+NO_HEAP, NO_STACK = "Heap exhausted", "Stack space overflow"  # what bsc says when it stops for them
 
 _PACKAGE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.bs")
 _MODULE_FILE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.v")
@@ -335,7 +337,16 @@ class BscCompileAdapter(ToolAdapter):
         def shown(line: str) -> str:  # with the workspace's name of a file in place of the copy's
             return line.replace(staged, _join(shown_dir, ""))
 
-        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS)
+        # How it ended stands in its last lines, which can be past MAX_LOG_LINES.
+        said: set[str] = set()
+        last = ""
+
+        def on_line(line: str) -> None:
+            nonlocal last
+            last = line if line.strip() else last
+            said.update(text for text in (NO_HEAP, NO_STACK) if text in line)
+
+        out = CappedOutput(MAX_LOG_LINES, MAX_LINE_CHARS, on_line)
         deadline = time.monotonic() + COMPILE_TIMEOUT_S
         try:
             assert proc.stdout is not None
@@ -366,11 +377,15 @@ class BscCompileAdapter(ToolAdapter):
             diagnostics.insert(0, Diagnostic(severity="error", message=(
                 "bsc was not run: this kernel has no Landlock, which keeps bsc from reading or "
                 "writing host files.")))
-        elif any("Heap exhausted" in ln for ln in lines):
+        elif NO_HEAP in said:
             diagnostics.insert(0, Diagnostic(severity="error", message=(
                 f"bsc ran out of memory (heap capped at {HEAP_CAP}B). The design elaborates "
                 "too much: look for a large or unbounded list, loop or recursion.")))
-        elif any("Stack space overflow" in ln for ln in lines):
+        elif was_killed(rc, last):  # by memory_guard or the kernel
+            diagnostics.insert(0, Diagnostic(severity="error", message=(
+                "bsc ran out of memory (it took more than this server has). The design elaborates "
+                "too much: look for a large or unbounded list, loop or recursion.")))
+        elif NO_STACK in said:
             diagnostics.insert(0, Diagnostic(severity="error", message=(
                 "bsc's stack overflowed: look for deep or unbounded recursion during elaboration.")))
         elif rc != 0 and not any(d.severity == "error" for d in diagnostics):

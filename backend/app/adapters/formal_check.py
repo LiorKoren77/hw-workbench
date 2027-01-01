@@ -76,9 +76,9 @@ PROPS = "model/read_props.json"  # the flattened design's properties, and the fl
 # Each. It is parsed in the server's process, one at a time, and takes several times that.
 MAX_READ_BYTES = 16 * 1024 * 1024
 # Address space per process (sby, yosys, the solver, ...), as RLIMIT_AS. The solver is the
-# large one. One solver: 768 + sby's and smtbmc's Python (~100) + uvicorn (~200) < 1500 MB,
-# the container's limit. An smtbmc proof runs two solvers at once: 2 x 512 + ~160 + ~200.
-# Nothing else heavy runs meanwhile: bsc, verilator_sim and this share heavy_tool_slot.
+# large one. An smtbmc proof runs two solvers at once. Nothing else heavy runs meanwhile: bsc,
+# verilator_sim and this share heavy_tool_slot. The container can have less than this
+# (compose.yml: mem_limit): memory_guard then ends the run earlier.
 MEMORY_CAP_BYTES = 768 * 1024 * 1024
 MEMORY_CAP_TWO_SOLVERS = 512 * 1024 * 1024
 # sby, and then reading its trace (trace_table.TIMEOUT_S), fit in ToolAdapter.time_limit_s.
@@ -126,6 +126,10 @@ _FURTHER = {"assertion": "failed", "cover statement": "reached", "propert": "unr
 _ERROR_RE = re.compile(_SBY + r"(?:[\w.]+: )?(?:(\S+?):(\d+): )?ERROR: ?(.*)$")
 _LOC_RE = re.compile(r"(.+):(\d+)\.\d+(?:-\d+\.\d+)?")
 _OUT_OF_MEMORY = ("std::bad_alloc", "St9bad_alloc", "MemoryError", "out of memory", "Cannot allocate memory")
+# A step that memory_guard or the kernel has ended.
+_ENDED_RE = re.compile(_SBY + r"[\w.]+: finished \(returncode=(?:-9|137)\)$")
+# The solver of a step has ended, and nobody says why: in most cases for the same reason.
+_SOLVER_GONE_RE = re.compile(_SBY + r"[\w.]+: ##\s+\S+\s+Unexpected EOF response from solver")
 # Yosys goes on after these: with a free 1-bit wire, with part of the bits, or with the
 # drivers of one signal taken as equal (two `assign`s to z "prove" that both sources match).
 _IMPLICIT_RE = re.compile(_SBY + r"base: (?:(\S+?):(\d+): )?Warning: Identifier `(\S+)")
@@ -308,7 +312,7 @@ class SbyParser:
     def __init__(self) -> None:
         self.res: dict = {"status": None, "rc": None, "failed": [], "reached": [], "unreached": [],
                           "errors": [], "basecase_passed": False, "induction_failed": False,
-                          "out_of_memory": False, "timeout": False, "trace": None, "induction_trace": None,
+                          "out_of_memory": False, "ended": False, "solver_gone": False, "timeout": False, "trace": None, "induction_trace": None,
                           "read": False, "implicit": [], "resized": [], "too_many_guesses": False,
                           "drivers": [],
                           "assume_step": 0, "assume_unsat": False,
@@ -341,6 +345,10 @@ class SbyParser:
         self._in_unreached = False
         if any(s in line for s in _OUT_OF_MEMORY):
             res["out_of_memory"] = True
+        if _ENDED_RE.match(line):
+            res["ended"] = True
+        if _SOLVER_GONE_RE.match(line):
+            res["solver_gone"] = True
         if m := _ASSUME_STEP_RE.match(line):
             if m.group(2):
                 res["assume_unsat"] = True
@@ -717,10 +725,13 @@ def summary_for(res: dict, cfg: FormalCheckParams, rc: int, timed_out: bool,
         return False, f"Formal check of {cfg.top} stopped after its time limit ({how}): no result."
     # Out of memory only explains a run without a verdict: a name such as MemoryError in
     # the design's own output must not hide a PASS or a FAIL.
-    if res["out_of_memory"] and not (verdict and status in ("PASS", "FAIL", "UNKNOWN")):
-        return False, (f"Formal check of {cfg.top} ran out of memory (capped at "
-                       f"{memory_cap(cfg) // 2**20} MB per process) ({how}). Lower depth or "
-                       "make the design smaller.")
+    if not (verdict and status in ("PASS", "FAIL", "UNKNOWN")):
+        why = (f"ran out of memory (capped at {memory_cap(cfg) // 2**20} MB per process)" if res["out_of_memory"]
+               else "ran out of memory (it took more than this server has)" if res["ended"]
+               else "has no result: its solver ended early, most likely because it took more memory than this "
+               "server has" if res["solver_gone"] else None)
+        if why:
+            return False, f"Formal check of {cfg.top} {why} ({how}). Lower depth or make the design smaller."
     if not verdict:
         return False, f"sby did not report a result for {cfg.top} (exit code {rc})."
     if status == "PASS":

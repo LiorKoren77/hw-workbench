@@ -48,7 +48,7 @@ from app.services.tool_jail import jailed, read_beneath, to_thread_to_the_end
 
 PARSE_TIMEOUT_S = 60.0
 # Address space of each Verilator process here. A design of 1 MB takes up to 820 MB as XML; this has
-# the heavy tool slot, so nothing else large runs in the container's 1500 MB.
+# the heavy tool slot, so nothing else large runs. Where the container has less, memory_guard ends it.
 PARSE_MEMORY_BYTES = 1024 * 1024 * 1024
 # What Verilator prints when it has no memory left (not always enough for the readable name), or
 # when the kernel has none and ends it.
@@ -301,6 +301,12 @@ def verilator_files() -> list[Path]:
     return [p for p in (Path("/usr"), Path("/etc/ld.so.cache"), Path(exe).resolve().parents[1]) if p.exists()]
 
 
+def than(said: str, cap: int) -> str:
+    """How much memory was not enough, for a message, from what Verilator said (NO_MEMORY_RE)."""
+    ended = "threw signal 9" in said  # by memory_guard or the kernel, before it reached its cap
+    return "memory than this server has" if ended else f"than {cap // 2**20} MB"
+
+
 async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path, max_bytes: int,
                          stdout: Path | None = None) -> list[str]:
     """Run it in cwd. It can read ro and write mdir, with at most max_bytes for each file. Why
@@ -325,7 +331,7 @@ async def _run_verilator(args: list[str], cwd: Path, ro: list[Path], mdir: Path,
         what = "with its includes and macros put in, it" if stdout else "its parsed form"
         return [f"The design is too large to check: {what} has more than {max_bytes / 2**20:.0f} MiB."]
     if proc.returncode != 0 and NO_MEMORY_RE.search(err.decode(errors="replace")):
-        return [(f"The design is too large to check: Verilator needs more than {PARSE_MEMORY_BYTES // 2**20} MB "
+        return [(f"The design is too large to check: Verilator needs more {than(err.decode(errors='replace'), PARSE_MEMORY_BYTES)} "
                 "for it. Look for a generate loop, an array or a parameter that is larger than you want.")]
     if proc.returncode != 0:
         # From the first error, without the list of all the files it looked for (far indented, and

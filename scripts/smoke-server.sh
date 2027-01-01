@@ -61,5 +61,7 @@ for _ in $(seq 1 30); do
 done
 [ "$status" = passed ] || { ask "$site/api/runs/$run" || true; echo; fail "The lint run ended as '$status'."; }
 
+compose exec -T app grep -qE '^VmLck:\s+[1-9]' /proc/1/status || fail "The server's code is not locked in memory (memory_guard.py)."
+
 echo "health, login, page ($script), tools ($served) and a lint run: ok"
 echo "SMOKE-OK"
