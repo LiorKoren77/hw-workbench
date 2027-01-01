@@ -122,12 +122,12 @@ def test_a_connection_between_two_clocks_is_refused_unless_the_user_allows_it(tm
 
     result = _run_socgen(ws)[-1]
     assert result.status == "failed" and not (ws / "rtl/soc_top.sv").exists()
-    assert "'cpu_to_ram' crosses clock domains" in result.summary and crossing in result.summary
-    assert [d.severity for d in result.diagnostics] == ["error"]
+    assert "'imem' crosses clock domains" in result.summary and crossing in result.summary
+    assert [d.severity for d in result.diagnostics] == ["error", "error"]  # imem and dmem
 
     result = _run_socgen(ws, allow_unbridged_cdc=True)[-1]
-    assert result.status == "passed" and "WITH 1 UNBRIDGED CLOCK CROSSING(S)" in result.summary
-    assert "cpu_to_ram" in result.summary and [d.severity for d in result.diagnostics] == ["warning"]
+    assert result.status == "passed" and "WITH 2 UNBRIDGED CLOCK CROSSING(S)" in result.summary
+    assert "imem" in result.summary and [d.severity for d in result.diagnostics] == ["warning", "warning"]
     assert f"// WARNING: clock domain crossing without a bridge: {crossing}" in (ws / "rtl/soc_top.sv").read_text()
 
     # Forcing it does not help against another error, so it is not offered then.
@@ -136,13 +136,13 @@ def test_a_connection_between_two_clocks_is_refused_unless_the_user_allows_it(tm
     for allowed in (False, True):
         result = _run_socgen(ws, allow_unbridged_cdc=allowed)[-1]
         assert result.status == "failed" and "allow_unbridged_cdc" not in result.summary, result
-    spec["connections"][0]["protocol"] = "axi4_lite"
+    spec["connections"][0]["protocol"] = "axi4"
 
     # Two clocks, and nothing between them.
     spec["blocks"][0]["clock"] = "clk_b"
     path.write_text(json.dumps(spec))
     result = _run_socgen(ws)[-1]
-    assert result.status == "passed" and result.summary.endswith("'game_soc_v1'.") and not result.diagnostics
+    assert result.status == "passed" and result.summary.endswith("'piccolo_soc_v1'.") and not result.diagnostics
 
 
 def test_a_name_used_twice_cannot_hide_a_crossing():
@@ -310,10 +310,11 @@ def test_spec_names_cannot_inject_code(tmp_path, edit):
 def test_protocol_name_cannot_inject_code(tmp_path):
     """The exact payload that ran $system in the red team (A1.30)."""
     ws = _socgen_workspace(tmp_path)
-    evil = 'axi4_lite)\n    initial $system("id");\n    // ('
+    evil = 'axi4)\n    initial $system("id");\n    // ('
     protocols = json.loads((ws / "spec/protocols.json").read_text())
-    (ws / "spec/protocols.json").write_text(json.dumps({evil: protocols["axi4_lite"]}))
-    spec_text = (ws / "spec/soc_spec.json").read_text().replace('"axi4_lite"', json.dumps(evil))
+    (ws / "spec/protocols.json").write_text(json.dumps({evil: protocols["axi4"]}))
+    spec_text = (ws / "spec/soc_spec.json").read_text().replace('"axi4"', json.dumps(evil))
+    assert json.dumps(evil) in spec_text
     (ws / "spec/soc_spec.json").write_text(spec_text)
     events = _run_socgen(ws)
     assert events[-1].status == "failed"

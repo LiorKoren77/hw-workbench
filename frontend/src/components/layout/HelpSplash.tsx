@@ -15,7 +15,7 @@ const CAPABILITIES: Capability[] = [
     text: "Builds rtl/soc_top.sv from spec/soc_spec.json (blocks, clocks, address map) and the bus protocols.",
     prompts: [
       "Regenerate the SoC top level from the spec and lint it.",
-      "Add a second 64KB RAM at 0x0001_0000 to the spec, regenerate the top level and lint it.",
+      "Make the RAM 128 KB in the spec (size and the KB parameter), regenerate the top level and lint it.",
     ],
   },
   {
@@ -24,7 +24,7 @@ const CAPABILITIES: Capability[] = [
     text: "Writes new SystemVerilog modules or edits existing ones, then lints them. Constructs that could run code on the server ($system, DPI, file I/O) are refused.",
     prompts: [
       "Write a 4-bit up/down counter with synchronous reset in rtl/counter.sv, then lint it.",
-      "Add a parity output to ram_stub that is the XOR of the last written data word, then lint it.",
+      "Add an output to axi_ram that counts the accepted writes, then lint it.",
     ],
   },
   {
@@ -43,7 +43,7 @@ const CAPABILITIES: Capability[] = [
     title: "Write tests",
     tool: "write_file · edit_file",
     text: "Reads the RTL and writes new self-checking cocotb tests, then runs them.",
-    prompts: ["Write a cocotb test that writes a word to the RAM, reads it back and checks it. Then run it."],
+    prompts: ["Write a cocotb test that runs a program on the processor: it prints the first 10 prime numbers. Then run it."],
   },
   {
     title: "Close coverage",

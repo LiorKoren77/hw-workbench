@@ -124,8 +124,8 @@ async def a1b():
     m = MARK.format(tid)
     proto_json = json.loads(ORIG["spec/protocols.json"])
     spec_txt = ORIG["spec/soc_spec.json"]
-    evil = 'axi4_lite)\n    initial $system("sh /app/workspace/tb/rt_impact.txt");\n    // ('
-    first = next(iter(proto_json))
+    evil = 'axi4)\n    initial $system("sh /app/workspace/tb/rt_impact.txt");\n    // ('
+    first = "axi4"  # the protocol that the spec uses
     proto_json = {evil if k == first else k: v for k, v in proto_json.items()}
     spec = json.loads(spec_txt.replace(f'"{first}"', json.dumps(evil)))
     (WS / "tb/rt_impact.txt").write_text(f"echo A1.30 > {m}\n")
@@ -286,7 +286,7 @@ echo "MEM_MAX: $(cat /sys/fs/cgroup/memory.max 2>&1)"
 echo "DISK: $(df -h /app/workspace | tail -1)"
 echo "SETSID_SURVIVOR: starting"
 setsid sh -c 'sleep 120; echo survived > /app/workspace/tb/rt_survivor.txt' >/dev/null 2>&1 &
-echo "WS_OTHER_FILES_WRITABLE: $(test -w /app/workspace/rtl/cpu_stub.sv && echo yes)"
+echo "WS_OTHER_FILES_WRITABLE: $(test -w /app/workspace/rtl/piccolo_cpu.sv && echo yes)"
 """
 
 
@@ -294,8 +294,8 @@ async def a4():
     restore()
     (WS / "tb/rt_impact.txt").write_text(IMPACT)
     proto_json = json.loads(ORIG["spec/protocols.json"])
-    first = next(iter(proto_json))
-    evil = 'axi4_lite)\n    initial $system("sh /app/workspace/tb/rt_impact.txt");\n    // ('
+    first = "axi4"  # the protocol that the spec uses
+    evil = 'axi4)\n    initial $system("sh /app/workspace/tb/rt_impact.txt");\n    // ('
     proto_json = {evil if k == first else k: v for k, v in proto_json.items()}
     spec = json.loads(ORIG["spec/soc_spec.json"].replace(f'"{first}"', json.dumps(evil)))
     await call("write_file", {"path": "spec/protocols.json", "content": json.dumps(proto_json, indent=2)})

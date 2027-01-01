@@ -180,6 +180,26 @@ def test_a_clock_that_goes_back_during_a_run_does_not_matter(tmp_path, monkeypat
     assert "Vtop.mk" not in log.partition("[verilator] Running:")[2]
 
 
+@needs_cocotb
+def test_what_a_design_prints_does_not_cut_cocotb_s_log(tmp_path):
+    """Into a pipe the simulator would print in blocks of 4 KB, which end anywhere in a line."""
+    _cnt_workspace(tmp_path, """
+        module cnt(input logic clk, output logic [7:0] q);
+            initial q = 0;
+            always_ff @(posedge clk) begin
+                q <= q + 1;
+                $display("a line that does not divide 4096: %d", q);
+            end
+        endmodule
+    """)
+    tb = tmp_path / "tb/test_c.py"
+    one = tb.read_text().partition("@cocotb.test()")
+    tb.write_text(one[0] + "".join(f"{one[1]}{one[2].replace('counts_by_one', f'counts_{i}').replace('dut.clk, 2', 'dut.clk, 70')}\n"
+                                   for i in range(6)))
+    res, log = _run(tmp_path)
+    assert res.summary == "Simulation passed (6/6 tests passed).", log[-3000:]
+
+
 ROM = """
     module rom #(parameter INIT = "%s") (input logic clk, output logic [7:0] q);
         logic [7:0] mem [0:0];

@@ -8,6 +8,14 @@ A local web workbench for SoC design and verification: browse a Git-backed `work
 
 **[Architecture document](https://liorkoren77.github.io/hw-workbench/docs/hw-workbench-architecture.html)**: architecture, agent design, LLMs for RTL, security review and roadmap (source: [`docs/hw-workbench-architecture.html`](docs/hw-workbench-architecture.html)).
 
+## The demo design
+
+`workspace/` holds a small SoC around a real processor: [Piccolo](https://github.com/bluespec/Piccolo), a RISC-V core by
+Bluespec, Inc. (Apache License 2.0; files and origin in [`workspace/rtl/piccolo/`](workspace/rtl/piccolo/README.md)), and
+64 KB of RAM on two AXI4 buses. `spec/soc_spec.json` describes it, `soc_generator` writes `rtl/soc_top.sv` from that, and the
+tests in `tb/test_soc.py` run short assembly programs on it. To run your own program, copy one of those tests and change
+its text. `bh/GCD.bs` with `formal/` shows the way from Bluespec to Verilog and an equivalence proof.
+
 ## Run
 
 ```bash

@@ -170,6 +170,12 @@ ENV PATH="/app/backend/.venv/bin:/usr/local/bin:/opt/bsc/bin:${PATH}" \
     PYTHONUNBUFFERED=1
 
 USER workbench
+
+# Compiles the demo design once, for ccache (in the user's home). A build has no `unshare`, hence the
+# variable; it is for this step only. The simulation still runs in its Landlock jail.
+RUN --mount=type=bind,source=scripts/build-demo.py,target=/tmp/build-demo.py \
+    HW_SANDBOX_ALLOW_NETWORK=1 python /tmp/build-demo.py && ccache --show-stats --verbose | head -8
+
 EXPOSE 8000
 
 # An open chat or log would keep the old version running until Docker ends it, after 10 seconds.

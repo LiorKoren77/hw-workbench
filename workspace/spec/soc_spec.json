@@ -1,5 +1,5 @@
 {
-  "name": "game_soc_v1",
+  "name": "piccolo_soc_v1",
   "clocks": [
     { "name": "clk_sys", "freq_mhz": 100 }
   ],
@@ -7,36 +7,47 @@
     {
       "id": "cpu_0",
       "type": "cpu",
-      "module": "cpu_stub",
+      "module": "piccolo_cpu",
       "clock": "clk_sys",
       "role": "master",
       "bus": "axi_main",
       "interfaces": [
-        { "name": "m_axi", "protocol": "axi4_lite", "role": "master", "prefix": "m_axi_" }
+        { "name": "imem", "protocol": "axi4", "role": "master", "prefix": "imem_" },
+        { "name": "dmem", "protocol": "axi4", "role": "master", "prefix": "dmem_" }
       ]
     },
     {
       "id": "ram_0",
       "type": "ram",
-      "module": "ram_stub",
+      "module": "axi_ram",
       "clock": "clk_sys",
       "role": "slave",
       "bus": "axi_main",
-      "base_addr": "0x0000_0000",
+      "base_addr": "0x8000_0000",
       "size": "64KB",
+      "parameters": { "KB": 64 },
       "interfaces": [
-        { "name": "s_axi", "protocol": "axi4_lite", "role": "slave", "prefix": "s_axi_" }
+        { "name": "s_imem", "protocol": "axi4", "role": "slave", "prefix": "s_imem_" },
+        { "name": "s_dmem", "protocol": "axi4", "role": "slave", "prefix": "s_dmem_" }
       ]
     }
   ],
   "connections": [
     {
-      "name": "cpu_to_ram",
-      "protocol": "axi4_lite",
+      "name": "imem",
+      "protocol": "axi4",
       "from_block": "cpu_0",
-      "from_if": "m_axi",
+      "from_if": "imem",
       "to_block": "ram_0",
-      "to_if": "s_axi"
+      "to_if": "s_imem"
+    },
+    {
+      "name": "dmem",
+      "protocol": "axi4",
+      "from_block": "cpu_0",
+      "from_if": "dmem",
+      "to_block": "ram_0",
+      "to_if": "s_dmem"
     }
   ]
 }

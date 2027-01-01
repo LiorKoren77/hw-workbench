@@ -111,24 +111,41 @@ def test_parsed_design_shows_unsafe_calls(tmp_path, body):
 
 
 def _workspace(tmp_path: Path, top_body: str = "") -> tuple[Path, Path]:
+    """A small design of two files, with top_body in its top module."""
     ws = tmp_path / "ws"
-    shutil.copytree(REPO / "workspace" / "rtl", ws / "rtl", ignore=shutil.ignore_patterns("functions"))
-    (ws / "tb").mkdir()
-    if top_body:
-        top = ws / "rtl" / "soc_top.sv"
-        top.write_text(top.read_text().replace("endmodule", top_body + "\nendmodule", 1))
+    for directory in ("rtl/parts", "tb"):
+        (ws / directory).mkdir(parents=True)
+    (ws / "rtl/parts/inv.v").write_text("module inv (input a, output y);\n  assign y = ~a;\nendmodule\n")
+    (ws / "rtl/soc_top.sv").write_text(
+        f"module soc_top (input logic a, output logic y);\n  inv u_inv (.a, .y);\n{top_body}\nendmodule\n")
     return ws, ws / "tb"
 
 
+def _rtl(ws: Path) -> list[Path]:
+    return sorted(p for p in (ws / "rtl").rglob("*") if p.suffix in (".sv", ".v"))
+
+
 def _check(ws: Path, tb: Path) -> list[str]:
-    return asyncio.run(check_design(ws, tb, sorted((ws / "rtl").glob("*.sv"))))
+    return asyncio.run(check_design(ws, tb, _rtl(ws)))
 
 
 @needs_verilator
 @pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
-def test_check_design_passes_the_workspace_rtl(tmp_path):
+def test_check_design_passes_a_plain_design(tmp_path):
     ws, tb = _workspace(tmp_path)
     assert _check(ws, tb) == []
+
+
+@needs_verilator
+@pytest.mark.skipif(not _sandbox_usable(), reason="no network sandbox here")
+@pytest.mark.skipif(hdl_guard.bsc_verilog_lib() is None, reason="bsc not installed")
+def test_check_design_passes_the_demo_design(tmp_path):
+    """Piccolo is bsc's output, so it takes modules from bsc's library."""
+    ws = tmp_path / "ws"
+    shutil.copytree(REPO / "workspace" / "rtl", ws / "rtl")
+    (ws / "tb").mkdir()
+    assert len(_rtl(ws)) == 12
+    assert asyncio.run(check_design(ws, ws / "tb", _rtl(ws), [hdl_guard.bsc_verilog_lib()])) == []
 
 
 @needs_verilator
@@ -705,7 +722,7 @@ def test_check_design_searches_lib_dirs_and_refuses_an_untrusted_one(tmp_path):
     assert "does not parse" in _check(ws, tb)[0]
     # With it, the module is found, and read from outside the workspace: refused, since
     # only bsc's own library directory is trusted.
-    sources = sorted((ws / "rtl").glob("*.sv"))
+    sources = _rtl(ws)
     problems = asyncio.run(check_design(ws, tb, sources, [lib]))
     assert any("outside the workspace" in p and "Lib0.v" in p for p in problems), problems
 
@@ -758,6 +775,7 @@ def test_sim_builds_exactly_what_the_guard_checked(tmp_path, monkeypatch):
     assert run_dir.parent == ws / "build/sim" and not run_dir.exists()
     rules = [ln for ln in BSC_WARNINGS_OFF.read_text().splitlines() if ln and not ln.startswith("//")]
     assert rules[0] == "`verilator_config"
+    rules.remove('coverage_off -file "/*/lib/Verilog/*.v"')  # bsc's library only, not its output
     assert all(re.fullmatch(r'lint_off (-rule [A-Z]+ )?-file "(/\*/|(?=rtl_gen))(rtl_gen|lib/Verilog)/\*\.v"', ln)
                for ln in rules[1:])
     assert f"BSC_VERILOG_LIB={lib}" in seen["cmd"]
@@ -854,6 +872,11 @@ def _lint_cmd(tmp_path, monkeypatch, params):
     ("    1 | // terminate called after throwing an instance of 'std::bad_alloc'", False)])
 def test_how_verilator_says_that_it_has_no_memory(line, no_memory):
     assert bool(hdl_guard.NO_MEMORY_RE.search(f"%Warning-X: a\n{line}\n")) is no_memory
+
+
+def test_a_verilator_that_was_ended_did_not_reach_its_cap():
+    assert hdl_guard.than("%Error: Verilator threw signal 9. Suggest", 512 * 2**20) == "memory than this server has"
+    assert hdl_guard.than("terminate called after throwing an instance of 'std::bad_alloc'", 512 * 2**20) == "than 512 MB"
 
 
 @needs_verilator

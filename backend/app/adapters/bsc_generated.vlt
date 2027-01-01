@@ -21,6 +21,8 @@ lint_off -file "/*/lib/Verilog/*.v"
 // as in hardware. UNOPTFLAT is left on: it can be a real loop, closed by hand-written RTL.
 lint_off -rule INITIALDLY -file "/*/lib/Verilog/*.v"
 lint_off -rule MULTIDRIVEN -file "/*/lib/Verilog/*.v"
+// Nobody here writes tests for bsc's library, so its lines do not count in the coverage.
+coverage_off -file "/*/lib/Verilog/*.v"
 // For a lint of several modules of one package, where none is the top of the others. A
 // simulation names its top.
 lint_off -rule MULTITOP -file "rtl_gen/*.v"

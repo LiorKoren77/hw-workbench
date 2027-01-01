@@ -21,3 +21,7 @@ static FILE* in_tmpdir() {
 #undef tmpfile64
 extern "C" FILE* tmpfile() { return in_tmpdir(); }
 extern "C" FILE* tmpfile64() { return in_tmpdir(); }
+
+// What a design prints goes out line by line. In blocks of 4 KB, as into any pipe, half a line of it can
+// stand in front of a line of cocotb's log, and the result of that test is then not recognised.
+__attribute__((constructor)) static void print_by_line() { setvbuf(stdout, nullptr, _IOLBF, 0); }
