@@ -54,7 +54,6 @@ def take():
 def cgroup(tmp_path, monkeypatch):
     monkeypatch.setattr(memory_guard, "CGROUP", tmp_path)
     monkeypatch.setattr(memory_guard, "INTERVAL_S", 0.02)
-    monkeypatch.setattr(memory_guard, "keep_own_code", lambda: None)  # not for pytest
 
     def write(limit: str, anon: int, shmem: int = 0) -> None:
         (tmp_path / "memory.max").write_text(f"{limit}\n")

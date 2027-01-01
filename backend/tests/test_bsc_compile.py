@@ -519,6 +519,7 @@ def test_bsc_landlock_wrapper_fails_closed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(landlock_exec.ctypes, "CDLL", NoLandlock)
     monkeypatch.setattr(landlock_exec.os, "execvp", lambda *a: marker.write_text("x"))
+    monkeypatch.setattr(landlock_exec, "end_first", lambda: None)  # it would mark pytest itself
     with pytest.raises(SystemExit) as exc:
         landlock_exec.main(["--rw", str(tmp_path), "--", "touch", str(marker)])
     assert exc.value.code == landlock_exec.LANDLOCK_UNAVAILABLE
@@ -1061,9 +1062,11 @@ def test_why_bsc_ended_is_found_after_a_long_output(tmp_path, fake_bsc, monkeypa
 
 
 @needs_bsc
-def test_bsc_heap_is_capped(tmp_path):
+def test_bsc_heap_is_capped(tmp_path, monkeypatch):
     # foldl keeps the 3M-element list alive without deep recursion: this hits the heap cap
-    # (bsc reports the 512 MB maximum), not the stack limit.
+    # (bsc reports the maximum), not the stack limit. With the real cap, bsc and pytest together
+    # can reach the container's limit first.
+    monkeypatch.setattr(bsc_compile, "HEAP_CAP", "300m")
     _write(tmp_path, "bh/Big.bs", """
         package Big where
 
@@ -1084,8 +1087,8 @@ def test_bsc_heap_is_capped(tmp_path):
     """)
     out, res = run_bsc(tmp_path, {"file": "bh/Big.bs"})
     assert res.status == "failed"
-    assert "ran out of memory" in res.diagnostics[0].message, res
-    assert any("512 MB" in str(x) for x in out)
+    assert "heap capped at 300mB" in res.diagnostics[0].message, res
+    assert any("300 MB" in str(x) for x in out)
 
 
 @needs_bsc
