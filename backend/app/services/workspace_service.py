@@ -1,10 +1,13 @@
 import json
 import os
+import re
+from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
 
 from app.models import FileNode, SoCSpec
-from app.services.tool_jail import is_temporary, read_beneath, write_beneath
+from app.services.cocotb_tests import change_test, list_tests
+from app.services.tool_jail import cut, is_temporary, read_beneath, write_beneath
 
 IGNORED_DIRS = {".git", "__pycache__", "build", "node_modules", ".venv"}
 ALLOWED_WRITE_EXTENSIONS = {".sv", ".svh", ".v", ".vh", ".bs", ".py", ".json", ".md", ".txt"}
@@ -46,6 +49,67 @@ def _replace_shown(raw: str, start: int, old_text: str, new_text: str) -> str:
     if crlf and crlf[here]:
         new_text = new_text.replace("\n", "\r\n")
     return raw[:in_raw(start)] + new_text + raw[in_raw(start + len(old_text)):]
+
+
+_NUMBERED = re.compile(r"(\d+):(?: |$)")  # how read_file starts each line
+
+
+def _numbers(text: str) -> list[int]:
+    """read_file's line numbers, if text was copied with them: on every line, each one more than the
+    last. (Arms of a case statement can look like that too, so the caller compares the place.)"""
+    found = [_NUMBERED.match(line) for line in text.strip("\n").split("\n")]
+    numbers = [int(m[1]) for m in found if m]
+    return numbers if len(numbers) == len(found) and numbers == list(range(numbers[0], numbers[0] + len(numbers))) else []
+
+
+def _without_numbers(text: str) -> str:
+    return "\n".join(_NUMBERED.sub("", line, count=1) for line in text.split("\n"))
+
+
+def _find_lines(content: str, wanted: str) -> list[tuple[int, int]]:
+    """Where the whole lines of wanted are in content, as (start, end), whatever spaces a line ends with."""
+    lines = content.split("\n")
+    bare = "\n" + "\n".join(line.rstrip() for line in lines) + "\n"
+    want = "\n" + "\n".join(line.rstrip() for line in wanted.removesuffix("\n").split("\n")) + "\n"
+    if not want.strip():
+        return []
+    starts = [0]
+    for line in lines:
+        starts.append(starts[-1] + len(line) + 1)
+    found, at, count = [], bare.find(want), want.count("\n") - 1
+    while at >= 0 and len(found) < 2:
+        first = bare.count("\n", 0, at)
+        found.append((starts[first], starts[first + count] - 1))
+        at = bare.find(want, at + 1)
+    return found
+
+
+def _lines_at(content: str, number: int, wanted: str) -> list[tuple[int, int]]:
+    """The same for lines copied with their numbers: only the place that the first number names."""
+    lines, want = content.split("\n"), wanted.split("\n")
+    here = lines[number - 1:number - 1 + len(want)] if number else []
+    if [line.rstrip() for line in here] != [line.rstrip() for line in want]:
+        return []
+    start = sum(len(line) + 1 for line in lines[:number - 1])
+    return [(start, start + sum(len(line) + 1 for line in here) - 1)]
+
+
+def _nearest(content: str, wanted: str) -> str:
+    """For a text that is not in content: where most of its lines are, and the first that differs."""
+    lines, want = text_lines(content), wanted.strip("\n").split("\n")
+    places: dict[str, list[int]] = {}
+    for i, line in enumerate(lines):
+        places.setdefault(line.strip(), []).append(i)
+    votes = Counter(at - i for i, line in enumerate(want) if line.strip() for at in places.get(line.strip(), [])[:50])
+    if not votes:
+        return "No line of it is in the file."
+    shift = max(votes, key=lambda s: (votes[s], -s))
+    for i, line in enumerate(want):
+        have = lines[i + shift] if 0 <= i + shift < len(lines) else ""
+        if have.rstrip() != line.rstrip():
+            return (f"The nearest text starts at line {max(shift, 0) + 1}. Line {max(i + shift, 0) + 1} of the file is "
+                    f"{cut(have, 200)!r}, and old_text has {cut(line, 200)!r}.")
+    return f"The nearest text starts at line {shift + 1}."
 
 
 class WorkspaceService:
@@ -168,10 +232,23 @@ class WorkspaceService:
         if old_text not in content:  # it is there as read_file shows it, or with the file's own line ends
             old_text = old_text.replace("\r\n", "\n")
         start = content.find(old_text)
-        if start < 0:
-            raise ValueError(
-                "old_text was not found verbatim. Call read_file first and match whitespace/lines exactly."
-            )
+        if start < 0:  # copied with the line numbers, or without the spaces at the end of a line
+            bare, numbers = old_text, []
+            found = _find_lines(content, bare)
+            if not found and (numbers := _numbers(old_text)):
+                bare = _without_numbers(old_text.strip("\n"))  # an empty line of the file has its number
+                found = _lines_at(content, numbers[0], bare)
+            if not found:
+                raise ValueError(
+                    f"old_text was not found in {rel_path}. {_nearest(content, bare)} Nothing was changed. Read that "
+                    "place with read_file and try again; for a whole cocotb test, use write_test.")
+            if len(found) > 1:
+                raise ValueError(f"old_text is not unique: it matches at line {_line_of(content, found[0][0])} and at line "
+                                 f"{_line_of(content, found[1][0])}. Include a few surrounding context lines to make it unique.")
+            if numbers and _numbers(new_text)[:1] == numbers[:1]:
+                new_text = _without_numbers(new_text)
+            start, end = found[0]
+            old_text = content[start:end + (old_text.endswith("\n") and end < len(content))]
         # From the next character on, so that a match which overlaps the first one counts too.
         again = content.find(old_text, start + 1)
         if again >= 0:
@@ -180,7 +257,24 @@ class WorkspaceService:
                 f"{_line_of(content, again)}. Include a few surrounding context lines to make it unique."
             )
 
+        return self._put_edited(target, _replace_shown(raw, start, old_text, new_text), check)
+
+    def write_test(self, rel_path: str, name: str, code: str, check: WriteCheck | None = None) -> dict:
+        """Put code in the place of the cocotb test called name, add it if there is none, delete the test if code is empty."""
+        target = self._resolve_writable_path(rel_path)
+        if target.suffix != ".py":
+            raise ValueError(f"{rel_path} is not a Python file: use edit_file.")
+        if not target.is_file():
+            raise FileNotFoundError(f"File not found: {rel_path}")
+        raw = self._read_raw(rel_path, errors="strict")
+        code = code.replace("\r\n", "\n")
+        if _numbers(code):
+            code = _without_numbers(code)
+        action, start, old_text, new_text = change_test(raw.replace("\r\n", "\n"), name, code)
         updated = _replace_shown(raw, start, old_text, new_text)
+        return {"action": action, **self._put_edited(target, updated, check), "tests": list_tests(updated.replace("\r\n", "\n"))}
+
+    def _put_edited(self, target: Path, updated: str, check: WriteCheck | None) -> dict:
         self._check_size(target, updated)
         if check:
             check(target.relative_to(self._root).as_posix(), updated)

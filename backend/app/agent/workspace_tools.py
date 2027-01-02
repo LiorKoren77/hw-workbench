@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.agent import policy, skills
 from app.agent.specs import ToolSpec, spec_from_model
 from app.models import FileNode
+from app.services.cocotb_tests import list_tests, names_lost
 from app.services.workspace_service import WorkspaceService, text_lines
 
 MAX_READ_CHARS = 12000
@@ -43,6 +44,14 @@ class EditFileArgs(_Args):
     path: str = Field(description="Relative file path, e.g. 'rtl/top.sv'")
     old_text: str = Field(description="Exact existing text block (no line numbers)")
     new_text: str = Field(description="Replacement text block")
+
+
+class WriteTestArgs(_Args):
+    path: str = Field(description="Relative path of the cocotb file, e.g. 'tb/test_soc.py'")
+    name: str = Field(max_length=100, description="Name of the test, e.g. 'test_fibonacci'")
+    code: str = Field(description=(
+        "The whole test, from its @cocotb.test() line to its last line (no line numbers); empty to delete the test"
+    ))
 
 
 class WriteFileArgs(_Args):
@@ -161,6 +170,8 @@ def _read_file(args: ReadFileArgs, ws: WorkspaceService) -> dict[str, Any]:
         "truncated": truncated,
         "content": content,
     }
+    if rel.endswith(".py") and (tests := list_tests("\n".join(lines))):
+        result["tests"] = tests
     if truncated:
         result["note"] = f"Output cut at line {last}; call read_file with start_line={last + 1} to continue."
     return result
@@ -183,11 +194,38 @@ def _with_generated_note(result: dict[str, Any], content: str) -> dict[str, Any]
 
 
 def _edit_file(args: EditFileArgs, ws: WorkspaceService) -> dict[str, Any]:
+    policy.check_readable(ws.resolve_rel(args.path))  # a refusal quotes the file
     info = ws.edit_file(args.path, args.old_text, args.new_text, check=policy.check_write)
     return _with_generated_note({"ok": True, "action": "edited", **info}, ws.read_file(info["path"]))
 
 
+def _write_test(args: WriteTestArgs, ws: WorkspaceService) -> dict[str, Any]:
+    policy.check_readable(ws.resolve_rel(args.path))
+    return {"ok": True, **ws.write_test(args.path, args.name, args.code, check=policy.check_write)}
+
+
+REWRITE_LINES = 50  # write_file may always replace a file up to this length
+
+
+def _refuse_to_lose_most_of(rel: str, old: str, new: str) -> None:
+    """A model that wants to add something to a long file sometimes writes only the part that it has read:
+    seen with the demo's testbench, of which 88 of 482 lines were left, without its helpers."""
+    had, has = len(text_lines(old)), len(text_lines(new))
+    lost = names_lost(old, new) if rel.endswith(".py") else []
+    if had > REWRITE_LINES and (lost or has < had / 2):
+        raise ValueError(
+            f"{rel} has {had} lines, and write_file would put your {has} lines in the place of all of them"
+            + (f", without {', '.join(lost)}" if lost else "")
+            + ". Nothing was changed. Use write_test to add or change a cocotb test, and edit_file for everything else.")
+
+
 def _write_file(args: WriteFileArgs, ws: WorkspaceService) -> dict[str, Any]:
+    policy.check_readable(rel := ws.resolve_rel(args.path))
+    try:
+        old = ws.read_file(rel)
+    except (FileNotFoundError, ValueError):  # a new file, or one that is not text
+        old = ""
+    _refuse_to_lose_most_of(rel, old, args.content)
     info = ws.write_file(args.path, args.content, check=policy.check_write)
     return _with_generated_note({"ok": True, "action": "written", **info}, args.content)
 
@@ -223,9 +261,16 @@ WORKSPACE_TOOLS: dict[str, WorkspaceTool] = {
         EditFileArgs,
         _edit_file,
     ),
+    "write_test": WorkspaceTool(
+        "Add, replace or delete one whole cocotb test in an existing Python file, by its name. A test that is not "
+        "there yet is added after the last one. The answer lists the tests that are in the file now.",
+        WriteTestArgs,
+        _write_test,
+    ),
     "write_file": WorkspaceTool(
         "Create a new file (e.g. a new .sv module or cocotb test_*.py) or completely rewrite "
-        "a small file inside workspace/.",
+        "a small file inside workspace/. Everything that was in the file is gone then: to add to a file, use "
+        "write_test or edit_file.",
         WriteFileArgs,
         _write_file,
     ),

@@ -5,7 +5,8 @@ Each test is a program in assembly. To try one of your own, copy test_fibonacci 
   * The program is put at 0x8000_0000 and starts there; the RAM has 64 KB.
   * `sw x, 0(s0)` prints a number: run_program sets s0 to the address 0xC000_0000, and returns
     all the numbers printed.
-  * `done` ends the program. Without it the test fails after max_cycles.
+  * `done` ends the program, also as a place to jump to (`beqz a2, done`). A program that does not
+    get there fails after max_cycles.
   * assemble() at the end of this file knows the RV32IM instructions, labels, .word and the usual
     short forms (li, la, mv, j, call, ret, beqz, ...). Comments start with #.
 
@@ -203,10 +204,11 @@ async def run_program(dut, source, max_cycles=10000):
             break
     for _ in range(20):  # for the response to the last write
         await monitor.sample()
-    if monitor.writes["dmem"]:
+    if monitor.done and monitor.writes["dmem"]:
         monitor.errors.append("dmem: a write without a response")
     assert not monitor.errors, "\n".join(monitor.errors[:10])
-    assert monitor.done, f"The program did not end within {max_cycles} cycles; printed so far: {monitor.printed[:20]}"
+    assert monitor.done, (f"The program did not get to `done` within {max_cycles} cycles; "
+                          f"printed so far: {monitor.printed[:20]}")
     return monitor.printed
 
 
@@ -389,7 +391,7 @@ def word(v):
 
 def assemble(source, base=RAM):
     """The program as a list of 32-bit words. An error names the line."""
-    labels, steps = {}, []
+    labels, steps, end = {}, [], {}
     for number, line in enumerate(source.splitlines(), 1):
         text = line.split("#")[0].strip()
         try:
@@ -401,6 +403,8 @@ def assemble(source, base=RAM):
             if not text:
                 continue
             op, *rest = text.split(maxsplit=1)
+            if op == "done":
+                end = {"done": base + 4 * len(steps)}  # a label too, if there is no other of that name
             args = [a.strip() for a in rest[0].split(",")] if rest else []
             if op == ".word" and args:
                 steps += [(number, text, op, [a]) for a in args]
@@ -412,7 +416,7 @@ def assemble(source, base=RAM):
                 steps += [(number, text, *step) for step in expand(op, args)]
         except ValueError as exc:
             raise ValueError(f"line {number}: cannot read '{text}' ({exc})") from None
-    words = []
+    words, labels = [], end | labels
     for number, text, op, args in steps:
         try:
             words.append(encode(op, args, base + 4 * len(words), labels))

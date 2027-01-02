@@ -7,7 +7,7 @@ import { chatRequest, historyNote, replyForAgent, type Ending, type ToolStep } f
 // bsc_compile writes rtl_gen/<module>.v. The tree is also re-fetched once when a reply
 // ends, if a tool started after the last re-fetch: files other tools leave
 // (verilator_sim's dump.fst, ...), failed runs, and runs stopped before their end.
-const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "soc_generator", "bsc_compile"]);
+const FILE_MUTATING_TOOLS = new Set(["edit_file", "write_file", "write_test", "soc_generator", "bsc_compile"]);
 
 const STEP_ICONS = { running: "⏳", passed: "✅", failed: "❌", unfinished: "⏹" };
 

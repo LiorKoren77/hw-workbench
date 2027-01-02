@@ -5,7 +5,7 @@ description: Use when asked to close or improve RTL line/branch coverage in this
 
 # Cocotb Coverage Closure
 
-Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tests, without breaking or weakening anything that already passes. You work only through `list_files`, `read_file`, `edit_file`, `write_file`, `get_soc_spec`, `soc_generator`, `verilator_lint` and `verilator_sim`. There is no shell and no annotate step: the `uncovered` and `uncovered_branches` lists in the `verilator_sim` result are the gap list.
+Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tests, without breaking or weakening anything that already passes. You work only through `list_files`, `read_file`, `write_test`, `edit_file`, `write_file`, `get_soc_spec`, `soc_generator`, `verilator_lint` and `verilator_sim`. There is no shell and no annotate step: the `uncovered` and `uncovered_branches` lists in the `verilator_sim` result are the gap list.
 
 ## Guardrails
 
@@ -46,13 +46,13 @@ Goal: raise RTL line and branch coverage by adding new, self-checking cocotb tes
 
 ## 4. Write tests
 
-- Append new `@cocotb.test()` coroutines to the module selected by `MODULE`, using `edit_file` anchored on a unique block near the end of the file. `old_text` must not include the `N: ` line prefixes from `read_file`.
+- Add new `@cocotb.test()` coroutines to the module selected by `MODULE` with `write_test`, one call for each test, with its name and whole code. It adds a test after the last one, and replaces the one with that name when you correct it.
 - Reuse the file's existing helpers, clock, and reset pattern. In cocotb 2.x use `Clock(dut.clk, 10, unit="ns")` (not `units=`).
 - One scenario per test, with a descriptive name (for example `test_uart_rx_framing_error`).
 - Trace each gap back to top-level ports or the intended bus interface to derive the exact sequence.
 - Make every test self-checking: assert read-back data, response codes, flags, or outputs. Executing a line without checking it is not enough.
 - For toggle gaps, drive valid data and address patterns that flip every active bit both ways, such as `0xAAAA_AAAA` then `0x5555_5555`, where architecturally valid. Keep values within legal ranges from the spec.
-- If a new test needs a new helper, define it in the same module and do not alter existing helpers.
+- If a new test needs a new helper, define it in the same module (with `edit_file`) and do not alter existing helpers.
 
 ## 5. Iterate
 

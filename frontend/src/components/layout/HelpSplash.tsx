@@ -41,7 +41,7 @@ const CAPABILITIES: Capability[] = [
   },
   {
     title: "Write tests",
-    tool: "write_file · edit_file",
+    tool: "write_test · write_file",
     text: "Reads the RTL and writes new self-checking cocotb tests, then runs them.",
     prompts: ["Write a cocotb test that runs a program on the processor: it prints the first 10 prime numbers. Then run it."],
   },
